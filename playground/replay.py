@@ -105,8 +105,9 @@ def timing_metrics(t_send, token_times, usage):
 
 
 class Replayer:
-    def __init__(self, http, url, model, max_model_len, out_dir):
+    def __init__(self, http, url, model, max_model_len, cache_reported, out_dir):
         self.http, self.url, self.model, self.max_model_len = http, url, model, max_model_len
+        self.cache_reported = cache_reported   # does this vLLM report cached tokens when streaming?
         self.calls = JsonlLog(f"{out_dir}/calls.jsonl")
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
 
@@ -167,8 +168,25 @@ class Replayer:
             record["error"] = str(e)[:500]
         finally:
             record.update(timing_metrics(t_send, token_times, usage))
+            if self.cache_reported and usage and record["cached_tokens"] is None:   # vLLM omits zero hits
+                record["cached_tokens"], record["cache_hit_rate"] = 0, 0.0
             self.calls.write(**record)
         context.append_output(output_ids[:n_out], n_out)
+
+
+async def cached_tokens_reported(http, url, model):
+    """Send the same short prompt twice, streamed like the replay's calls. Returns True if vLLM reports
+    the prefix-cache hit of the second request in its streamed usage (some versions leave it out)."""
+    body = {"model": model, "prompt": list(range(VOCAB[0], VOCAB[0] + 256)), "max_tokens": 1,
+            "stream": True, "stream_options": {"include_usage": True}}
+    for _ in range(2):
+        usage = {}
+        async with http.post(f"{url}/v1/completions", json=body) as resp:
+            resp.raise_for_status()
+            async for line in resp.content:
+                if line.startswith(b"data: {"):
+                    usage = json.loads(line[6:]).get("usage") or usage
+    return bool((usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
 
 
 async def main(args):
@@ -189,16 +207,22 @@ async def main(args):
     os.makedirs(args.out_dir, exist_ok=True)
 
     connector = aiohttp.TCPConnector(limit=0)   # no client-side connection cap (it would add queueing)
-    async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=None)) as http:
+    async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=None),
+                                     read_bufsize=2**24) as http:   # first streamed chunk can carry all prompt ids
         async with http.get(f"{args.url}/v1/models") as resp:
             served = (await resp.json())["data"][0]
         model, max_model_len = served["id"], served["max_model_len"]
+        cache_reported = await cached_tokens_reported(http, args.url, model)
+        if not cache_reported:
+            print("WARNING: this vLLM does not report cached tokens in streamed responses, so cached_tokens in "
+                  "calls.jsonl will be empty. Use the prefix-cache counters in gpu.csv for the hit rate over time.")
 
         with open(f"{args.out_dir}/config.json", "w") as f:
-            json.dump({**vars(args), "model": model, "max_model_len": max_model_len, "start_time": time.time(),
+            json.dump({**vars(args), "model": model, "max_model_len": max_model_len,
+                       "cached_tokens_reported": cache_reported, "start_time": time.time(),
                        "session_ids": [s["session_id"] for s in sessions]}, f, indent=2)
 
-        replayer = Replayer(http, args.url, model, max_model_len, args.out_dir)
+        replayer = Replayer(http, args.url, model, max_model_len, cache_reported, args.out_dir)
         tasks = []
         try:
             async with asyncio.timeout(args.duration):

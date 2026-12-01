@@ -152,16 +152,20 @@ def main():
     subagents = load_subagents(args.data_dir)
     conversations = load_conversations(args.data_dir)
 
-    n_sessions = n_calls = 0
+    n_sessions = n_calls = n_skipped = 0
     with open(args.out, "w") as f:
         for session_id, rows in conversations.groupby("session_id", sort=False):
+            if session_id.startswith("agent-"):   # subagent transcripts (e.g. warm-up calls), not user sessions
+                n_skipped += 1
+                continue
             turns = build_session(rows, subagents)
             if turns:
                 f.write(json.dumps({"session_id": session_id, "turns": turns}) + "\n")
                 n_sessions += 1
                 n_calls += sum(count_calls(t["calls"]) for t in turns)
     print(f"wrote {n_sessions} sessions, {n_calls} LLM calls "
-          f"({len(subagents)} subagents with transcripts available) to {args.out}")
+          f"({len(subagents)} subagents with transcripts available) to {args.out}; "
+          f"skipped {n_skipped} agent-* sessions")
 
 
 if __name__ == "__main__":

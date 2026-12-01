@@ -17,7 +17,8 @@ IDLE_SECONDS=${IDLE_SECONDS:-30}         # idle baseline recorded before and aft
 
 mkdir -p "$OUT"
 apptainer exec --nv "$SIF" python3 gpu_sampler.py \
-    --device-uuid "$DEVICE_UUID" --interval "$SAMPLE_INTERVAL" --out "$OUT/gpu.csv" &
+    --device-uuid "$DEVICE_UUID" --vllm-url "http://127.0.0.1:$PORT" \
+    --interval "$SAMPLE_INTERVAL" --out "$OUT/gpu.csv" &
 SAMPLER=$!
 trap 'kill $SAMPLER 2> /dev/null' EXIT
 

@@ -1,0 +1,30 @@
+{"event": "session_start", "time": 1796159217.810902, "turns_total": 3, "session": 0, "session_id": "996b094f-6321-49aa-a995-4329a868409f"}
+{"event": "turn_start", "time": 1796159217.810938, "turn": 0, "session": 0, "session_id": "996b094f-6321-49aa-a995-4329a868409f"}
+{"event": "turn_start", "time": 1796159303.5683928, "turn": 1, "session": 0, "session_id": "996b094f-6321-49aa-a995-4329a868409f"}
+{"event": "session_start", "time": 1796159320.8874092, "turns_total": 2, "session": 1, "session_id": "e719e376-ccea-43a9-b065-e10fdc9a7a8c"}
+{"event": "turn_start", "time": 1796159320.8874772, "turn": 0, "session": 1, "session_id": "e719e376-ccea-43a9-b065-e10fdc9a7a8c"}
+{"event": "session_start", "time": 1796159334.1854215, "turns_total": 1, "session": 2, "session_id": "ae84bd76-834b-40ce-9dcf-affcf2bdc067"}
+{"event": "turn_start", "time": 1796159334.1854846, "turn": 0, "session": 2, "session_id": "ae84bd76-834b-40ce-9dcf-affcf2bdc067"}
+{"event": "session_start", "time": 1796159400.8611183, "turns_total": 1, "session": 3, "session_id": "17d265f7-0805-498e-9c11-7d8d4af20e08"}
+{"event": "turn_start", "time": 1796159400.8611717, "turn": 0, "session": 3, "session_id": "17d265f7-0805-498e-9c11-7d8d4af20e08"}
+{"event": "session_start", "time": 1796159408.2630372, "turns_total": 1, "session": 4, "session_id": "5abb02fd-3e95-4416-8d77-017fe421fb81"}
+{"event": "turn_start", "time": 1796159408.2631311, "turn": 0, "session": 4, "session_id": "5abb02fd-3e95-4416-8d77-017fe421fb81"}
+{"event": "session_start", "time": 1796159412.7641299, "turns_total": 1, "session": 5, "session_id": "agent-a8bb5e5"}
+{"event": "turn_start", "time": 1796159412.7642016, "turn": 0, "session": 5, "session_id": "agent-a8bb5e5"}
+{"event": "turn_start", "time": 1796159413.887092, "turn": 2, "session": 0, "session_id": "996b094f-6321-49aa-a995-4329a868409f"}
+{"event": "session_start", "time": 1796159417.2808306, "turns_total": 1, "session": 6, "session_id": "agent-a5ec7c7"}
+{"event": "turn_start", "time": 1796159417.2809017, "turn": 0, "session": 6, "session_id": "agent-a5ec7c7"}
+{"event": "session_start", "time": 1796159420.2707272, "turns_total": 2, "session": 7, "session_id": "a5141a2e-4d34-40c9-9d8a-bcdd60f2a7d2"}
+{"event": "turn_start", "time": 1796159420.270826, "turn": 0, "session": 7, "session_id": "a5141a2e-4d34-40c9-9d8a-bcdd60f2a7d2"}
+{"event": "turn_start", "time": 1796159454.417328, "turn": 1, "session": 1, "session_id": "e719e376-ccea-43a9-b065-e10fdc9a7a8c"}
+{"event": "session_end", "time": 1796159455.7214475, "session": 5, "session_id": "agent-a8bb5e5"}
+{"event": "session_start", "time": 1796159468.465058, "turns_total": 4, "session": 8, "session_id": "ef0691c1-d744-4ea8-b2dd-da6d8ed97053"}
+{"event": "turn_start", "time": 1796159468.4651191, "turn": 0, "session": 8, "session_id": "ef0691c1-d744-4ea8-b2dd-da6d8ed97053"}
+{"event": "session_end", "time": 1796159501.7175748, "session": 6, "session_id": "agent-a5ec7c7"}
+{"event": "session_cut", "time": 1796159577.812806, "turn": 2, "session": 0, "session_id": "996b094f-6321-49aa-a995-4329a868409f"}
+{"event": "session_cut", "time": 1796159577.8129263, "turn": 1, "session": 1, "session_id": "e719e376-ccea-43a9-b065-e10fdc9a7a8c"}
+{"event": "session_cut", "time": 1796159577.8129795, "turn": 0, "session": 2, "session_id": "ae84bd76-834b-40ce-9dcf-affcf2bdc067"}
+{"event": "session_cut", "time": 1796159577.8130226, "turn": 0, "session": 3, "session_id": "17d265f7-0805-498e-9c11-7d8d4af20e08"}
+{"event": "session_cut", "time": 1796159577.8130763, "turn": 0, "session": 4, "session_id": "5abb02fd-3e95-4416-8d77-017fe421fb81"}
+{"event": "session_cut", "time": 1796159577.8131115, "turn": 0, "session": 7, "session_id": "a5141a2e-4d34-40c9-9d8a-bcdd60f2a7d2"}
+{"event": "session_cut", "time": 1796159577.8131466, "turn": 0, "session": 8, "session_id": "ef0691c1-d744-4ea8-b2dd-da6d8ed97053"}

@@ -1,33 +1,47 @@
-"""Sample power, energy, memory and utilization of the GPU (or MIG slice) one vLLM instance runs on.
+"""Sample GPU power/energy/utilization and vLLM's scheduler state for one instance, at a fixed interval.
 
 Usage:
-    python3 gpu_sampler.py --device-uuid GPU-xxxx --interval 1.0 --out gpu.csv   # whole GPU
-    python3 gpu_sampler.py --device-uuid MIG-xxxx --interval 1.0 --out gpu.csv   # MIG slice
+    python3 gpu_sampler.py --device-uuid GPU-xxxx --vllm-url http://127.0.0.1:8100 --interval 1.0 --out gpu.csv
 
-Writes CSV rows until killed. Get UUIDs from `nvidia-smi -L`.
-  - Whole GPU: every column describes that GPU.
-  - MIG slice: memory is the slice's own. Power/energy/clock/temperature are for the whole card
-    (NVML cannot measure one slice), and utilization is usually empty (NVML does not report it in MIG mode).
+--device-uuid is a GPU-... or MIG-... UUID from `nvidia-smi -L`. Writes CSV rows until killed.
+
+GPU columns (from NVML). For a MIG slice these describe the whole card (NVML cannot measure one slice),
+and gpu_util_pct is usually empty (NVML does not report it in MIG mode).
+vLLM columns (from the server's /metrics endpoint; empty if it cannot be reached):
+  kv_cache_usage_pct     share of the KV cache in use
+  requests_running       requests currently being processed
+  requests_waiting       requests queued, waiting to be scheduled
+  preemptions_total      requests preempted so far (cumulative; diff consecutive rows for a rate)
+  prefix_cache_queries_total / prefix_cache_hits_total
+                         prompt tokens looked up in / found in the prefix cache (cumulative)
 """
 import argparse
 import csv
 import time
+import urllib.request
 
 import pynvml as nv
 
-COLUMNS = ["time", "power_w", "energy_j", "mem_used_gib", "mem_total_gib",
-           "gpu_util_pct", "sm_clock_mhz", "temp_c"]
+# CSV column -> vLLM metric name (counters get a _total suffix in the Prometheus output)
+VLLM_METRICS = {
+    "kv_cache_usage_pct": "vllm:kv_cache_usage_perc",
+    "requests_running": "vllm:num_requests_running",
+    "requests_waiting": "vllm:num_requests_waiting",
+    "preemptions_total": "vllm:num_preemptions_total",
+    "prefix_cache_queries_total": "vllm:prefix_cache_queries_total",
+    "prefix_cache_hits_total": "vllm:prefix_cache_hits_total",
+}
+COLUMNS = ["time", "power_w", "energy_j", "gpu_util_pct", "sm_clock_mhz", "temp_c"] + list(VLLM_METRICS)
 
 
 def as_str(value):
     return value.decode() if isinstance(value, bytes) else value
 
 
-def find_device(uuid):
-    """Return (card handle, memory handle). They are the same handle unless uuid is a MIG slice."""
+def find_card(uuid):
+    """Return the NVML handle of the physical GPU: the GPU itself, or the card a MIG slice belongs to."""
     if not uuid.startswith("MIG-"):
-        gpu = nv.nvmlDeviceGetHandleByUUID(uuid)
-        return gpu, gpu
+        return nv.nvmlDeviceGetHandleByUUID(uuid)
     for i in range(nv.nvmlDeviceGetCount()):
         gpu = nv.nvmlDeviceGetHandleByIndex(i)
         for j in range(nv.nvmlDeviceGetMaxMigDeviceCount(gpu)):
@@ -36,7 +50,7 @@ def find_device(uuid):
             except nv.NVMLError:
                 continue
             if as_str(nv.nvmlDeviceGetUUID(mig)) == uuid:
-                return gpu, mig
+                return gpu
     raise SystemExit(f"MIG device {uuid} not found (check `nvidia-smi -L`)")
 
 
@@ -47,33 +61,54 @@ def try_read(fn):
         return None
 
 
-def sample(card, memory_device):
-    mem = nv.nvmlDeviceGetMemoryInfo(memory_device)
+def read_vllm_metrics(url):
+    """Scrape vLLM's Prometheus /metrics; returns {column: value}, empty values if unreachable."""
+    values = dict.fromkeys(VLLM_METRICS)
+    try:
+        with urllib.request.urlopen(f"{url}/metrics", timeout=0.5) as resp:
+            text = resp.read().decode()
+    except OSError:
+        return values
+    wanted = {name: column for column, name in VLLM_METRICS.items()}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        name = line.split("{")[0].split(" ")[0]
+        if name in wanted:   # sum over label sets (e.g. one per engine)
+            value = float(line.rsplit("}", 1)[-1].split()[0] if "{" in line else line.split()[1])
+            column = wanted[name]
+            values[column] = (values[column] or 0) + value
+    if values["kv_cache_usage_pct"] is not None:
+        values["kv_cache_usage_pct"] *= 100   # vLLM reports a fraction
+    return values
+
+
+def sample(card, vllm_url):
     return [time.time(),
             nv.nvmlDeviceGetPowerUsage(card) / 1000,                # mW -> W
             nv.nvmlDeviceGetTotalEnergyConsumption(card) / 1000,    # mJ since driver load -> J
-            mem.used / 2**30,
-            mem.total / 2**30,
             try_read(lambda: nv.nvmlDeviceGetUtilizationRates(card).gpu),
             try_read(lambda: nv.nvmlDeviceGetClockInfo(card, nv.NVML_CLOCK_SM)),
-            try_read(lambda: nv.nvmlDeviceGetTemperature(card, nv.NVML_TEMPERATURE_GPU))]
+            try_read(lambda: nv.nvmlDeviceGetTemperature(card, nv.NVML_TEMPERATURE_GPU)),
+            ] + list(read_vllm_metrics(vllm_url).values())
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--device-uuid", required=True, help="GPU-... or MIG-... UUID from `nvidia-smi -L`")
+    p.add_argument("--vllm-url", required=True, help="base URL of the vLLM instance on that device")
     p.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
     p.add_argument("--out", required=True)
     args = p.parse_args()
 
     nv.nvmlInit()
-    card, memory_device = find_device(args.device_uuid)
+    card = find_card(args.device_uuid)
     with open(args.out, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)
         next_time = time.time()
         while True:
-            writer.writerow(sample(card, memory_device))
+            writer.writerow(sample(card, args.vllm_url))
             f.flush()
             next_time += args.interval          # fixed schedule, so sampling does not drift
             time.sleep(max(0.0, next_time - time.time()))
