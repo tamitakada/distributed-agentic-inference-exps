@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Stop everything this experiment started on this node, so the next ./launch_vllm.sh starts as on a fresh node.
+# Usage: ./cleanup.sh
+#
+# What it does (only for YOUR processes on THIS node):
+#   1. Stops vLLM servers and their engine/worker processes, gpu_sampler.py, replay.py and the
+#      launch/run scripts: SIGTERM first, SIGKILL for anything still alive after STOP_TIMEOUT seconds.
+#   2. Removes the shared-memory files vLLM/PyTorch/NCCL leave in /dev/shm.
+#   3. Removes the logs/vllm_*.pid files.
+#   4. Waits for GPU memory to be released and prints how much is still in use.
+# Results and logs are kept. Note: this also stops any other vLLM you run on this node.
+set -uo pipefail
+
+STOP_TIMEOUT=${STOP_TIMEOUT:-30}   # seconds to wait for a clean shutdown before SIGKILL
+GPU_IDLE_MIB=${GPU_IDLE_MIB:-500}  # memory use (MiB) above which a GPU counts as still occupied
+ME=$(id -un)
+
+# Command lines (regexes) of the processes the experiment starts.
+PATTERNS=(
+    "vllm serve"                    # vLLM API server
+    "VLLM::"                        # vLLM engine core / worker processes (renamed by vLLM)
+    "python3? .*gpu_sampler\.py"
+    "python3? .*replay\.py"
+    "bash .*launch_vllm\.sh"
+    "bash .*run_experiment\.sh"
+)
+
+descendants() {   # print a PID and all its child PIDs, recursively
+    echo "$1"
+    for child in $(pgrep -P "$1"); do descendants "$child"; done
+}
+
+experiment_pids() {
+    for pattern in "${PATTERNS[@]}"; do
+        for pid in $(pgrep -u "$ME" -f -- "$pattern"); do descendants "$pid"; done
+    done | sort -un | grep -vx "$$"
+}
+
+alive() {   # keep only PIDs that still exist
+    for pid in "$@"; do kill -0 "$pid" 2> /dev/null && echo "$pid"; done
+}
+
+# 1. Processes
+PIDS=$(experiment_pids)
+if [ -z "$PIDS" ]; then
+    echo "no experiment processes running"
+else
+    echo "stopping:"
+    ps -o pid=,etime=,args= -p "$(echo $PIDS | tr ' ' ',')" | cut -c1-150
+    kill -TERM $PIDS 2> /dev/null
+    for _ in $(seq "$STOP_TIMEOUT"); do
+        [ -z "$(alive $PIDS)" ] && break
+        sleep 1
+    done
+    LEFT=$(alive $PIDS)
+    if [ -n "$LEFT" ]; then
+        echo "force-killing PIDs that ignored SIGTERM: $(echo $LEFT)"
+        kill -KILL $LEFT 2> /dev/null
+        sleep 2
+    fi
+    LEFT=$(alive $PIDS)
+    [ -n "$LEFT" ] && echo "WARNING: still alive (likely stuck in the driver): $(echo $LEFT)"
+fi
+
+# 2. Shared memory left behind by vLLM / PyTorch / NCCL
+find /dev/shm -maxdepth 1 -user "$ME" \
+    \( -name 'psm_*' -o -name 'nccl*' -o -name 'torch_*' -o -name 'vllm*' \) \
+    -print -delete 2> /dev/null | sed 's/^/removed /'
+
+# 3. PID files
+rm -f logs/vllm_*.pid
+
+# 4. GPU memory
+if ! command -v nvidia-smi > /dev/null; then
+    echo "nvidia-smi not found on this node; check GPU memory from inside the container"
+    exit 0
+fi
+for _ in $(seq "$STOP_TIMEOUT"); do
+    BUSY=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk -v t="$GPU_IDLE_MIB" '$1 > t')
+    [ -z "$BUSY" ] && break
+    sleep 1
+done
+echo "GPU memory in use:"
+nvidia-smi --query-gpu=index,uuid,memory.used --format=csv,noheader
+if [ -n "$BUSY" ]; then
+    echo "WARNING: a GPU still uses more than ${GPU_IDLE_MIB} MiB. None of your experiment processes hold it,"
+    echo "so it is another job/user or a process stuck in the driver (resetting a GPU needs root: ask your admins)."
+    exit 1
+fi
+echo "clean"
