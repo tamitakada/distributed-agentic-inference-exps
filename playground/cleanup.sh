@@ -5,7 +5,8 @@
 # What it does (only for YOUR processes on THIS node):
 #   1. Stops vLLM servers and their engine/worker processes, gpu_sampler.py, replay.py and the
 #      launch/run scripts: SIGTERM first, SIGKILL for anything still alive after STOP_TIMEOUT seconds.
-#   2. Removes the shared-memory files vLLM/PyTorch/NCCL leave in /dev/shm.
+#   2. Removes the shared-memory files vLLM/PyTorch/NCCL leave in /dev/shm, and the shared KV pool
+#      (/dev/shm/$KV_POOL_NAME.*, default kvpool) unless KEEP_KV_POOL=1.
 #   3. Removes the logs/vllm_*.pid files.
 #   4. Waits for GPU memory to be released and prints how much is still in use.
 # Results and logs are kept. Note: this also stops any other vLLM you run on this node.
@@ -66,6 +67,11 @@ fi
 find /dev/shm -maxdepth 1 -user "$ME" \
     \( -name 'psm_*' -o -name 'nccl*' -o -name 'torch_*' -o -name 'vllm*' \) \
     -print -delete 2> /dev/null | sed 's/^/removed /'
+
+if [ "${KEEP_KV_POOL:-0}" != 1 ]; then
+    find /dev/shm -maxdepth 1 -user "$ME" -name "${KV_POOL_NAME:-kvpool}.*" \
+        -print -delete 2> /dev/null | sed 's/^/removed /'
+fi
 
 # 3. PID files
 rm -f logs/vllm_*.pid

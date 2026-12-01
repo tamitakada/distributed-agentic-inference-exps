@@ -7,6 +7,9 @@
 | `replay.py` | The client: Poisson session arrivals, mock harness, per-call logging. |
 | `gpu_sampler.py` | Samples GPU power/energy/utilization and vLLM's KV usage, queue and preemptions at a fixed interval. |
 | `run_experiment.sh` | Runs sampler + replay against one instance, with idle-power baselines before and after. |
+| `kv_pool.py` | Shared host-memory KV chunk pool (`/dev/shm` slots + SQLite index) usable by several processes. |
+| `shared_pool_tier.py` | vLLM secondary tier that stores/loads KV chunks in that pool (plugs into vLLM's OffloadingConnector). |
+| `check_kv_pool.py`, `test_kv_pool.sh` | End-to-end test of the shared pool on one instance. |
 | `cleanup.sh` | Stops every experiment process on this node, clears leftover shared memory, and checks GPU memory is free. |
 
 ## Steps
@@ -73,3 +76,21 @@ All timestamps are Unix wall-clock seconds, so the files can be joined.
   the parent waits for all of them. Spawns without a recorded subagent transcript fall back to plain idle time.
 - Think time = next user prompt − end of the previous turn.
 - A session stops (logged as `session_clipped`) at the first turn whose largest call would exceed `max_model_len`.
+
+## Shared KV pool (KV sharing, step 1)
+
+Requires vLLM 0.34 (uses its `OffloadingConnector` with `TieringOffloadingSpec`). Setting `KV_POOL_BYTES`
+makes `launch_vllm.sh` add a secondary tier that copies every offloaded KV chunk into a pool in `/dev/shm`,
+and loads chunks back from it when neither the GPU nor the instance's own CPU tier has them:
+
+    GPU <-> instance CPU tier (vLLM, KV_CPU_BYTES) <-> shared pool (shared_pool_tier.py, KV_POOL_BYTES)
+
+Instances started with the same `KV_POOL_NAME` share one pool; each chunk is stored once. Chunk size and
+layout are taken from the running model, never assumed, and an instance whose layout differs from the
+pool's refuses to start. Both sizes are in bytes and must fit in `/dev/shm` together; nothing is assumed
+about the GPU or host memory. `cleanup.sh` deletes the pool unless `KEEP_KV_POOL=1`.
+
+Test (stops/starts vLLM itself; checks that a fresh instance loads the KV from the pool and generates
+identical output):
+
+    KV_CPU_BYTES=$((4 * 2**30)) KV_POOL_BYTES=$((16 * 2**30)) MODEL=Qwen/Qwen3-4B ./test_kv_pool.sh <UUID> 8100

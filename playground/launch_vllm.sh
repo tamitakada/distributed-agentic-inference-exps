@@ -7,26 +7,64 @@
 #   SIF            path to the vLLM Apptainer image        (default: $HOME/vllm.sif)
 #   MODEL          Hugging Face model id                   (default: Qwen/Qwen3.8-27B)
 #   MAX_MODEL_LEN  context limit; unset = model's default  (lower it if vLLM says the KV cache can't hold it)
+#   HF_HUB_OFFLINE 1 = load the model from the existing HF cache without contacting the Hub or writing
+#                  to the cache (default: 1). Set to 0 if the model still needs to be downloaded.
+#   HF_HOME        if set, it is mounted read-only into the container so the cached model is visible there
+#   VLLM_ARGS      extra flags passed to `vllm serve`, e.g. "--max-num-seqs 16 --enforce-eager"
+#
+# Shared KV pool (optional; enabled when KV_POOL_BYTES is set). See kv_pool.py / shared_pool_tier.py.
+#   KV_POOL_BYTES  size of the shared host-memory pool, in bytes (used by the instance that creates it)
+#   KV_CPU_BYTES   size of this instance's own CPU tier in bytes (required with KV_POOL_BYTES)
+#   KV_POOL_NAME   pool name; instances with the same name share the pool   (default: kvpool)
+#   KV_SITE        this instance's name in the pool                         (default: instance-<PORT>)
 set -euo pipefail
 
 DEVICE_UUID=$1
 PORT=$2
 SIF=${SIF:-$HOME/vllm.sif}
 MODEL=${MODEL:-Qwen/Qwen3.8-27B}
+HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+
+BIND_ARGS=()     # Apptainer only mounts $HOME, the current dir and /tmp by default
+if [ -n "${HF_HOME:-}" ]; then
+    BIND_ARGS+=(--bind "$HF_HOME:$HF_HOME:ro")
+fi
 
 EXTRA_ARGS=()
 if [ -n "${MAX_MODEL_LEN:-}" ]; then
     EXTRA_ARGS+=(--max-model-len "$MAX_MODEL_LEN")
 fi
 
+if [ -n "${KV_POOL_BYTES:-}" ]; then
+    : "${KV_CPU_BYTES:?set KV_CPU_BYTES (bytes for the own CPU tier of this instance) when using KV_POOL_BYTES}"
+    EXTRA_ARGS+=(--kv-transfer-config "$(cat << JSON
+{"kv_connector": "OffloadingConnector", "kv_role": "kv_both",
+ "kv_connector_extra_config": {
+   "spec_name": "TieringOffloadingSpec",
+   "cpu_bytes_to_use": $KV_CPU_BYTES,
+   "offload_prompt_only": false,
+   "secondary_tiers": [{"type": "SharedPoolTier", "module_path": "shared_pool_tier",
+                        "pool_name": "${KV_POOL_NAME:-kvpool}", "pool_bytes": $KV_POOL_BYTES,
+                        "site": "${KV_SITE:-instance-$PORT}"}]}}
+JSON
+)")
+fi
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)   # so vLLM can import shared_pool_tier.py and kv_pool.py
+
 mkdir -p logs
-apptainer exec --nv --env CUDA_VISIBLE_DEVICES="$DEVICE_UUID" "$SIF" \
+apptainer exec --nv \
+    --env CUDA_VISIBLE_DEVICES="$DEVICE_UUID" \
+    --env HF_HUB_OFFLINE="$HF_HUB_OFFLINE" \
+    --env PYTHONPATH="$SCRIPT_DIR" \
+    ${BIND_ARGS[@]+"${BIND_ARGS[@]}"} \
+    "$SIF" \
     vllm serve "$MODEL" \
         --host 127.0.0.1 --port "$PORT" \
         --gpu-memory-utilization 0.92 \
         --enable-prefix-caching \
         --enable-prompt-tokens-details \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+        ${VLLM_ARGS:-} \
     > "logs/vllm_$PORT.log" 2>&1 &
 PID=$!
 echo "$PID" > "logs/vllm_$PORT.pid"
