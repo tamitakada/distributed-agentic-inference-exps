@@ -1,11 +1,13 @@
-"""Sample power, energy and memory of the card that holds one MIG slice, at a fixed interval.
+"""Sample power, energy, memory and utilization of the GPU (or MIG slice) one vLLM instance runs on.
 
 Usage:
-    python3 gpu_sampler.py --mig-uuid MIG-xxxx --interval 1.0 --out gpu.csv
+    python3 gpu_sampler.py --device-uuid GPU-xxxx --interval 1.0 --out gpu.csv   # whole GPU
+    python3 gpu_sampler.py --device-uuid MIG-xxxx --interval 1.0 --out gpu.csv   # MIG slice
 
-Writes CSV rows until killed. Power/energy are for the whole card (NVML cannot measure a single
-MIG slice); this assumes the card's other slice is idle. Memory is for the MIG slice itself.
-Compute utilization is not reported by NVML in MIG mode, so that column is usually empty.
+Writes CSV rows until killed. Get UUIDs from `nvidia-smi -L`.
+  - Whole GPU: every column describes that GPU.
+  - MIG slice: memory is the slice's own. Power/energy/clock/temperature are for the whole card
+    (NVML cannot measure one slice), and utilization is usually empty (NVML does not report it in MIG mode).
 """
 import argparse
 import csv
@@ -13,7 +15,7 @@ import time
 
 import pynvml as nv
 
-COLUMNS = ["time", "power_w", "energy_j", "mig_mem_used_gib", "mig_mem_total_gib",
+COLUMNS = ["time", "power_w", "energy_j", "mem_used_gib", "mem_total_gib",
            "gpu_util_pct", "sm_clock_mhz", "temp_c"]
 
 
@@ -21,8 +23,11 @@ def as_str(value):
     return value.decode() if isinstance(value, bytes) else value
 
 
-def find_mig(mig_uuid):
-    """Return (parent GPU handle, MIG handle) for the given MIG UUID."""
+def find_device(uuid):
+    """Return (card handle, memory handle). They are the same handle unless uuid is a MIG slice."""
+    if not uuid.startswith("MIG-"):
+        gpu = nv.nvmlDeviceGetHandleByUUID(uuid)
+        return gpu, gpu
     for i in range(nv.nvmlDeviceGetCount()):
         gpu = nv.nvmlDeviceGetHandleByIndex(i)
         for j in range(nv.nvmlDeviceGetMaxMigDeviceCount(gpu)):
@@ -30,9 +35,9 @@ def find_mig(mig_uuid):
                 mig = nv.nvmlDeviceGetMigDeviceHandleByIndex(gpu, j)
             except nv.NVMLError:
                 continue
-            if as_str(nv.nvmlDeviceGetUUID(mig)) == mig_uuid:
+            if as_str(nv.nvmlDeviceGetUUID(mig)) == uuid:
                 return gpu, mig
-    raise SystemExit(f"MIG device {mig_uuid} not found (check `nvidia-smi -L`)")
+    raise SystemExit(f"MIG device {uuid} not found (check `nvidia-smi -L`)")
 
 
 def try_read(fn):
@@ -42,34 +47,33 @@ def try_read(fn):
         return None
 
 
-def sample(gpu, mig):
-    mem = nv.nvmlDeviceGetMemoryInfo(mig)
-    util = try_read(lambda: nv.nvmlDeviceGetUtilizationRates(gpu).gpu)
+def sample(card, memory_device):
+    mem = nv.nvmlDeviceGetMemoryInfo(memory_device)
     return [time.time(),
-            nv.nvmlDeviceGetPowerUsage(gpu) / 1000,                # mW -> W
-            nv.nvmlDeviceGetTotalEnergyConsumption(gpu) / 1000,    # mJ since driver load -> J
+            nv.nvmlDeviceGetPowerUsage(card) / 1000,                # mW -> W
+            nv.nvmlDeviceGetTotalEnergyConsumption(card) / 1000,    # mJ since driver load -> J
             mem.used / 2**30,
             mem.total / 2**30,
-            util,
-            try_read(lambda: nv.nvmlDeviceGetClockInfo(gpu, nv.NVML_CLOCK_SM)),
-            try_read(lambda: nv.nvmlDeviceGetTemperature(gpu, nv.NVML_TEMPERATURE_GPU))]
+            try_read(lambda: nv.nvmlDeviceGetUtilizationRates(card).gpu),
+            try_read(lambda: nv.nvmlDeviceGetClockInfo(card, nv.NVML_CLOCK_SM)),
+            try_read(lambda: nv.nvmlDeviceGetTemperature(card, nv.NVML_TEMPERATURE_GPU))]
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--mig-uuid", required=True)
+    p.add_argument("--device-uuid", required=True, help="GPU-... or MIG-... UUID from `nvidia-smi -L`")
     p.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
     p.add_argument("--out", required=True)
     args = p.parse_args()
 
     nv.nvmlInit()
-    gpu, mig = find_mig(args.mig_uuid)
+    card, memory_device = find_device(args.device_uuid)
     with open(args.out, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)
         next_time = time.time()
         while True:
-            writer.writerow(sample(gpu, mig))
+            writer.writerow(sample(card, memory_device))
             f.flush()
             next_time += args.interval          # fixed schedule, so sampling does not drift
             time.sleep(max(0.0, next_time - time.time()))
