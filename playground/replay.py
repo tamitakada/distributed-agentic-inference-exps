@@ -12,6 +12,7 @@ Prompts are synthetic token IDs. Each agent keeps its own growing token sequence
 reuse in vLLM matches what a real harness would send.
 --token-scale f multiplies every prompt, cached-prefix and output length by f (default 1 = as recorded),
 e.g. to fit long sessions into a small GPU; timing and session structure are unchanged.
+--max-context N samples only sessions that fit entirely within N tokens, so none get clipped.
 
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, sampled session ids
@@ -173,8 +174,16 @@ class Replayer:
 async def main(args):
     with open(args.trace) as f:
         traces = [json.loads(line) for line in f]
+    if args.max_context:   # keep only sessions whose every call fits (after --token-scale)
+        traces = [t for t in traces
+                  if max(turn["max_context"] for turn in t["turns"]) * args.token_scale <= args.max_context]
+        print(f"{len(traces)} sessions fit entirely within {args.max_context} tokens")
+    if not traces:
+        raise SystemExit("no sessions to replay: raise --max-context or lower --token-scale")
+    if len(traces) < args.num_sessions:
+        print(f"only {len(traces)} sessions available; replaying those instead of {args.num_sessions}")
     rng = random.Random(args.seed)
-    sessions = rng.sample(traces, args.num_sessions)
+    sessions = rng.sample(traces, min(args.num_sessions, len(traces)))
     if args.token_scale != 1:
         sessions = [scale_trace(s, args.token_scale) for s in sessions]
     os.makedirs(args.out_dir, exist_ok=True)
@@ -217,4 +226,7 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--token-scale", type=float, default=1.0,
                    help="multiply all prompt/output token counts by this factor (e.g. 0.3 for small GPUs)")
+    p.add_argument("--max-context", type=int, default=None,
+                   help="only sample sessions whose largest call (prompt + output, after --token-scale) "
+                        "fits in this many tokens, e.g. the server's max model len")
     asyncio.run(main(p.parse_args()))
