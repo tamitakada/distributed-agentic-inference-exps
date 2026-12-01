@@ -9,7 +9,8 @@
 | `run_experiment.sh` | Runs sampler + replay against one instance, with idle-power baselines before and after. |
 | `kv_pool.py` | Shared host-memory KV chunk pool (`/dev/shm` slots + SQLite index) usable by several processes. |
 | `shared_pool_tier.py` | vLLM secondary tier that stores/loads KV chunks in that pool (plugs into vLLM's OffloadingConnector). |
-| `check_kv_pool.py`, `test_kv_pool.sh` | End-to-end test of the shared pool on one instance. |
+| `check_kv_pool.py`, `test_kv_pool.sh` | End-to-end test of the shared pool on one instance (step 1). |
+| `test_kv_share.py`, `test_kv_share.sh` | End-to-end test of two instances sharing one pool, incl. concurrency (step 2). |
 | `cleanup.sh` | Stops every experiment process on this node, clears leftover shared memory, and checks GPU memory is free. |
 
 ## Steps
@@ -94,3 +95,8 @@ Test (stops/starts vLLM itself; checks that a fresh instance loads the KV from t
 identical output):
 
     KV_CPU_BYTES=$((4 * 2**30)) KV_POOL_BYTES=$((16 * 2**30)) MODEL=Qwen/Qwen3-4B ./test_kv_pool.sh <UUID> 8100
+
+Two instances sharing one pool (step 2): KV computed on one is loaded by the other, live and under
+concurrent load, and must reproduce the reference output exactly:
+
+    KV_CPU_BYTES=... KV_POOL_BYTES=... MODEL=... ./test_kv_share.sh <UUID_A> 8100 <UUID_B> 8101

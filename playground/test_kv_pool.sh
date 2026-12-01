@@ -58,22 +58,17 @@ KEEP_KV_POOL=1 ./cleanup.sh || true
 echo "== 4. result"
 apptainer exec "$SIF" python3 - "$OUT/cold.json" "$OUT/gpu_warm.json" "$OUT/pool_warm.json" << 'EOF'
 import json, sys
+from check_kv_pool import compare, describe
 cold, gpu, pool = (json.load(open(path)) for path in sys.argv[1:])
-
-def compare(a, b):
-    """Returns (first differing token or None, largest logprob difference)."""
-    first = next((i for i, (x, y) in enumerate(zip(a["output_token_ids"], b["output_token_ids"])) if x != y), None)
-    return first, max(abs(x - y) for x, y in zip(a["output_logprobs"], b["output_logprobs"]))
-
 for name, run in [("cold", cold), ("gpu_warm", gpu), ("pool_warm", pool)]:
-    print(f"{name:9s}: {run['latency_s']:6.2f}s, prompt tokens from GPU cache {run['gpu_cache_hit_tokens']:.0f}, "
-          f"from pool {run['connector_hit_tokens']:.0f} (of {run['prompt_tokens']})")
-for label, a in [("pool_warm vs gpu_warm", gpu), ("pool_warm vs cold (info only)", cold)]:
-    first, lp = compare(a, pool)
+    print(describe(name, run))
+for label, reference in [("pool_warm vs gpu_warm", gpu), ("pool_warm vs cold (info only)", cold)]:
+    first, lp = compare(reference, pool)
     tokens = "identical tokens" if first is None else f"tokens differ from token {first}"
     print(f"{label}: {tokens}, largest logprob difference {lp:.2e}")
-if gpu["gpu_cache_hit_tokens"] != pool["connector_hit_tokens"]:
-    print("note: the two warm runs reused different numbers of tokens, so tiny differences are possible")
+reused = lambda run: run["gpu_cache_hit_tokens"] + run["connector_hit_tokens"]
+if reused(gpu) != reused(pool):
+    print("note: the two warm runs reused different numbers of prompt tokens, so tiny differences are possible")
 
 used_pool = pool["connector_hit_tokens"] > 0
 first, lp = compare(gpu, pool)
