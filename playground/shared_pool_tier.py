@@ -9,8 +9,11 @@ Copies run on a small thread pool, so the scheduler never waits for them.
 
 Config (one entry of "secondary_tiers" in kv_connector_extra_config):
     {"type": "SharedPoolTier", "module_path": "shared_pool_tier",
-     "pool_name": "kvpool", "pool_bytes": <bytes>, "site": "<instance name>", "copy_threads": 4}
+     "pool_name": "kvpool", "pool_bytes": <bytes>, "site": "<instance name>", "copy_threads": 4,
+     "verify_checksums": false}
 pool_bytes is only used by the instance that creates the pool; site defaults to vLLM's engine id.
+verify_checksums records a CRC32 of every stored chunk and checks it on every load; a chunk that
+fails is logged as an error and not loaded (vLLM recomputes it). Costs CPU time; meant for testing.
 """
 import queue
 import threading
@@ -20,9 +23,12 @@ from typing import ClassVar
 
 import numpy as np
 
-from kv_pool import KVPool
+from kv_pool import KVPool, checksum
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import LookupResult, Medium, RequestOffloadingContext
 from vllm.v1.kv_offload.tiering.base import JobResult, SecondaryTierManager
+
+logger = init_logger("vllm.shared_pool_tier")   # under "vllm", so it appears in vLLM's log
 
 
 def chunk_layout(offloading_spec, slot_bytes):
@@ -44,13 +50,16 @@ class SharedPoolTier(SecondaryTierManager):
     medium: ClassVar[Medium] = Medium.CPU
 
     def __init__(self, offloading_spec, primary_kv_view, tier_type, pool_bytes=None, pool_name="kvpool",
-                 site=None, copy_threads=4, backpressure_detector=None):
+                 site=None, copy_threads=4, verify_checksums=False, backpressure_detector=None):
         super().__init__(offloading_spec=offloading_spec, primary_kv_view=primary_kv_view,
                          tier_type=tier_type, backpressure_detector=backpressure_detector)
         # primary CPU tier as (num_chunks, chunk_bytes) bytes; chunk i is row i
         self.primary = np.asarray(primary_kv_view).view(np.uint8)
         self.site = site or offloading_spec.config.engine_id
         self.pool = KVPool(pool_name, chunk_layout(offloading_spec, self.block_size_bytes), pool_bytes)
+        self.verify_checksums = bool(verify_checksums)
+        logger.info("Shared KV pool %r: %s, site %r, checksum verification %s", pool_name, self.pool.stats(),
+                    self.site, "on" if self.verify_checksums else "off")
         self.copier = ThreadPoolExecutor(int(copy_threads), thread_name_prefix="kvpool-copy")
         self.in_flight = set()             # futures of submitted copies
         self.in_flight_lock = threading.Lock()
@@ -111,9 +120,13 @@ class SharedPoolTier(SecondaryTierManager):
     def _store(self, job_id, slot_of, chunk_of):
         start = time.monotonic()
         try:
+            checksums = {}
             for key, slot in slot_of.items():
-                self.pool.slots[slot] = self.primary[chunk_of[key]]
-            self.pool.mark_ready(slot_of)
+                source = self.primary[chunk_of[key]]
+                self.pool.slots[slot] = source
+                if self.verify_checksums:
+                    checksums[key] = checksum(source)
+            self.pool.mark_ready(slot_of, checksums)
             self.finished.put(JobResult(job_id=job_id, success=True, transfer_time=time.monotonic() - start,
                                         transfer_bytes=len(slot_of) * self.block_size_bytes))
         except Exception:
@@ -124,13 +137,20 @@ class SharedPoolTier(SecondaryTierManager):
     def _load(self, job_id, slot_of, chunk_of, num_requested):
         start = time.monotonic()
         try:
+            expected = self.pool.recorded_checksums(slot_of) if self.verify_checksums else {}
+            loaded = []
             for key, slot in slot_of.items():
+                if expected.get(key) is not None and checksum(self.pool.slots[slot]) != expected[key]:
+                    logger.error("KV pool checksum mismatch for chunk %s in slot %d; not loading it",
+                                 key.hex(), slot)
+                    continue
                 self.primary[chunk_of[key]] = self.pool.slots[slot]
-            complete = len(slot_of) == num_requested
+                loaded.append(key)
+            complete = len(loaded) == num_requested
             self.finished.put(JobResult(job_id=job_id, success=complete,
-                                        successful_keys=None if complete else list(slot_of),
+                                        successful_keys=None if complete else loaded,
                                         transfer_time=time.monotonic() - start,
-                                        transfer_bytes=len(slot_of) * self.block_size_bytes))
+                                        transfer_bytes=len(loaded) * self.block_size_bytes))
         except Exception:
             self.finished.put(JobResult(job_id=job_id, success=False))
             raise

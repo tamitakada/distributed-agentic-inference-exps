@@ -17,6 +17,7 @@
 #   KV_CPU_BYTES   size of this instance's own CPU tier in bytes (required with KV_POOL_BYTES)
 #   KV_POOL_NAME   pool name; instances with the same name share the pool   (default: kvpool)
 #   KV_SITE        this instance's name in the pool                         (default: instance-<PORT>)
+#   KV_POOL_VERIFY 1 = checksum every chunk stored and loaded (for testing)  (default: 0)
 set -euo pipefail
 
 DEVICE_UUID=$1
@@ -45,7 +46,8 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
    "offload_prompt_only": false,
    "secondary_tiers": [{"type": "SharedPoolTier", "module_path": "shared_pool_tier",
                         "pool_name": "${KV_POOL_NAME:-kvpool}", "pool_bytes": $KV_POOL_BYTES,
-                        "site": "${KV_SITE:-instance-$PORT}"}]}}
+                        "site": "${KV_SITE:-instance-$PORT}",
+                        "verify_checksums": $([ "${KV_POOL_VERIFY:-0}" = 1 ] && echo true || echo false)}]}}
 JSON
 )")
 fi

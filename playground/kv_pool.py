@@ -10,13 +10,21 @@ with an error instead of reading chunks they would misinterpret.
 
 A chunk becomes visible to lookups only after its bytes are fully written (`ready`), and a slot
 that is being read (`pins` > 0) is never evicted. Eviction is least-recently-used.
+
+Optionally, writers record a CRC32 checksum of each chunk, so readers (and `verify`) can check that
+the bytes read back are the bytes that were written.
+
+Check a pool from the command line (best while no instance is using it):
+    python3 kv_pool.py verify <name>
 """
 import json
 import mmap
 import os
 import sqlite3
+import sys
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 
 import numpy as np
@@ -30,17 +38,25 @@ CREATE TABLE IF NOT EXISTS chunks (
     owner     TEXT NOT NULL,              -- instance that stored the chunk
     ready     INTEGER NOT NULL DEFAULT 0, -- 1 once the slot holds the complete chunk
     pins      INTEGER NOT NULL DEFAULT 0, -- reads in progress: the slot must not be reused
+    checksum  INTEGER,                    -- CRC32 of the chunk, if the writer recorded one
     stored_at REAL,
     last_used REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunks_by_use ON chunks (ready, pins, last_used);
 """
+POOL_FORMAT = 2   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+
+
+def checksum(data):
+    return zlib.crc32(data)
 
 
 class KVPool:
     def __init__(self, name, layout, pool_bytes, directory="/dev/shm"):
         """layout: dict describing one chunk; must include "slot_bytes". pool_bytes is only used
-        by the process that creates the pool."""
+        by the process that creates the pool. layout=None opens an existing pool whatever its layout."""
+        if layout is not None:
+            layout = {**layout, "pool_format": POOL_FORMAT}
         self.db_path = os.path.join(directory, f"{name}.db")
         self.data_path = os.path.join(directory, f"{name}.data")
         self._local = threading.local()   # one SQLite connection per thread
@@ -50,7 +66,11 @@ class KVPool:
                 if statement.strip():
                     db.execute(statement)
             row = db.execute("SELECT value FROM meta WHERE name = 'layout'").fetchone()
-            if row is None:
+            if row is None and layout is None:
+                raise ValueError(f"no KV pool named {name!r} in {directory}")
+            if layout is None:
+                layout = json.loads(row[0])
+            elif row is None:
                 num_slots = int(pool_bytes) // layout["slot_bytes"]
                 if num_slots < 1:
                     raise ValueError(f"pool_bytes={pool_bytes} is smaller than one chunk ({layout['slot_bytes']} B)")
@@ -103,11 +123,13 @@ class KVPool:
                 reserved[key] = slot
         return reserved
 
-    def mark_ready(self, keys):
+    def mark_ready(self, keys, checksums=None):
+        """checksums: optional {key: checksum(chunk bytes)}, recorded for later verification."""
         now = time.time()
+        checksums = checksums or {}
         with self._transaction() as db:
-            db.executemany("UPDATE chunks SET ready = 1, stored_at = ?, last_used = ? WHERE key = ?",
-                           ((now, now, k) for k in keys))
+            db.executemany("UPDATE chunks SET ready = 1, checksum = ?, stored_at = ?, last_used = ? WHERE key = ?",
+                           ((checksums.get(k), now, now, k) for k in keys))
 
     def release(self, keys):
         """Undo reserve() for chunks whose data could not be written."""
@@ -133,6 +155,18 @@ class KVPool:
     def unpin(self, keys):
         with self._transaction() as db:
             db.executemany("UPDATE chunks SET pins = pins - 1 WHERE key = ?", ((k,) for k in keys))
+
+    def recorded_checksums(self, keys):
+        rows = self._db().execute(f"SELECT key, checksum FROM chunks WHERE key IN ({','.join('?' * len(keys))})",
+                                  list(keys)).fetchall()
+        return dict(rows)
+
+    def verify(self):
+        """Recompute the checksum of every ready chunk that has one. Returns (checked, list of bad keys)."""
+        rows = self._db().execute("SELECT key, slot, checksum FROM chunks "
+                                  "WHERE ready = 1 AND checksum IS NOT NULL").fetchall()
+        bad = [key for key, slot, crc in rows if checksum(self.slots[slot]) != crc]
+        return len(rows), bad
 
     def stats(self):
         db = self._db()
@@ -172,3 +206,13 @@ class KVPool:
             os.ftruncate(fd, size)   # tmpfs allocates the memory as slots are written
         finally:
             os.close(fd)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "verify":
+        sys.exit(__doc__)
+    pool = KVPool(sys.argv[2], layout=None, pool_bytes=None)
+    checked, bad = pool.verify()
+    print(f"pool {sys.argv[2]!r}: {pool.stats()['ready_chunks']} chunks, {checked} with checksums, "
+          f"{len(bad)} corrupted")
+    sys.exit(1 if bad else 0)

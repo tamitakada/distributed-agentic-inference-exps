@@ -5,6 +5,9 @@
                         reference. The other instance ("Y"), which has not seen the prompt, must then
                         load it from the pool and reproduce the reference exactly (tokens and
                         log-probabilities). The two instances alternate roles from prompt to prompt.
+                        With --tokens-only, only the tokens must match: use this when the pool's KV
+                        was computed in a batch with other requests, which rounds slightly differently
+                        from the reference computed alone (byte integrity is checked by checksums).
   stress --seeds S ...  Requests on both instances at once, so both store to, load from and race on
                         the pool concurrently. Round 1: group 1 on A while group 2 on B (concurrent
                         stores). Round 2: group 1 on B and group 2 on A (concurrent loads of the other
@@ -50,7 +53,7 @@ def check(args, urls):
         shared = probe(urls[y], prompt)
         first, lp = compare(reference, shared)
         loaded = shared["connector_hit_tokens"] > 0
-        ok = loaded and first is None and lp == 0
+        ok = loaded and first is None and (lp == 0 or args.tokens_only)
         failures += not ok
         print(f"seed {seed}: {x} computes, {y} loads from the pool")
         for name, run in [(f"cold {x}", cold), (f"ref {x}", reference), (f"pool {y}", shared)]:
@@ -101,6 +104,7 @@ def main():
     p.add_argument("--pool-db", required=True, help="the pool's index, /dev/shm/<KV_POOL_NAME>.db")
     p.add_argument("--seeds", type=int, nargs="+", required=True)
     p.add_argument("--prompt-tokens", type=int, default=4000)
+    p.add_argument("--tokens-only", action="store_true", help="check: only the output tokens must match")
     p.add_argument("--out", required=True)
     args = p.parse_args()
 

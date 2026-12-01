@@ -96,6 +96,10 @@ identical output):
 
     KV_CPU_BYTES=$((4 * 2**30)) KV_POOL_BYTES=$((16 * 2**30)) MODEL=Qwen/Qwen3-4B ./test_kv_pool.sh <UUID> 8100
 
+`KV_POOL_VERIFY=1` records a CRC32 checksum of every chunk stored and checks it on every load (a failing
+chunk is logged as `KV pool checksum mismatch` and recomputed instead of loaded). It costs CPU time, so it
+is meant for testing. `python3 kv_pool.py verify <pool name>` checks every chunk of a pool offline.
+
 Two instances sharing one pool (step 2): KV computed on one is loaded by the other, live and under
 concurrent load, and must reproduce the reference output exactly:
 
