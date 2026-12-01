@@ -3,9 +3,12 @@
 Usage:
     python3 check_kv_pool.py --url http://127.0.0.1:8100 --out cold.json [--prompt-tokens 8000]
 
-Saves the generated token ids (greedy, so the same KV must give the same output), the request
-latency, and how many prompt tokens were served from vLLM's GPU prefix cache and from the
-offloading connector (CPU tier or shared pool) for this request.
+Saves the generated token ids and their log-probabilities (greedy decoding), the request latency,
+and how many prompt tokens were served from vLLM's GPU prefix cache and from the offloading
+connector (CPU tier or shared pool) for this request.
+
+The prompt is a random --pattern-tokens sequence repeated to --prompt-tokens. The model then predicts
+the continuation confidently, so tiny numerical differences do not flip the greedy choice.
 """
 import argparse
 import json
@@ -34,14 +37,16 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--prompt-tokens", type=int, default=8000)
     p.add_argument("--output-tokens", type=int, default=64)
+    p.add_argument("--pattern-tokens", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
     model = json.load(urllib.request.urlopen(f"{args.url}/v1/models"))["data"][0]["id"]
     rng = random.Random(args.seed)
-    prompt = [rng.randrange(1000, 100_000) for _ in range(args.prompt_tokens)]
+    pattern = [rng.randrange(1000, 100_000) for _ in range(args.pattern_tokens)]
+    prompt = (pattern * (args.prompt_tokens // len(pattern) + 1))[:args.prompt_tokens]
     body = {"model": model, "prompt": prompt, "max_tokens": args.output_tokens, "temperature": 0.0,
-            "ignore_eos": True, "return_token_ids": True}
+            "ignore_eos": True, "return_token_ids": True, "logprobs": 1}
 
     before = read_counters(args.url)
     start = time.monotonic()
@@ -52,6 +57,7 @@ def main():
     after = read_counters(args.url)
 
     result = {"output_token_ids": response["choices"][0]["token_ids"],
+              "output_logprobs": response["choices"][0]["logprobs"]["token_logprobs"],
               "latency_s": latency,
               **{k: after[k] - before[k] for k in COUNTERS},
               "prompt_tokens": len(prompt)}
