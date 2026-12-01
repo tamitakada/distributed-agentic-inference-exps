@@ -10,6 +10,8 @@ Sessions start as a Poisson process. Each session replays its turns:
   -> wait the recorded user think time -> next prompt.
 Prompts are synthetic token IDs. Each agent keeps its own growing token sequence, so prefix-cache
 reuse in vLLM matches what a real harness would send.
+--token-scale f multiplies every prompt, cached-prefix and output length by f (default 1 = as recorded),
+e.g. to fit long sessions into a small GPU; timing and session structure are unchanged.
 
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, sampled session ids
@@ -19,6 +21,7 @@ Outputs in --out-dir:
 import argparse
 import asyncio
 import json
+import math
 import os
 import random
 import time
@@ -26,6 +29,28 @@ import time
 import aiohttp
 
 VOCAB = (1000, 100_000)   # random prompt tokens come from this ID range (stays clear of special tokens)
+
+
+def scale_trace(trace, factor):
+    """Multiply all token counts of a session by factor. Rounding down keeps each agent's context
+    growing monotonically (floor(a + b) >= floor(a) + floor(b)), so prefix reuse is preserved."""
+    def scale_calls(calls):
+        return [{**c,
+                 "prompt_tokens": max(1, math.floor(c["prompt_tokens"] * factor)),
+                 "cache_read": math.floor(c["cache_read"] * factor),
+                 "output_tokens": max(1, math.floor(c["output_tokens"] * factor)),
+                 "subagents": [scale_calls(sub) for sub in c["subagents"]]}
+                for c in calls]
+
+    def max_context(calls):
+        return max(max([c["prompt_tokens"] + c["output_tokens"]] + [max_context(s) for s in c["subagents"]])
+                   for c in calls)
+
+    turns = []
+    for t in trace["turns"]:
+        calls = scale_calls(t["calls"])
+        turns.append({**t, "calls": calls, "max_context": max_context(calls)})
+    return {**trace, "turns": turns}
 
 
 class JsonlLog:
@@ -150,6 +175,8 @@ async def main(args):
         traces = [json.loads(line) for line in f]
     rng = random.Random(args.seed)
     sessions = rng.sample(traces, args.num_sessions)
+    if args.token_scale != 1:
+        sessions = [scale_trace(s, args.token_scale) for s in sessions]
     os.makedirs(args.out_dir, exist_ok=True)
 
     connector = aiohttp.TCPConnector(limit=0)   # no client-side connection cap (it would add queueing)
@@ -188,4 +215,6 @@ if __name__ == "__main__":
                    help="mean seconds between session starts (Poisson process)")
     p.add_argument("--duration", type=float, required=True, help="replay time limit in seconds")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--token-scale", type=float, default=1.0,
+                   help="multiply all prompt/output token counts by this factor (e.g. 0.3 for small GPUs)")
     asyncio.run(main(p.parse_args()))
