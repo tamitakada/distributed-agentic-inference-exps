@@ -68,9 +68,14 @@ wait
 
 - `calls.jsonl`: one row per LLM call: session/turn/agent/call index, `start_time`, `prompt_tokens`,
   `output_tokens` (from vLLM's usage), `cached_tokens` and `cache_hit_rate`, `ttft_s` (queueing + prefill),
-  `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`).
-- `events.jsonl`: `session_start`, `turn_start`, `session_end`, `session_clipped` (turn index and the
-  context it needed vs. `max_model_len`), `session_cut` (stopped by the time limit).
+  `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `instance`, `moved`
+  (true on the first call of a turn that moved the session), `request_id`.
+- `events.jsonl`, per session: `session_start` (`instance`, `turns_total`), `turn_start` (`turn`, `instance`,
+  and `moved_from` when the session moved for this turn), then one of `session_end`, `session_clipped`
+  (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).
+  Per run: `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
+  `duration` or `all_sessions_finished`; `sessions_started`, `sessions_available`, `sessions_exhausted`,
+  `sessions_cut`, `sessions_failed`).
 - `config.json`: arguments, model, `max_model_len`, number of sessions available.
 - `gpu_<PORT>.csv`, one per instance: one row per second.
   - From the GPU: `power_w`, `energy_j` (cumulative), `gpu_util_pct`, `sm_clock_mhz`, `temp_c`. For a MIG slice
@@ -168,21 +173,25 @@ Tests:
 
 ## Routing sessions across instances (step 4)
 
-With several `--url`s, one `replay/replay.py` client spreads sessions over the instances. New sessions start on
-the instance with the fewest active sessions; subagents start where their parent is. Per LLM call:
+With several `--url`s, one `replay/replay.py` client spreads sessions over the instances, routing at turn
+boundaries. A session's first turn runs on the instance with the fewest active sessions; at the start of
+every later turn the policy picks the instance for that whole turn (all its LLM calls, subagents included):
 
     --policy sticky         stay on the session's instance (never moves)
     --policy least_loaded   go to the instance with the fewest calls in progress
     --policy threshold      stay, unless another instance has at least --move-threshold (default 2) fewer
 
-A call on another instance than the agent's previous call "moves" the agent (`moved` in calls.jsonl). With
-`--on-move wait` its KV is loaded from the shared pool (over the emulated link: it may wait); with
-`--on-move recompute` the instance computes it instead (`max_load_tokens: 0`). Each call is sent with an
+A turn on another instance than the session's previous turn "moves" the session (`moved_from` in its
+`turn_start` event, `moved` on the turn's first call). With `--on-move wait` that first call loads the
+session's KV from the shared pool (over the emulated link: it may wait); with `--on-move recompute` it
+computes it instead (`max_load_tokens: 0`). The turn's later calls find the KV on their instance. Each call is sent with an
 `X-Request-Id` (`request_id` in calls.jsonl) that is part of vLLM's request id, so it can be joined with the
 pool's `transfers` (trigger) and `waits` (req_id) in the run's `kv_pool.db`.
 
-Sessions keep arriving until `--duration`, drawn from the trace in shuffled order (repeating if it runs
-out; `repeat` in the session_start event). Runs start empty, so leave out a warm-up period when analyzing.
+Sessions arrive in a shuffled order, each at most once. The run ends at `--duration`, or as soon as every
+session has started and finished. If the trace runs out before `--duration`, no more sessions start, and
+that is reported on screen and in `events.jsonl` (`sessions_exhausted`, `run_end`). Runs start empty, so
+leave out a warm-up period when analyzing.
 
 Test (no GPU, about a minute): `apptainer exec "$SIF" python3 tests/test_replay_routing.py`
 

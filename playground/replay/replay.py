@@ -5,8 +5,10 @@ Usage:
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
         [--policy sticky|least_loaded|threshold] [--on-move wait|recompute] [--system-prompt FILE]
 
-Sessions start as a Poisson process until --duration is reached, drawn from the trace in a shuffled
-order (which repeats if the trace runs out). Each session replays its turns:
+Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order. The
+run ends at --duration, or earlier if every session has started and finished; if the trace runs out
+before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
+Each session replays its turns:
   user prompt -> the original number of LLM calls, each with the recorded prompt/output length
   -> after each call: idle for the recorded tool time (subagents are replayed concurrently instead)
   -> wait the recorded user think time -> next prompt.
@@ -17,20 +19,23 @@ starts with that text's tokens (prompt lengths stay as recorded), so sessions sh
 e.g. to fit long sessions into a small GPU; timing and session structure are unchanged.
 --max-context N samples only sessions that fit entirely within N tokens, so none get clipped.
 
-Routing (with several --url): new sessions start on the instance with the fewest active sessions;
-subagents start where their parent is. Then, per LLM call:
+Routing (with several --url) happens at turn boundaries: a session's first turn runs on the instance
+with the fewest active sessions; at the start of every later turn the policy picks the instance for
+the whole turn (all its LLM calls, subagents included):
   sticky        stay on the session's instance
   least_loaded  go to the instance with the fewest calls in progress
   threshold     stay, unless another instance has at least --move-threshold fewer calls in progress
-A call that goes to another instance than the agent's previous call "moves" the agent. Its KV is then
+A turn on another instance than the session's previous turn "moves" the session. Its KV is then
 loaded from the shared pool (--on-move wait; this may wait for the emulated network) or recomputed
-(--on-move recompute).
+(--on-move recompute) by the turn's first call; the turn's later calls find it on their instance.
 
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, ...
-  calls.jsonl    one line per LLM call: instance, moved, request_id (vLLM's X-Request-Id, to join with
-                 the pool's transfers/waits), latency breakdown, token counts, prefix-cache hits
-  events.jsonl   session_start / turn_start / session_end / session_clipped / session_cut
+  calls.jsonl    one line per LLM call: instance, moved (true on the first call of a turn that moved the
+                 session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
+                 latency breakdown, token counts, prefix-cache hits
+  events.jsonl   per session: session_start / turn_start (instance; moved_from on a move) / session_end /
+                 session_clipped / session_cut; per run: sessions_exhausted / run_end
 """
 import argparse
 import asyncio
@@ -78,15 +83,12 @@ class JsonlLog:
 
 
 class Context:
-    """The token sequence one agent (main agent or a subagent) has built up so far, and the instance
-    that served its last call (where its KV is)."""
+    """The token sequence one agent (main agent or a subagent) has built up so far."""
 
-    def __init__(self, rng, shared_prefix, home):
+    def __init__(self, rng, shared_prefix):
         self.rng = rng
         self.shared = shared_prefix   # e.g. the system prompt: the same tokens in every agent
         self.tokens = list(shared_prefix)
-        self.home = home
-        self.calls = 0
 
     def random_tokens(self, n):
         return [self.rng.randrange(*VOCAB) for _ in range(n)]
@@ -106,19 +108,27 @@ class Context:
 
 
 class Router:
-    """Chooses the instance (index into the --url list) for every LLM call."""
+    """Chooses the instance (index into the --url list) for each session turn."""
 
     def __init__(self, num_instances, policy, move_threshold):
         self.policy, self.move_threshold = policy, move_threshold
         self.in_flight = [0] * num_instances   # calls in progress, per instance
-        self.sessions = [0] * num_instances    # active sessions, per instance they started on
+        self.sessions = [0] * num_instances    # active sessions, per instance they are on
 
     @staticmethod
     def least(counts):
         return min(range(len(counts)), key=lambda i: (counts[i], i))
 
     def start_session(self):
+        """Instance for a new session's first turn."""
         instance = self.least(self.sessions)
+        self.sessions[instance] += 1
+        return instance
+
+    def next_turn(self, home):
+        """Instance for a session's next turn; home: where its previous turn ran (where its KV is)."""
+        instance = self.choose(home)
+        self.sessions[home] -= 1
         self.sessions[instance] += 1
         return instance
 
@@ -126,7 +136,6 @@ class Router:
         self.sessions[instance] -= 1
 
     def choose(self, home):
-        """home: where the agent's KV is (its previous call's instance, or where it started)."""
         if self.policy == "sticky":
             return home
         best = self.least(self.in_flight)
@@ -162,12 +171,12 @@ class Replayer:
         self.calls = JsonlLog(f"{out_dir}/calls.jsonl")
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
 
-    async def session(self, index, trace, rng, repeat):
+    async def session(self, index, trace, rng):
         tags = {"session": index, "session_id": trace["session_id"]}
-        start_instance = self.router.start_session()
+        instance = self.router.start_session()   # where the session's turns run (and its KV is)
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
-                          instance=start_instance, repeat=repeat, **tags)
-        context, turn = Context(rng, self.shared_prefix, start_instance), 0
+                          instance=instance, **tags)
+        context, turn = Context(rng, self.shared_prefix), 0
         try:
             for turn, t in enumerate(trace["turns"]):
                 await asyncio.sleep(t["think_time"])
@@ -175,29 +184,33 @@ class Replayer:
                     self.events.write(event="session_clipped", time=time.time(), turn=turn,
                                       needed_context=t["max_context"], max_model_len=self.max_model_len, **tags)
                     return
-                self.events.write(event="turn_start", time=time.time(), turn=turn, **tags)
-                await self.agent(t["calls"], context, rng, {**tags, "turn": turn, "agent": "main"})
+                previous = instance
+                if turn > 0:
+                    instance = self.router.next_turn(previous)
+                moved = instance != previous
+                self.events.write(event="turn_start", time=time.time(), turn=turn, instance=instance,
+                                  **({"moved_from": previous} if moved else {}), **tags)
+                await self.agent(t["calls"], context, rng, instance, moved, {**tags, "turn": turn, "agent": "main"})
             self.events.write(event="session_end", time=time.time(), **tags)
         except asyncio.CancelledError:   # replay time limit reached
             self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
             raise
         finally:
-            self.router.end_session(start_instance)
+            self.router.end_session(instance)
 
-    async def agent(self, calls, context, rng, tags):
-        """Replay one agent loop: LLM call, then tools (idle) and subagents concurrently, repeat."""
+    async def agent(self, calls, context, rng, instance, moved, tags):
+        """Replay one agent loop on `instance`: LLM call, then tools (idle) and subagents concurrently,
+        repeat. moved: the session just moved here, so the first call's prefix KV is elsewhere."""
         for i, call in enumerate(calls):
-            await self.llm_call(call, context, {**tags, "call": i})
-            subagents = [self.agent(sub, Context(rng, self.shared_prefix, context.home), rng,
+            await self.llm_call(call, context, instance, moved and i == 0, {**tags, "call": i})
+            subagents = [self.agent(sub, Context(rng, self.shared_prefix), rng, instance, False,
                                     {**tags, "agent": f"{tags['agent']}/sub{k}"})
                          for k, sub in enumerate(call["subagents"])]
             await asyncio.gather(asyncio.sleep(call["tool_idle"]), *subagents)
 
-    async def llm_call(self, call, context, tags):
+    async def llm_call(self, call, context, instance, moved, tags):
         n_out = call["output_tokens"]
         prompt = context.next_prompt(call["prompt_tokens"], call["cache_read"])
-        instance = self.router.choose(context.home)
-        moved = context.calls > 0 and instance != context.home
         request_id = f"s{tags['session']}-t{tags['turn']}-{tags['agent'].replace('/', '.')}-c{tags['call']}-" \
                      f"{uuid.uuid4().hex[:6]}"
         body = {"model": self.model, "prompt": prompt, "temperature": 0.0,
@@ -238,7 +251,6 @@ class Replayer:
                 record["cached_tokens"], record["cache_hit_rate"] = 0, 0.0
             self.calls.write(**record)
         context.append_output(output_ids[:n_out], n_out)
-        context.home, context.calls = instance, context.calls + 1
 
 
 async def cached_tokens_reported(http, url, model):
@@ -261,17 +273,6 @@ async def tokenize(http, url, model, text):
                                                   "add_special_tokens": False}) as resp:
         resp.raise_for_status()
         return (await resp.json())["tokens"]
-
-
-def session_order(traces, rng):
-    """Endless stream of (trace, repeat): the traces in a shuffled order, reshuffled each time through."""
-    repeat = 0
-    while True:
-        order = list(traces)
-        rng.shuffle(order)
-        for trace in order:
-            yield trace, repeat
-        repeat += 1
 
 
 async def main(args):
@@ -306,33 +307,51 @@ async def main(args):
                 shared_prefix = await tokenize(http, args.url[0], model, f.read())
             print(f"shared system prompt: {len(shared_prefix)} tokens")
 
+        start = time.time()
         with open(f"{args.out_dir}/config.json", "w") as f:
             json.dump({**vars(args), "model": model, "max_model_len": max_model_len,
                        "cached_tokens_reported": cache_reported, "system_prompt_tokens": len(shared_prefix),
-                       "sessions_available": len(traces), "start_time": time.time()}, f, indent=2)
+                       "sessions_available": len(traces), "start_time": start}, f, indent=2)
 
         router = Router(len(args.url), args.policy, args.move_threshold)
         replayer = Replayer(http, args.url, model, max_model_len, cache_reported, router, args.on_move,
                             shared_prefix, args.out_dir)
         rng = random.Random(args.seed)
-        tasks = []
+        order = list(traces)
+        rng.shuffle(order)          # each session at most once
+        tasks, exhausted = [], False
         try:
             async with asyncio.timeout(args.duration):
-                for i, (trace, repeat) in enumerate(session_order(traces, rng)):
+                for i, trace in enumerate(order):
                     if args.token_scale != 1:
                         trace = scale_trace(trace, args.token_scale)
                     session_rng = random.Random(f"{args.seed}-{i}")
-                    tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng, repeat)))
-                    await asyncio.sleep(rng.expovariate(1 / args.mean_interarrival))
+                    tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng)))
+                    if i < len(order) - 1:
+                        await asyncio.sleep(rng.expovariate(1 / args.mean_interarrival))
+                exhausted = True
+                replayer.events.write(event="sessions_exhausted", time=time.time(), sessions_started=len(tasks))
+                print(f"ran out of sessions: all {len(order)} sessions of the trace have started "
+                      f"({time.time() - start:.0f}s into the run); waiting for them to finish")
+                await asyncio.gather(*tasks, return_exceptions=True)
+            reason = "all_sessions_finished"
         except TimeoutError:
-            print(f"time limit of {args.duration}s reached; aborting in-flight sessions")
+            reason = "duration"
         for t in tasks:
             t.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)   # let cancelled sessions log themselves
         errors = [r for r in results if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError)]
+        cut = sum(isinstance(r, asyncio.CancelledError) for r in results)
+        replayer.events.write(event="run_end", time=time.time(), reason=reason, sessions_started=len(tasks),
+                              sessions_available=len(order), sessions_exhausted=exhausted, sessions_cut=cut,
+                              sessions_failed=len(errors))
         for error in errors:
             print(f"session failed: {type(error).__name__}: {error}")
-        print(f"replayed {len(tasks)} sessions ({len(errors)} failed)")
+        print(f"run ended after {time.time() - start:.0f}s: "
+              + ("every session finished before the time limit" if reason == "all_sessions_finished"
+                 else f"time limit of {args.duration:.0f}s reached; {cut} sessions still running were cut"))
+        print(f"started {len(tasks)} of {len(order)} sessions ({len(errors)} failed)"
+              + ("; the trace ran out of sessions before the time limit" if exhausted else ""))
 
 
 if __name__ == "__main__":
@@ -343,7 +362,8 @@ if __name__ == "__main__":
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mean-interarrival", type=float, required=True,
                    help="mean seconds between session starts (Poisson process)")
-    p.add_argument("--duration", type=float, required=True, help="replay time limit in seconds")
+    p.add_argument("--duration", type=float, required=True,
+                   help="replay time limit in seconds (the run ends earlier if every session has finished)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--token-scale", type=float, default=1.0,
                    help="multiply all prompt/output token counts by this factor (e.g. 0.3 for small GPUs)")
@@ -356,5 +376,5 @@ if __name__ == "__main__":
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")
     p.add_argument("--on-move", choices=["wait", "recompute"], default="wait",
-                   help="when an agent moves: load its KV from the shared pool, or recompute it")
+                   help="when a session moves: load its KV from the shared pool, or recompute it")
     asyncio.run(main(p.parse_args()))

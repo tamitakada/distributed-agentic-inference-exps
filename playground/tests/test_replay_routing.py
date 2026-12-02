@@ -4,11 +4,16 @@
 
 Starts two mock vLLM servers, which record every request they receive, generates a small trace, runs
 replay.py under each policy and on-move setting, and checks the results against what the servers
-actually received: each call reached the instance it logged, with its X-Request-Id; sticky never moves;
-'moved' marks exactly the calls on another instance than the agent's previous call; with --on-move
-recompute exactly the moved calls opt out of loading; every prompt starts with the shared system prompt;
-sessions keep arriving after the trace is used up. (The mock servers print errors when the replay aborts
-their streams at its time limit; that is expected.)
+actually received:
+  - each call reached the instance it logged, with its X-Request-Id; every prompt starts with the
+    shared system prompt; no session is replayed twice
+  - routing happens at turn boundaries: every call of a turn (subagents included) runs on the instance
+    of its turn_start event; moved_from is set exactly when that differs from the previous turn's; only
+    the first call of a moved turn is marked 'moved', and with --on-move recompute exactly those calls
+    opt out of loading; sticky never moves
+  - the run ends at --duration, or earlier once every session has finished; running out of sessions
+    is reported (sessions_exhausted, run_end)
+(The mock servers print errors when the replay aborts their streams at its time limit; that is expected.)
 """
 import collections, json, os, random, subprocess, sys, tempfile, time
 
@@ -36,7 +41,7 @@ web.run_app(app, host="127.0.0.1", port=port, print=None)
 '''
 
 
-def make_inputs():
+def make_inputs(sessions=12, turns=3):
     rng = random.Random(1)
 
     def calls(n, start, sub=False):
@@ -52,16 +57,18 @@ def make_inputs():
         return out
 
     with open("traces.jsonl", "w") as f:
-        for s in range(6):
-            t1 = calls(4, 300, sub=True)
-            t2 = calls(3, t1[-1]["prompt_tokens"] + 80)
-            turns = [{"think_time": 0, "max_context": 2000, "calls": t1},
-                     {"think_time": 0.3, "max_context": 2000, "calls": t2}]
-            f.write(json.dumps({"session_id": f"S{s}", "turns": turns}) + "\n")
+        for s in range(sessions):
+            all_turns, start = [], 300
+            for t in range(turns):
+                cs = calls(3, start, sub=(t == 0))
+                all_turns.append({"think_time": 0 if t == 0 else 0.3, "max_context": 2000, "calls": cs})
+                start = cs[-1]["prompt_tokens"] + 80
+            f.write(json.dumps({"session_id": f"S{s}", "turns": all_turns}) + "\n")
     with open("system_prompt.txt", "w") as f:
         f.write("You are a helpful agent. " * 8)   # the mock tokenizes one token per character
     with open("mock_vllm.py", "w") as f:
         f.write(MOCK)
+
 
 PORTS = [18401, 18402]
 failures = []
@@ -73,7 +80,7 @@ def check(cond, msg):
         failures.append(msg)
 
 
-def run(name, urls, *extra, duration=6, interarrival=0.4):
+def run(name, urls, *extra, duration=60, interarrival=0.4):
     for port in PORTS:   # truncate (the mocks keep these files open in append mode)
         open(f"received_{port}.jsonl", "w").close()
     out = f"out_{name}"
@@ -81,42 +88,69 @@ def run(name, urls, *extra, duration=6, interarrival=0.4):
            "--duration", str(duration), "--system-prompt", "system_prompt.txt"]
     for port in urls:
         cmd += ["--url", f"http://127.0.0.1:{port}"]
+    start = time.monotonic()
     proc = subprocess.run(cmd + list(extra), capture_output=True, text=True)
+    elapsed = time.monotonic() - start
     calls = [json.loads(l) for l in open(f"{out}/calls.jsonl")]
     events = [json.loads(l) for l in open(f"{out}/events.jsonl")]
     received = {}
     for port in PORTS:
-        if os.path.exists(f"received_{port}.jsonl"):
-            for l in open(f"received_{port}.jsonl"):
-                r = json.loads(l)
-                if r["request_id"]:
-                    received[r["request_id"]] = r
-    print(f"[{name}] {len(calls)} calls, {sum(e['event'] == 'session_start' for e in events)} sessions; "
-          f"replay said: {proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else proc.stderr[-300:]}")
-    return calls, events, received, proc
+        for l in open(f"received_{port}.jsonl"):
+            r = json.loads(l)
+            if r["request_id"]:
+                received[r["request_id"]] = r
+    print(f"[{name}] {len(calls)} calls, {sum(e['event'] == 'session_start' for e in events)} sessions, "
+          f"{elapsed:.1f}s; replay said: {proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else proc.stderr[-300:]}")
+    return calls, events, received, proc, elapsed
 
 
 def common(calls, events, received, proc, ports):
     ok_calls = [c for c in calls if c["status"] == "ok"]
-    check("0 failed" in proc.stdout, "no session failed")
+    check("(0 failed)" in proc.stdout, "no session failed")
     check(all(c["status"] in ("ok", "aborted") for c in calls), "no call errors")
     check(all(c["request_id"] in received for c in ok_calls), "every completed call reached a server with its X-Request-Id")
     check(all(received[c["request_id"]]["port"] == ports[c["instance"]] for c in ok_calls),
           "each call went to the instance it logged")
     system = [1000 + ord(ch) % 5000 for ch in open("system_prompt.txt").read()]
-    heads = [received[c["request_id"]] for c in ok_calls]
-    check(all(h["head"] == system[:len(h["head"])] for h in heads),
+    check(all(received[c["request_id"]]["head"] == system[:len(received[c["request_id"]]["head"])] for c in ok_calls),
           f"every prompt starts with the {len(system)}-token shared system prompt")
-    repeats = [e["repeat"] for e in events if e["event"] == "session_start"]
-    check(max(repeats) >= 1, f"sessions kept arriving after the 6 traces were used up (repeat up to {max(repeats)})")
+    ids = [e["session_id"] for e in events if e["event"] == "session_start"]
+    check(len(ids) == len(set(ids)), f"no session replayed twice ({len(ids)} sessions)")
+    ends = [e for e in events if e["event"] == "run_end"]
+    check(len(ends) == 1 and events[-1]["event"] == "run_end", "exactly one run_end event, the last one")
+    check_turns(ok_calls, events)
     return ok_calls
 
 
-def per_agent(calls):
-    agents = collections.defaultdict(list)
-    for c in sorted(calls, key=lambda c: c["start_time"]):
-        agents[(c["session"], c["agent"])].append(c)
-    return agents
+def check_turns(ok_calls, events):
+    """Turn-level routing: instances per turn, moved_from, and which calls are marked moved."""
+    turn_instance, problems = {}, []
+    by_session = collections.defaultdict(list)
+    for e in events:
+        if "session" in e:
+            by_session[e["session"]].append(e)
+    for session, evs in by_session.items():
+        start = next(e for e in evs if e["event"] == "session_start")
+        previous = start["instance"]
+        for e in (e for e in evs if e["event"] == "turn_start"):
+            turn_instance[(session, e["turn"])] = e["instance"]
+            if e["turn"] == 0 and e["instance"] != start["instance"]:
+                problems.append(f"session {session}: first turn not on its start instance")
+            if ("moved_from" in e) != (e["instance"] != previous) or e.get("moved_from", previous) != previous:
+                problems.append(f"session {session} turn {e['turn']}: moved_from does not match the previous turn")
+            previous = e["instance"]
+    for c in ok_calls:
+        if c["instance"] != turn_instance[(c["session"], c["turn"])]:
+            problems.append(f"call {c['request_id']} not on its turn's instance")
+    moved_turns = {(e["session"], e["turn"]) for e in events if "moved_from" in e}
+    marked = {c["request_id"] for c in ok_calls if c["moved"]}
+    expected = {c["request_id"] for c in ok_calls
+                if (c["session"], c["turn"]) in moved_turns and c["agent"] == "main" and c["call"] == 0}
+    if marked != expected:
+        problems.append(f"'moved' calls differ from the first calls of moved turns ({len(marked)} vs {len(expected)})")
+    check(not problems, "every call (subagents too) ran on its turn's instance; moved_from and 'moved' match "
+                        "the turn-level moves" + (f": {problems[:3]}" if problems else ""))
+    return moved_turns
 
 
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
@@ -124,41 +158,66 @@ make_inputs()
 procs = [subprocess.Popen([sys.executable, "mock_vllm.py", str(p), "4096"], stderr=subprocess.DEVNULL) for p in PORTS]
 time.sleep(2)
 try:
-    calls, events, received, proc = run("single", [PORTS[0]])
+    calls, events, received, proc, _ = run("single", [PORTS[0]])
     ok = common(calls, events, received, proc, PORTS[:1])
     check(all(c["instance"] == 0 and not c["moved"] for c in ok), "one instance: everything on it, nothing moves")
 
-    calls, events, received, proc = run("sticky", PORTS, "--policy", "sticky")
+    calls, events, received, proc, _ = run("sticky", PORTS, "--policy", "sticky")
     ok = common(calls, events, received, proc, PORTS)
     starts = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
     check(set(starts.values()) == {0, 1}, "new sessions start on both instances")
-    check(all(c["instance"] == starts[c["session"]] for c in ok), "every call (subagents too) stays on its session's instance")
-    check(not any(c["moved"] for c in ok), "nothing moves")
+    check(all(c["instance"] == starts[c["session"]] for c in ok), "every call stays on its session's instance")
+    check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events), "nothing moves")
     check(not any(r["kv"] for r in received.values()), "no request opted out of loading")
 
     for on_move in ["wait", "recompute"]:
-        calls, events, received, proc = run(f"least_{on_move}", PORTS, "--policy", "least_loaded", "--on-move", on_move,
-                                            interarrival=0.2)
+        calls, events, received, proc, _ = run(f"least_{on_move}", PORTS, "--policy", "least_loaded",
+                                               "--on-move", on_move, interarrival=0.15)
         ok = common(calls, events, received, proc, PORTS)
         moved = [c for c in ok if c["moved"]]
-        check(len(moved) > 0, f"agents moved ({len(moved)} of {len(ok)} calls)")
-        agents = per_agent(ok)
-        check(all(c["moved"] == (i > 0 and c["instance"] != prev["instance"])
-                  for calls_ in agents.values() for i, (prev, c) in enumerate(zip([None] + calls_, calls_))),
-              "'moved' marks exactly the calls on another instance than the agent's previous call")
+        check(len(moved) > 0, f"sessions moved at turn boundaries ({len(moved)} moved turns)")
         opted = {c["request_id"] for c in ok if received[c["request_id"]]["kv"] == {"max_load_tokens": 0}}
         expected = {c["request_id"] for c in moved} if on_move == "recompute" else set()
-        check(opted == expected, f"on-move {on_move}: {'only moved calls' if expected else 'no call'} opted out of loading")
+        check(opted == expected, f"on-move {on_move}: {'only the first calls of moved turns' if expected else 'no call'} "
+                                 f"opted out of loading")
 
-    calls, events, received, proc = run("threshold_high", PORTS, "--policy", "threshold", "--move-threshold", "1000",
-                                        interarrival=0.2)
+    calls, events, received, proc, _ = run("threshold_high", PORTS, "--policy", "threshold", "--move-threshold", "1000",
+                                           interarrival=0.15)
     ok = common(calls, events, received, proc, PORTS)
     check(not any(c["moved"] for c in ok), "threshold too high to reach: nothing moves")
 
-    calls, events, received, proc = run("threshold_1", PORTS, "--policy", "threshold", "--move-threshold", "1",
-                                        interarrival=0.1)
+    calls, events, received, proc, _ = run("threshold_1", PORTS, "--policy", "threshold", "--move-threshold", "1",
+                                           interarrival=0.1)
     ok = common(calls, events, received, proc, PORTS)
-    check(any(c["moved"] for c in ok), f"threshold 1 under load: agents move ({sum(c['moved'] for c in ok)} calls)")
+    check(any(c["moved"] for c in ok), f"threshold 1 under load: sessions move ({sum(c['moved'] for c in ok)} turns)")
+
+    print("-- how the run ends")
+    calls, events, received, proc, elapsed = run("all_finish", PORTS, duration=120, interarrival=0.2)
+    common(calls, events, received, proc, PORTS)
+    end = events[-1]
+    check(sum(e["event"] == "session_start" for e in events) == 12, "all 12 sessions of the trace started, once each")
+    check(any(e["event"] == "sessions_exhausted" for e in events) and end["sessions_exhausted"],
+          "running out of sessions was recorded")
+    check(end["reason"] == "all_sessions_finished" and sum(e["event"] == "session_end" for e in events) == 12,
+          "the run ended because every session finished")
+    check(elapsed < 60, f"and it stopped early ({elapsed:.0f}s of the 120s limit)")
+    check("ran out of sessions" in proc.stdout and "trace ran out of sessions" in proc.stdout,
+          "the output reports that the trace ran out")
+
+    calls, events, received, proc, elapsed = run("time_limit", PORTS, duration=2, interarrival=0.5)
+    common(calls, events, received, proc, PORTS)
+    end = events[-1]
+    cut = sum(e["event"] == "session_cut" for e in events)
+    check(end["reason"] == "duration" and not end["sessions_exhausted"]
+          and not any(e["event"] == "sessions_exhausted" for e in events), "the time limit ended the run, trace not exhausted")
+    check(cut > 0 and end["sessions_cut"] == cut, f"sessions still running were cut ({cut}) and counted")
+    check(elapsed < 10, f"it stopped at the limit ({elapsed:.1f}s)")
+
+    calls, events, received, proc, elapsed = run("exhausted_then_limit", PORTS, duration=1.5, interarrival=0.01)
+    common(calls, events, received, proc, PORTS)
+    end = events[-1]
+    check(end["reason"] == "duration" and end["sessions_exhausted"] and end["sessions_cut"] > 0,
+          "trace ran out, then the time limit cut the sessions still running; both reported")
 finally:
     for p in procs:
         p.terminate()
