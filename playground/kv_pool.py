@@ -1,18 +1,26 @@
-"""A KV chunk pool in shared host memory that several processes (vLLM instances) can use at once.
+"""A KV chunk pool in shared host memory that several processes (vLLM instances) can use at once,
+with an emulated network between the instances ("sites").
 
 Two files per pool, both in /dev/shm:
   <name>.data  fixed-size slots, one KV chunk each, memory-mapped by every process
-  <name>.db    SQLite index: which chunk key is in which slot, plus a list of free slots
+  <name>.db    SQLite index: chunks, free slots, sites, links, scheduled transfers
 
-The first process to open a pool creates it with the given size and records the layout of a
-chunk (model, dtype, chunk bytes, ...). Later processes must have the same layout, or they fail
-with an error instead of reading chunks they would misinterpret.
+The first process to open a pool creates it with the given size and records the layout of a chunk
+(model, dtype, chunk bytes, ...) and the network settings. Later processes must use the same layout
+and network settings, or they fail with an error.
 
-A chunk becomes visible to lookups only after its bytes are fully written (`ready`), and a slot
-that is being read (`pins` > 0) is never evicted. Eviction is least-recently-used.
+Chunks. A chunk becomes visible to lookups only after its bytes are fully written (`ready`), and a
+slot that is being read (`pins` > 0) is never evicted. Eviction is least-recently-used. Optionally,
+writers record a CRC32 checksum of each chunk, so readers (and `verify`) can check the bytes.
 
-Optionally, writers record a CRC32 checksum of each chunk, so readers (and `verify`) can check that
-the bytes read back are the bytes that were written.
+Network. Every chunk has one copy, but it belongs to the site that stored it (`owner`). Another
+site may use it only once it has "arrived" there over an emulated link (src -> dst) with a bandwidth
+and latency. A link sends one chunk at a time, so transfers queue: a chunk departs when the link is
+free, takes chunk bytes / bandwidth to send, and arrives `latency` seconds later. Modes:
+  instant     no emulation: every site can use every ready chunk at once
+  continuous  every stored chunk is sent to every other registered site as soon as it is stored
+  on_demand   a chunk is sent to a site only when that site looks it up (a request there needs it)
+A site that computes a chunk itself also has it, even if another site stored it first.
 
 Check a pool from the command line (best while no instance is using it):
     python3 kv_pool.py verify <name>
@@ -35,7 +43,7 @@ CREATE TABLE IF NOT EXISTS free_slots (slot INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS chunks (
     key       BLOB PRIMARY KEY,
     slot      INTEGER NOT NULL UNIQUE,
-    owner     TEXT NOT NULL,              -- instance that stored the chunk
+    owner     TEXT NOT NULL,              -- site that stored the chunk
     ready     INTEGER NOT NULL DEFAULT 0, -- 1 once the slot holds the complete chunk
     pins      INTEGER NOT NULL DEFAULT 0, -- reads in progress: the slot must not be reused
     checksum  INTEGER,                    -- CRC32 of the chunk, if the writer recorded one
@@ -43,50 +51,89 @@ CREATE TABLE IF NOT EXISTS chunks (
     last_used REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunks_by_use ON chunks (ready, pins, last_used);
+CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS links (src TEXT, dst TEXT, free_at REAL NOT NULL, PRIMARY KEY (src, dst));
+CREATE TABLE IF NOT EXISTS arrivals (    -- when a chunk becomes usable at a site other than its owner
+    key BLOB, site TEXT, visible_at REAL NOT NULL, PRIMARY KEY (key, site));
+CREATE TABLE IF NOT EXISTS transfers (   -- log of every emulated transfer
+    key BLOB, src TEXT, dst TEXT, bytes INTEGER, trigger TEXT,
+    requested_at REAL, departs_at REAL, visible_at REAL);
+CREATE TABLE IF NOT EXISTS waits (       -- per request: how long it waited for chunks to arrive
+    site TEXT, req_id TEXT, first_wait_at REAL, wait_until REAL, chunks INTEGER,
+    PRIMARY KEY (site, req_id));
 """
-POOL_FORMAT = 2   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 3   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+MODES = ("instant", "continuous", "on_demand")
 
 
 def checksum(data):
     return zlib.crc32(data)
 
 
+def network_config(mode="instant", bandwidth=None, latency=0.0, links=None):
+    """Validated network settings. bandwidth in bytes/s, latency in seconds; links overrides them
+    per direction: {"siteA->siteB": {"bandwidth": ..., "latency": ...}}."""
+    if mode not in MODES:
+        raise ValueError(f"unknown transfer mode {mode!r}; choose one of {MODES}")
+    if mode == "instant":
+        return {"mode": mode}
+    config = {"mode": mode, "bandwidth": float(bandwidth) if bandwidth is not None else None,
+              "latency": float(latency), "links": {}}
+    for name, params in (links or {}).items():
+        if "->" not in name:
+            raise ValueError(f"link {name!r} must be written as 'src->dst'")
+        config["links"][name] = {"bandwidth": float(params.get("bandwidth", config["bandwidth"] or 0)),
+                                 "latency": float(params.get("latency", config["latency"]))}
+    for name, params in [("default", config)] + list(config["links"].items()):
+        if params["bandwidth"] is None or not params["bandwidth"] > 0:
+            raise ValueError(f"{mode} mode needs a positive bandwidth (bytes/s) for {name}")
+        if params["latency"] < 0:
+            raise ValueError(f"latency must be >= 0 for {name}")
+    return config
+
+
 class KVPool:
-    def __init__(self, name, layout, pool_bytes, directory="/dev/shm"):
+    def __init__(self, name, layout, pool_bytes, network=None, directory="/dev/shm", clock=time.time):
         """layout: dict describing one chunk; must include "slot_bytes". pool_bytes is only used
-        by the process that creates the pool. layout=None opens an existing pool whatever its layout."""
-        if layout is not None:
-            layout = {**layout, "pool_format": POOL_FORMAT}
+        by the process that creates the pool. network: result of network_config() (default instant).
+        layout=None opens an existing pool whatever its layout and network."""
         self.db_path = os.path.join(directory, f"{name}.db")
         self.data_path = os.path.join(directory, f"{name}.data")
-        self._local = threading.local()   # one SQLite connection per thread
+        self.clock = clock                 # replaceable in tests
+        self._local = threading.local()    # one SQLite connection per thread
+        if layout is not None:
+            layout = {**layout, "pool_format": POOL_FORMAT}
+            network = network or network_config()
 
         with self._transaction() as db:   # serialized across processes, so only one creates the pool
             for statement in SCHEMA.split(";"):   # (executescript would end the transaction)
                 if statement.strip():
                     db.execute(statement)
-            row = db.execute("SELECT value FROM meta WHERE name = 'layout'").fetchone()
-            if row is None and layout is None:
+            stored = dict(db.execute("SELECT name, value FROM meta").fetchall())
+            if not stored and layout is None:
                 raise ValueError(f"no KV pool named {name!r} in {directory}")
             if layout is None:
-                layout = json.loads(row[0])
-            elif row is None:
+                layout, network = json.loads(stored["layout"]), json.loads(stored["network"])
+            elif not stored:
                 num_slots = int(pool_bytes) // layout["slot_bytes"]
                 if num_slots < 1:
                     raise ValueError(f"pool_bytes={pool_bytes} is smaller than one chunk ({layout['slot_bytes']} B)")
                 self._create_data_file(num_slots * layout["slot_bytes"])
-                db.execute("INSERT INTO meta VALUES ('layout', ?)", (json.dumps(layout, sort_keys=True),))
-                db.execute("INSERT INTO meta VALUES ('num_slots', ?)", (str(num_slots),))
+                db.executemany("INSERT INTO meta VALUES (?, ?)",
+                               [("layout", json.dumps(layout, sort_keys=True)),
+                                ("network", json.dumps(network, sort_keys=True)), ("num_slots", str(num_slots))])
                 db.executemany("INSERT INTO free_slots VALUES (?)", ((s,) for s in range(num_slots)))
             else:
-                existing = json.loads(row[0])
-                if existing != layout:
-                    diff = {k: (existing.get(k), layout.get(k)) for k in existing.keys() | layout.keys()
-                            if existing.get(k) != layout.get(k)}
-                    raise ValueError(f"KV pool {name!r} has a different chunk layout (pool, this instance): {diff}. "
-                                     f"Use another pool name or delete {self.db_path} and {self.data_path}.")
+                for what, mine in [("chunk layout", layout), ("network settings", network)]:
+                    theirs = json.loads(stored["layout" if what == "chunk layout" else "network"])
+                    if theirs != mine:
+                        diff = {k: (theirs.get(k), mine.get(k)) for k in theirs.keys() | mine.keys()
+                                if theirs.get(k) != mine.get(k)}
+                        raise ValueError(f"KV pool {name!r} has different {what} (pool, this instance): {diff}. "
+                                         f"Use another pool name or delete {self.db_path} and {self.data_path}.")
             self.num_slots = int(db.execute("SELECT value FROM meta WHERE name = 'num_slots'").fetchone()[0])
 
+        self.layout, self.network = layout, network
         self.slot_bytes = layout["slot_bytes"]
         fd = os.open(self.data_path, os.O_RDWR)
         try:
@@ -95,27 +142,30 @@ class KVPool:
             os.close(fd)
         self.slots = np.frombuffer(self._mmap, dtype=np.uint8).reshape(self.num_slots, self.slot_bytes)
 
-    # ---- index operations (each one transaction; safe across threads and processes) ----
-
-    def is_ready(self, key):
-        row = self._db().execute("SELECT ready FROM chunks WHERE key = ?", (key,)).fetchone()
-        return row is not None and row[0] == 1
+    # ---- chunks (each operation is one transaction; safe across threads and processes) ----
 
     def reserve(self, keys, owner):
         """Allocate slots for the keys not yet in the pool, evicting least-recently-used chunks if
         needed. Returns {key: slot} for the keys reserved; their data must be written, then
-        mark_ready() or release() called."""
-        now = time.time()
+        mark_ready() or release() called. Keys already stored by another site now count as
+        present at `owner` too, since it has just computed them itself."""
+        now = self.clock()
         reserved = {}
         with self._transaction() as db:
-            new = [k for k in dict.fromkeys(keys)
-                   if db.execute("SELECT 1 FROM chunks WHERE key = ?", (k,)).fetchone() is None]
+            new = []
+            for key in dict.fromkeys(keys):
+                row = db.execute("SELECT owner FROM chunks WHERE key = ?", (key,)).fetchone()
+                if row is None:
+                    new.append(key)
+                elif row[0] != owner:
+                    self._arrive(db, key, owner, now)
             slots = [s for (s,) in db.execute("SELECT slot FROM free_slots LIMIT ?", (len(new),))]
             db.executemany("DELETE FROM free_slots WHERE slot = ?", ((s,) for s in slots))
             if len(slots) < len(new):
                 victims = db.execute("SELECT key, slot FROM chunks WHERE ready = 1 AND pins = 0 "
                                      "ORDER BY last_used LIMIT ?", (len(new) - len(slots),)).fetchall()
-                db.executemany("DELETE FROM chunks WHERE key = ?", ((k,) for k, _ in victims))
+                for key, _ in victims:
+                    self._forget(db, key)
                 slots += [s for _, s in victims]
             for key, slot in zip(new, slots):   # keys beyond the available slots are not stored
                 db.execute("INSERT INTO chunks (key, slot, owner, last_used) VALUES (?, ?, ?, ?)",
@@ -124,25 +174,31 @@ class KVPool:
         return reserved
 
     def mark_ready(self, keys, checksums=None):
-        """checksums: optional {key: checksum(chunk bytes)}, recorded for later verification."""
-        now = time.time()
+        """checksums: optional {key: checksum(chunk bytes)}, recorded for later verification.
+        In continuous mode, also puts the chunks on the links to every other registered site."""
+        now = self.clock()
         checksums = checksums or {}
         with self._transaction() as db:
             db.executemany("UPDATE chunks SET ready = 1, checksum = ?, stored_at = ?, last_used = ? WHERE key = ?",
                            ((checksums.get(k), now, now, k) for k in keys))
+            if self.network["mode"] == "continuous":
+                for key in keys:
+                    owner = db.execute("SELECT owner FROM chunks WHERE key = ?", (key,)).fetchone()[0]
+                    for (site,) in db.execute("SELECT site FROM sites WHERE site != ?", (owner,)).fetchall():
+                        self._send(db, key, owner, site, "stream", now)
 
     def release(self, keys):
         """Undo reserve() for chunks whose data could not be written."""
         with self._transaction() as db:
             for key in keys:
-                row = db.execute("DELETE FROM chunks WHERE key = ? RETURNING slot", (key,)).fetchone()
-                if row is not None:
-                    db.execute("INSERT INTO free_slots VALUES (?)", row)
+                slot = self._forget(db, key)
+                if slot is not None:
+                    db.execute("INSERT INTO free_slots VALUES (?)", (slot,))
 
     def pin(self, keys):
         """Protect ready chunks from eviction while they are read. Returns {key: slot} for the keys
         that are in the pool; call unpin() with the same keys afterwards."""
-        now = time.time()
+        now = self.clock()
         pinned = {}
         with self._transaction() as db:
             for key in keys:
@@ -169,11 +225,75 @@ class KVPool:
         return len(rows), bad
 
     def stats(self):
-        db = self._db()
-        ready = db.execute("SELECT COUNT(*) FROM chunks WHERE ready = 1").fetchone()[0]
+        ready = self._db().execute("SELECT COUNT(*) FROM chunks WHERE ready = 1").fetchone()[0]
         return {"num_slots": self.num_slots, "ready_chunks": ready, "slot_bytes": self.slot_bytes}
 
+    # ---- network ----
+
+    def register_site(self, site):
+        with self._transaction() as db:
+            db.execute("INSERT OR IGNORE INTO sites VALUES (?, ?)", (site, self.clock()))
+
+    def availability(self, key, site):
+        """When `site` can use the chunk: (owner, visible_at). visible_at is 0 for the owner and in
+        instant mode, None if the chunk has not been sent to `site`. Returns None if the chunk is not
+        in the pool or not completely written."""
+        row = self._db().execute(
+            "SELECT owner, (SELECT visible_at FROM arrivals WHERE key = ? AND site = ?) "
+            "FROM chunks WHERE key = ? AND ready = 1", (key, site, key)).fetchone()
+        if row is None:
+            return None
+        owner, visible_at = row
+        return owner, 0.0 if owner == site or self.network["mode"] == "instant" else visible_at
+
+    def request_transfer(self, key, dst, trigger):
+        """Send a chunk to `dst` now unless it is already there or on its way. Returns visible_at,
+        or None if the chunk is no longer in the pool."""
+        now = self.clock()
+        with self._transaction() as db:
+            row = db.execute("SELECT owner FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
+            if row is None:
+                return None
+            return self._send(db, key, row[0], dst, trigger, now)
+
+    def link_params(self, src, dst):
+        params = self.network["links"].get(f"{src}->{dst}", self.network)
+        return params["bandwidth"], params["latency"]
+
+    def record_wait(self, site, req_id, first_wait_at, wait_until, chunks):
+        with self._transaction() as db:
+            db.execute("INSERT OR REPLACE INTO waits VALUES (?, ?, ?, ?, ?)",
+                       (site, req_id, first_wait_at, wait_until, chunks))
+
     # ---- helpers ----
+
+    def _send(self, db, key, src, dst, trigger, now):
+        """Queue one chunk on the src -> dst link, unless dst already has it or it is on its way;
+        returns when it becomes usable at dst."""
+        existing = db.execute("SELECT visible_at FROM arrivals WHERE key = ? AND site = ?", (key, dst)).fetchone()
+        if existing:
+            return existing[0]
+        bandwidth, latency = self.link_params(src, dst)
+        row = db.execute("SELECT free_at FROM links WHERE src = ? AND dst = ?", (src, dst)).fetchone()
+        departs = max(now, row[0] if row else now)
+        sent = departs + self.slot_bytes / bandwidth
+        visible = sent + latency
+        db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?)", (src, dst, sent))
+        db.execute("INSERT OR REPLACE INTO arrivals VALUES (?, ?, ?)", (key, dst, visible))
+        db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (key, src, dst, self.slot_bytes, trigger, now, departs, visible))
+        return visible
+
+    def _arrive(self, db, key, site, when):
+        """`site` has the chunk from `when` on (or earlier, if it was already on its way)."""
+        db.execute("INSERT INTO arrivals VALUES (?, ?, ?) ON CONFLICT (key, site) "
+                   "DO UPDATE SET visible_at = MIN(visible_at, excluded.visible_at)", (key, site, when))
+
+    def _forget(self, db, key):
+        """Remove a chunk and its arrivals; returns its slot (or None)."""
+        db.execute("DELETE FROM arrivals WHERE key = ?", (key,))
+        row = db.execute("DELETE FROM chunks WHERE key = ? RETURNING slot", (key,)).fetchone()
+        return row[0] if row else None
 
     def _db(self):
         if not hasattr(self._local, "db"):

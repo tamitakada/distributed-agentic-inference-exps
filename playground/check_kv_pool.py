@@ -45,24 +45,25 @@ def read_counters(url):
     return totals
 
 
-def complete(url, prompt, output_tokens=64, no_load=False):
-    """One greedy completion; returns output token ids, their log-probabilities and the latency."""
+def complete(url, prompt, output_tokens=64, no_load=False, request_id=None):
+    """One greedy completion; returns output token ids, their log-probabilities and the latency.
+    request_id becomes part of vLLM's request id (X-Request-Id), e.g. to find its transfers."""
     body = {"model": model_id(url), "prompt": prompt, "max_tokens": output_tokens, "temperature": 0.0,
             "ignore_eos": True, "return_token_ids": True, "logprobs": 1}
     if no_load:
         body["kv_transfer_params"] = {"max_load_tokens": 0}
-    request = urllib.request.Request(f"{url}/v1/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json", **({"X-Request-Id": request_id} if request_id else {})}
+    request = urllib.request.Request(f"{url}/v1/completions", data=json.dumps(body).encode(), headers=headers)
     start = time.monotonic()
     choice = json.load(urllib.request.urlopen(request, timeout=600))["choices"][0]
     return {"output_token_ids": choice["token_ids"], "output_logprobs": choice["logprobs"]["token_logprobs"],
             "latency_s": time.monotonic() - start, "prompt_tokens": len(prompt)}
 
 
-def probe(url, prompt, output_tokens=64, no_load=False):
+def probe(url, prompt, output_tokens=64, no_load=False, request_id=None):
     """complete() plus where the prompt's KV came from. Only meaningful if no other request runs."""
     before = read_counters(url)
-    result = complete(url, prompt, output_tokens, no_load)
+    result = complete(url, prompt, output_tokens, no_load, request_id)
     after = read_counters(url)
     return {**result, **{k: after[k] - before[k] for k in COUNTERS}}
 

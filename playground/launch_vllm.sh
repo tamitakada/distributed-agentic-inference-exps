@@ -18,6 +18,12 @@
 #   KV_POOL_NAME   pool name; instances with the same name share the pool   (default: kvpool)
 #   KV_SITE        this instance's name in the pool                         (default: instance-<PORT>)
 #   KV_POOL_VERIFY 1 = checksum every chunk stored and loaded (for testing)  (default: 0)
+#   Emulated network between instances (all instances sharing a pool must use the same values):
+#   KV_TRANSFER_MODE   instant | continuous | on_demand                      (default: instant)
+#   KV_LINK_BANDWIDTH  bytes/s per direction (required unless instant)
+#   KV_LINK_LATENCY    seconds per chunk, added after sending                (default: 0)
+#   KV_LINKS           per-direction overrides, JSON keyed by "<site>-><site>", e.g.
+#                      '{"instance-8100->instance-8101": {"bandwidth": 1e8, "latency": 0.1}}'
 set -euo pipefail
 
 DEVICE_UUID=$1
@@ -37,6 +43,7 @@ if [ -n "${MAX_MODEL_LEN:-}" ]; then
 fi
 
 if [ -n "${KV_POOL_BYTES:-}" ]; then
+    LINKS_JSON=${KV_LINKS:-"{}"}
     : "${KV_CPU_BYTES:?set KV_CPU_BYTES (bytes for the own CPU tier of this instance) when using KV_POOL_BYTES}"
     EXTRA_ARGS+=(--kv-transfer-config "$(cat << JSON
 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both",
@@ -47,7 +54,10 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
    "secondary_tiers": [{"type": "SharedPoolTier", "module_path": "shared_pool_tier",
                         "pool_name": "${KV_POOL_NAME:-kvpool}", "pool_bytes": $KV_POOL_BYTES,
                         "site": "${KV_SITE:-instance-$PORT}",
-                        "verify_checksums": $([ "${KV_POOL_VERIFY:-0}" = 1 ] && echo true || echo false)}]}}
+                        "verify_checksums": $([ "${KV_POOL_VERIFY:-0}" = 1 ] && echo true || echo false),
+                        "transfer_mode": "${KV_TRANSFER_MODE:-instant}",
+                        "link_bandwidth": ${KV_LINK_BANDWIDTH:-null}, "link_latency": ${KV_LINK_LATENCY:-0},
+                        "links": $LINKS_JSON}]}}
 JSON
 )")
 fi

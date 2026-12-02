@@ -11,6 +11,8 @@
 | `shared_pool_tier.py` | vLLM secondary tier that stores/loads KV chunks in that pool (plugs into vLLM's OffloadingConnector). |
 | `check_kv_pool.py`, `test_kv_pool.sh` | End-to-end test of the shared pool on one instance (step 1). |
 | `test_kv_share.py`, `test_kv_share.sh` | End-to-end test of two instances sharing one pool, incl. concurrency (step 2). |
+| `test_kv_pool_unit.py` | Unit tests (no GPU) for the pool, the emulated network and the tier. |
+| `test_kv_network.py`, `test_kv_network.sh` | End-to-end test of the emulated network between two instances (step 3). |
 | `cleanup.sh` | Stops every experiment process on this node, clears leftover shared memory, and checks GPU memory is free. |
 
 ## Steps
@@ -104,3 +106,30 @@ Two instances sharing one pool (step 2): KV computed on one is loaded by the oth
 concurrent load, and must reproduce the reference output exactly:
 
     KV_CPU_BYTES=... KV_POOL_BYTES=... MODEL=... ./test_kv_share.sh <UUID_A> 8100 <UUID_B> 8101
+
+## Emulated network between instances (KV sharing, step 3)
+
+Each instance is a "site" (default name `instance-<PORT>`). A chunk belongs to the site that stored it;
+another site can use it only after it has crossed an emulated link (one per direction) that sends one
+chunk at a time: it departs when the link is free, takes chunk bytes / bandwidth, and arrives `latency`
+later. Until then the lookup answers "retry later": vLLM holds that request and keeps serving others.
+
+    KV_TRANSFER_MODE=instant      no emulation (default; steps 1-2)
+    KV_TRANSFER_MODE=continuous   every stored chunk is sent to every other site right away
+    KV_TRANSFER_MODE=on_demand    a chunk is sent when a request at another site needs it
+    KV_LINK_BANDWIDTH=<bytes/s>   KV_LINK_LATENCY=<s>   KV_LINKS='{"instance-8100->instance-8101": {...}}'
+
+All instances sharing a pool must use the same settings (checked at startup). A site that computes a
+chunk itself has it without a transfer. In continuous mode, a site that joins later does not receive
+chunks stored before it joined. A request can opt out of loading (and so of waiting), recomputing
+instead, with `"kv_transfer_params": {"max_load_tokens": 0}`.
+
+The pool's index records every transfer (`transfers`: chunk, src, dst, trigger = request id or
+"stream", departure and arrival) and each request's wait (`waits`: first lookup that had to wait,
+arrival of the last chunk it waited for, number of chunks). Requests are found by their vLLM id,
+which contains the client's `X-Request-Id`.
+
+Tests:
+
+    apptainer exec "$SIF" python3 -m unittest -v test_kv_pool_unit          # no GPU, seconds
+    KV_CPU_BYTES=... KV_POOL_BYTES=... MODEL=... ./test_kv_network.sh <UUID_A> 8100 <UUID_B> 8101

@@ -1,17 +1,27 @@
-"""vLLM secondary tier that keeps KV chunks in a KVPool shared by several vLLM instances.
+"""vLLM secondary tier that keeps KV chunks in a KVPool shared by several vLLM instances ("sites"),
+with an emulated network between them (see kv_pool.py).
 
 Plugs into vLLM's OffloadingConnector (TieringOffloadingSpec), which already moves KV between GPU and
-its own per-instance CPU tier ("primary"). This tier only copies chunks between that primary CPU
-tier and the shared pool:
+its own per-instance CPU tier ("primary"). This tier copies chunks between that primary CPU tier and
+the shared pool:
     store: GPU -> primary CPU (vLLM) -> shared pool (here)
     load:  shared pool (here) -> primary CPU (vLLM) -> GPU
 Copies run on a small thread pool, so the scheduler never waits for them.
 
+Lookups follow the emulated network. A chunk stored by this site is usable at once. A chunk stored
+by another site is usable once it has arrived here; until then the lookup answers RETRY, and vLLM
+holds the request (and keeps serving others) and asks again on its next step. In on_demand mode, the
+first lookup of a chunk that has not been sent here puts it on the link. Each request's waiting
+time is recorded in the pool's `waits` table when the request finishes.
+
 Config (one entry of "secondary_tiers" in kv_connector_extra_config):
     {"type": "SharedPoolTier", "module_path": "shared_pool_tier",
      "pool_name": "kvpool", "pool_bytes": <bytes>, "site": "<instance name>", "copy_threads": 4,
-     "verify_checksums": false}
+     "verify_checksums": false,
+     "transfer_mode": "instant" | "continuous" | "on_demand",
+     "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...}}
 pool_bytes is only used by the instance that creates the pool; site defaults to vLLM's engine id.
+All instances sharing a pool must use the same network settings.
 verify_checksums records a CRC32 of every stored chunk and checks it on every load; a chunk that
 fails is logged as an error and not loaded (vLLM recomputes it). Costs CPU time; meant for testing.
 """
@@ -23,7 +33,7 @@ from typing import ClassVar
 
 import numpy as np
 
-from kv_pool import KVPool, checksum
+from kv_pool import KVPool, checksum, network_config
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import LookupResult, Medium, RequestOffloadingContext
 from vllm.v1.kv_offload.tiering.base import JobResult, SecondaryTierManager
@@ -50,25 +60,57 @@ class SharedPoolTier(SecondaryTierManager):
     medium: ClassVar[Medium] = Medium.CPU
 
     def __init__(self, offloading_spec, primary_kv_view, tier_type, pool_bytes=None, pool_name="kvpool",
-                 site=None, copy_threads=4, verify_checksums=False, backpressure_detector=None):
+                 site=None, copy_threads=4, verify_checksums=False, transfer_mode="instant",
+                 link_bandwidth=None, link_latency=0.0, links=None, backpressure_detector=None):
         super().__init__(offloading_spec=offloading_spec, primary_kv_view=primary_kv_view,
                          tier_type=tier_type, backpressure_detector=backpressure_detector)
         # primary CPU tier as (num_chunks, chunk_bytes) bytes; chunk i is row i
         self.primary = np.asarray(primary_kv_view).view(np.uint8)
         self.site = site or offloading_spec.config.engine_id
-        self.pool = KVPool(pool_name, chunk_layout(offloading_spec, self.block_size_bytes), pool_bytes)
+        network = network_config(transfer_mode, link_bandwidth, link_latency, links)
+        self.pool = KVPool(pool_name, chunk_layout(offloading_spec, self.block_size_bytes), pool_bytes, network)
+        self.pool.register_site(self.site)
+        self.mode = network["mode"]
         self.verify_checksums = bool(verify_checksums)
-        logger.info("Shared KV pool %r: %s, site %r, checksum verification %s", pool_name, self.pool.stats(),
-                    self.site, "on" if self.verify_checksums else "off")
         self.copier = ThreadPoolExecutor(int(copy_threads), thread_name_prefix="kvpool-copy")
-        self.in_flight = set()             # futures of submitted copies
+        self.in_flight = set()                # futures of submitted copies
         self.in_flight_lock = threading.Lock()
         self.finished = queue.SimpleQueue()   # JobResults, filled by copy threads
+        self.arriving = {}                    # key -> visible_at, for chunks on their way here
+        self.waits = {}                       # req_id -> [first_wait_at, wait_until, keys waited for]
+        logger.info("Shared KV pool %r: %s, site %r, network %s, checksum verification %s", pool_name,
+                    self.pool.stats(), self.site, network, "on" if self.verify_checksums else "off")
 
     # ---- lookups and transfers (called by vLLM's scheduler; must not block) ----
 
     def lookup(self, key, req_context):
-        return LookupResult.HIT if self.pool.is_ready(key) else LookupResult.MISS
+        now = self.pool.clock()
+        visible_at = self.arriving.get(key)
+        if visible_at is None or visible_at <= now:   # not known to be on its way: ask the pool
+            found = self.pool.availability(key, self.site)
+            if found is None:
+                return LookupResult.MISS
+            _, visible_at = found
+            if visible_at is None:   # stored by another site and not sent here
+                if self.mode != "on_demand":
+                    return LookupResult.MISS
+                visible_at = self.pool.request_transfer(key, self.site, trigger=req_context.req_id)
+                if visible_at is None:
+                    return LookupResult.MISS
+        if visible_at <= now:
+            self.arriving.pop(key, None)
+            return LookupResult.HIT
+        self.arriving[key] = visible_at
+        first, until, keys = self.waits.setdefault(req_context.req_id, [now, visible_at, set()])
+        self.waits[req_context.req_id][1] = max(until, visible_at)
+        keys.add(key)
+        return LookupResult.RETRY
+
+    def on_request_finished(self, req_context):
+        waited = self.waits.pop(req_context.req_id, None)
+        if waited is not None:
+            first, until, keys = waited
+            self.pool.record_wait(self.site, req_context.req_id, first, until, len(keys))
 
     def submit_store(self, job_metadata):
         keys = list(job_metadata.keys)
@@ -126,7 +168,7 @@ class SharedPoolTier(SecondaryTierManager):
                 self.pool.slots[slot] = source
                 if self.verify_checksums:
                     checksums[key] = checksum(source)
-            self.pool.mark_ready(slot_of, checksums)
+            self.pool.mark_ready(slot_of, checksums)   # in continuous mode, also starts the streams
             self.finished.put(JobResult(job_id=job_id, success=True, transfer_time=time.monotonic() - start,
                                         transfer_bytes=len(slot_of) * self.block_size_bytes))
         except Exception:
