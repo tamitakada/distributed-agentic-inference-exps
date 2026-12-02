@@ -1,7 +1,7 @@
 """Download OpenHands' CodeAct agent system prompt and render it exactly as OpenHands does.
 
 Usage (needs internet, e.g. on a login node; jinja2 is in the vLLM container):
-    apptainer exec "$SIF" python3 fetch_openhands_prompt.py --out openhands_system_prompt.txt
+    apptainer exec "$SIF" python3 traces/fetch_openhands_prompt.py --out data/openhands_system_prompt.txt
 
 OpenHands 1.6.0 is the last release that keeps this prompt in a file; later releases assemble it in
 code from configurable sections. It is a Jinja2 template that includes one other file and has one
@@ -22,7 +22,7 @@ FILES = ["system_prompt.j2", "security_risk_assessment.j2"]
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--out", default="openhands_system_prompt.txt")
+    p.add_argument("--out", default="data/openhands_system_prompt.txt")
     args = p.parse_args()
 
     with tempfile.TemporaryDirectory() as prompt_dir:

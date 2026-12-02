@@ -11,11 +11,12 @@
 #      are compared for information only: that KV was computed in batches during the stress round,
 #      which rounds slightly differently from the reference computed alone.
 #
-# Usage: ./test_kv_share.sh <DEVICE_UUID_A> <PORT_A> <DEVICE_UUID_B> <PORT_B>
+# Usage: ./tests/test_kv_share.sh <DEVICE_UUID_A> <PORT_A> <DEVICE_UUID_B> <PORT_B>
 # Uses the same settings as launch_vllm.sh (SIF, MODEL, MAX_MODEL_LEN, VLLM_ARGS, ...), and needs
 # KV_POOL_BYTES and KV_CPU_BYTES. Optional: PROMPT_TOKENS (default 4000), OUT (default results/kv_share_test).
 # The pool must hold all 8 test prompts (about 8 x PROMPT_TOKENS tokens of KV), or eviction makes checks fail.
 set -uo pipefail
+cd "$(dirname "$0")/.."   # the project root: the paths below are relative to it
 
 UUID_A=$1; PORT_A=$2; UUID_B=$3; PORT_B=$4
 : "${KV_POOL_BYTES:?set KV_POOL_BYTES (shared pool size in bytes)}"
@@ -33,8 +34,8 @@ launch_both() {
 stop_both() {   # stops the instances, keeps the pool
     KEEP_KV_POOL=1 ./cleanup.sh > /dev/null 2>&1 || true
 }
-run() {   # run one test_kv_share.py command against both instances
-    apptainer exec "$SIF" python3 test_kv_share.py "$@" --out "$OUT" \
+run() {   # run one tests/test_kv_share.py command against both instances
+    apptainer exec "$SIF" python3 tests/test_kv_share.py "$@" --out "$OUT" \
         --url-a "http://127.0.0.1:$PORT_A" --url-b "http://127.0.0.1:$PORT_B" \
         --pool-db "/dev/shm/$POOL.db" --prompt-tokens "${PROMPT_TOKENS:-4000}" || failed=1
 }
@@ -59,7 +60,7 @@ check_logs
 
 echo "== 4. stop both and verify every chunk in the pool"
 stop_both
-apptainer exec "$SIF" python3 kv_pool.py verify "$POOL" || failed=1
+apptainer exec "$SIF" python3 kvshare/kv_pool.py verify "$POOL" || failed=1
 
 echo "== 5. restart both and load the stress round's KV from the pool"
 launch_both

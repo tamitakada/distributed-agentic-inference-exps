@@ -1,4 +1,4 @@
-"""Step-2 test: two running vLLM instances sharing one KV pool. Run by test_kv_share.sh.
+"""Step-2 test: two running vLLM instances sharing one KV pool. Run by tests/test_kv_share.sh.
 
   check --seeds S ...   For each prompt (one per seed), one instance ("X") computes it from scratch
                         with pool loading disabled, then serves it again from its own GPU cache: the

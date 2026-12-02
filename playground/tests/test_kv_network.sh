@@ -3,11 +3,11 @@
 #
 #   1. unit tests (no GPU): pool, link timing with a fake clock, every lookup path of the tier
 #   2. for each mode (on_demand, continuous) and each bandwidth: fresh pool, start A and B with that
-#      network, run the cases in test_kv_network.py (correctness, transfer timing, waits, queueing,
+#      network, run the cases in tests/test_kv_network.py (correctness, transfer timing, waits, queueing,
 #      opt-out, streaming), and check vLLM's logs for checksum mismatches
 #   3. across bandwidths: the on_demand wait must scale as 1 / bandwidth
 #
-# Usage: ./test_kv_network.sh <DEVICE_UUID_A> <PORT_A> <DEVICE_UUID_B> <PORT_B>
+# Usage: ./tests/test_kv_network.sh <DEVICE_UUID_A> <PORT_A> <DEVICE_UUID_B> <PORT_B>
 # Uses the same settings as launch_vllm.sh (SIF, MODEL, MAX_MODEL_LEN, VLLM_ARGS, ...), and needs
 # KV_POOL_BYTES and KV_CPU_BYTES. Optional:
 #   KV_TEST_BANDWIDTHS  bytes/s to test (default "1e9 1e8"). The continuous "in_flight" case needs a
@@ -15,6 +15,7 @@
 #                       for typical models. Each wait is about prompt KV bytes / bandwidth.
 #   KV_LINK_LATENCY     seconds (default 0.05); PROMPT_TOKENS (default 4000); OUT (default results/kv_network_test)
 set -uo pipefail
+cd "$(dirname "$0")/.."   # the project root: the paths below are relative to it
 
 UUID_A=$1; PORT_A=$2; UUID_B=$3; PORT_B=$4
 : "${KV_POOL_BYTES:?set KV_POOL_BYTES (shared pool size in bytes)}"
@@ -29,7 +30,7 @@ mkdir -p "$OUT"
 failed=0
 
 echo "== 1. unit tests"
-apptainer exec "$SIF" python3 -m unittest test_kv_pool_unit 2>&1 | tail -3
+apptainer exec "$SIF" python3 tests/test_kv_pool_unit.py 2>&1 | tail -3
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "unit tests failed; not starting vLLM"; exit 1; }
 
 for mode in on_demand continuous; do
@@ -39,7 +40,7 @@ for mode in on_demand continuous; do
         export KV_TRANSFER_MODE=$mode KV_LINK_BANDWIDTH=$bandwidth
         ./launch_vllm.sh "$UUID_A" "$PORT_A" > /dev/null && ./launch_vllm.sh "$UUID_B" "$PORT_B" > /dev/null \
             || { echo "launch failed (see logs/)"; exit 1; }
-        apptainer exec "$SIF" python3 test_kv_network.py "$mode" \
+        apptainer exec "$SIF" python3 tests/test_kv_network.py "$mode" \
             --url-a "http://127.0.0.1:$PORT_A" --url-b "http://127.0.0.1:$PORT_B" --site-b "instance-$PORT_B" \
             --pool-db "/dev/shm/$POOL.db" --bandwidth "$bandwidth" --latency "$KV_LINK_LATENCY" \
             --prompt-tokens "${PROMPT_TOKENS:-4000}" --out "$OUT/${mode}_$bandwidth.json" || failed=1

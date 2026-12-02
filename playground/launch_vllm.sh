@@ -12,7 +12,7 @@
 #   HF_HOME        if set, it is mounted read-only into the container so the cached model is visible there
 #   VLLM_ARGS      extra flags passed to `vllm serve`, e.g. "--max-num-seqs 16 --enforce-eager"
 #
-# Shared KV pool (optional; enabled when KV_POOL_BYTES is set). See kv_pool.py / shared_pool_tier.py.
+# Shared KV pool (optional; enabled when KV_POOL_BYTES is set). See kvshare/kv_pool.py and kvshare/shared_pool_tier.py.
 #   KV_POOL_BYTES  size of the shared host-memory pool, in bytes (used by the instance that creates it)
 #   KV_CPU_BYTES   size of this instance's own CPU tier in bytes (required with KV_POOL_BYTES)
 #   KV_POOL_NAME   pool name; instances with the same name share the pool   (default: kvpool)
@@ -61,13 +61,13 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
 JSON
 )")
 fi
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)   # so vLLM can import shared_pool_tier.py and kv_pool.py
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)   # kvshare/ goes on vLLM's Python path, for the pool tier
 
 mkdir -p logs
 apptainer exec --nv \
     --env CUDA_VISIBLE_DEVICES="$DEVICE_UUID" \
     --env HF_HUB_OFFLINE="$HF_HUB_OFFLINE" \
-    --env PYTHONPATH="$SCRIPT_DIR" \
+    --env PYTHONPATH="$SCRIPT_DIR/kvshare" \
     ${BIND_ARGS[@]+"${BIND_ARGS[@]}"} \
     "$SIF" \
     vllm serve "$MODEL" \

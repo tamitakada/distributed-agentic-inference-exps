@@ -30,7 +30,7 @@ site at max(network arrival, written). `transfers.ready_at` records when it was 
 (ready_at - visible_at) > 0 shows copy time the emulated network could not hide.
 
 Check a pool from the command line (best while no instance is using it):
-    python3 kv_pool.py verify <name>
+    python3 kvshare/kv_pool.py verify <name>
 """
 import json
 import mmap

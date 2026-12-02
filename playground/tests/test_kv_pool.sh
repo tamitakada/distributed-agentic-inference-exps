@@ -10,10 +10,11 @@
 #      means the pool returned wrong data. cold vs. warm is shown for information only: computing the
 #      whole prompt is a differently shaped computation, which can round slightly differently.
 #
-# Usage: ./test_kv_pool.sh <DEVICE_UUID> <PORT>
+# Usage: ./tests/test_kv_pool.sh <DEVICE_UUID> <PORT>
 # Uses the same settings as launch_vllm.sh (SIF, MODEL, MAX_MODEL_LEN, VLLM_ARGS, ...), and needs
 # KV_POOL_BYTES and KV_CPU_BYTES. Optional: PROMPT_TOKENS (default 8000), OUT (default results/kv_pool_test).
 set -euo pipefail
+cd "$(dirname "$0")/.."   # the project root: the paths below are relative to it
 
 DEVICE_UUID=$1
 PORT=$2
@@ -25,7 +26,7 @@ POOL_DB=/dev/shm/${KV_POOL_NAME:-kvpool}.db
 mkdir -p "$OUT"
 
 probe() {   # send the test prompt, save the result as $OUT/$1.json
-    apptainer exec "$SIF" python3 check_kv_pool.py --url "http://127.0.0.1:$PORT" --out "$OUT/$1.json" \
+    apptainer exec "$SIF" python3 tests/check_kv_pool.py --url "http://127.0.0.1:$PORT" --out "$OUT/$1.json" \
         --prompt-tokens "${PROMPT_TOKENS:-8000}"
 }
 pool_chunks() {   # number of complete chunks in the pool
@@ -58,6 +59,7 @@ KEEP_KV_POOL=1 ./cleanup.sh || true
 echo "== 4. result"
 apptainer exec "$SIF" python3 - "$OUT/cold.json" "$OUT/gpu_warm.json" "$OUT/pool_warm.json" << 'EOF'
 import json, sys
+sys.path.insert(0, "tests")
 from check_kv_pool import compare, describe
 cold, gpu, pool = (json.load(open(path)) for path in sys.argv[1:])
 for name, run in [("cold", cold), ("gpu_warm", gpu), ("pool_warm", pool)]:

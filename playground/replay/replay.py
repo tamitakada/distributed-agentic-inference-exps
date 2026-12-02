@@ -1,8 +1,8 @@
 """Trace-driven replay of SWE-chat sessions against one or more vLLM instances.
 
 Usage:
-    python3 replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
-        --trace traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
+    python3 replay/replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
+        --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
         [--policy sticky|least_loaded|threshold] [--on-move wait|recompute] [--system-prompt FILE]
 
 Sessions start as a Poisson process until --duration is reached, drawn from the trace in a shuffled
@@ -339,7 +339,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", required=True, action="append",
                    help="vLLM base URL, e.g. http://127.0.0.1:8100; repeat for several instances")
-    p.add_argument("--trace", required=True, help="traces.jsonl from prepare_trace.py")
+    p.add_argument("--trace", required=True, help="traces.jsonl from traces/prepare_trace.py")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mean-interarrival", type=float, required=True,
                    help="mean seconds between session starts (Poisson process)")
@@ -351,7 +351,7 @@ if __name__ == "__main__":
                    help="only sample sessions whose largest call (prompt + output, after --token-scale) "
                         "fits in this many tokens, e.g. the server's max model len")
     p.add_argument("--system-prompt", help="text file whose tokens start every agent's context "
-                                           "(e.g. from fetch_openhands_prompt.py)")
+                                           "(e.g. from traces/fetch_openhands_prompt.py)")
     p.add_argument("--policy", choices=["sticky", "least_loaded", "threshold"], default="sticky")
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")

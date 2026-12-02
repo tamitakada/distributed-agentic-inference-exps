@@ -101,7 +101,7 @@ if [ -z "$DEVICES" ]; then
     echo "no devices recorded by launch_vllm.sh; set GPU_UUIDS to check specific ones"
 else
     for _ in $(seq "$STOP_TIMEOUT"); do
-        USAGE=$(apptainer -q exec --nv "$SIF" python3 "$SCRIPT_DIR/gpu_sampler.py" --print-memory $DEVICES 2>&1) \
+        USAGE=$(apptainer -q exec --nv "$SIF" python3 "$SCRIPT_DIR/replay/gpu_sampler.py" --print-memory $DEVICES 2>&1) \
             || { echo "could not read GPU memory: $USAGE"; USAGE=""; break; }
         BUSY=$(echo "$USAGE" | awk -v t="$GPU_IDLE_MIB" '$2 > t')
         [ -z "$BUSY" ] && break

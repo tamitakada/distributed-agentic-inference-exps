@@ -1,10 +1,11 @@
 """Unit tests for kv_pool.py and shared_pool_tier.py. No GPU needed; run inside the container:
 
-    apptainer exec "$SIF" python3 -m unittest -v test_kv_pool_unit
+    apptainer exec "$SIF" python3 tests/test_kv_pool_unit.py -v
 
 Time-dependent behavior (link transfers) uses a fake clock, so the expected times are exact.
 """
 import glob
+import sys
 import json
 import multiprocessing
 import os
@@ -15,7 +16,8 @@ import uuid
 
 import numpy as np
 
-from kv_pool import KVPool, network_config
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kvshare"))
+from kv_pool import KVPool, network_config  # noqa: E402  (needs the path above)
 
 SLOT = 1000   # bytes per chunk in these tests
 

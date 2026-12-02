@@ -1,4 +1,4 @@
-"""Step-3 test: the emulated network between two running vLLM instances. Run by test_kv_network.sh.
+"""Step-3 test: the emulated network between two running vLLM instances. Run by tests/test_kv_network.sh.
 
 Instance A ("X") computes every prompt; instance B ("Y") then needs that prompt's KV, which has to
 cross the emulated A -> B link. Every case also checks that B's output matches A's GPU-cache

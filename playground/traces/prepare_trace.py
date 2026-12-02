@@ -1,7 +1,7 @@
 """Convert SWE-chat (Claude Code sessions only) into a compact replay trace.
 
 Usage:
-    python3 prepare_trace.py --data-dir data/ --out traces.jsonl
+    python3 traces/prepare_trace.py --data-dir data --out data/traces.jsonl
 
 Reads conversations.parquet, subagent_tasks.parquet and conversations_subagents.parquet.
 Writes one JSON line per session:

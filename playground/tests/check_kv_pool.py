@@ -1,7 +1,7 @@
 """Send one fixed prompt to a vLLM instance and record what came back. Used by the KV pool tests.
 
 Usage:
-    python3 check_kv_pool.py --url http://127.0.0.1:8100 --out cold.json [--prompt-tokens 8000] [--seed 0]
+    python3 tests/check_kv_pool.py --url http://127.0.0.1:8100 --out cold.json [--prompt-tokens 8000] [--seed 0]
                              [--no-load]
 
 Saves the generated token ids and their log-probabilities (greedy decoding), the request latency,

@@ -1,11 +1,12 @@
 """Sample GPU power/energy/utilization and vLLM's scheduler state for one instance, at a fixed interval.
 
 Usage:
-    python3 gpu_sampler.py --device-uuid GPU-xxxx --vllm-url http://127.0.0.1:8100 --interval 1.0 --out gpu.csv
+    python3 replay/gpu_sampler.py --device-uuid GPU-xxxx --vllm-url http://127.0.0.1:8100 --interval 1.0 --out gpu.csv
 
---device-uuid is a GPU-... or MIG-... UUID from `nvidia-smi -L`. Writes CSV rows until killed.
+--device-uuid is a GPU-... or MIG-... UUID from `nvidia-smi -L`. Writes CSV rows until killed, or,
+with --watch-pid PID, until that process has ended (e.g. the script that started the sampler).
 
-    python3 gpu_sampler.py --print-memory <UUID> [<UUID> ...]
+    python3 replay/gpu_sampler.py --print-memory <UUID> [<UUID> ...]
 prints the memory in use (MiB) on each device (for a MIG slice, the slice's own) and exits.
 
 GPU columns (from NVML). For a MIG slice these describe the whole card (NVML cannot measure one slice),
@@ -20,6 +21,8 @@ vLLM columns (from the server's /metrics endpoint; empty if it cannot be reached
 """
 import argparse
 import csv
+import os
+import sys
 import time
 import urllib.request
 
@@ -92,6 +95,16 @@ def read_vllm_metrics(url):
     return values
 
 
+def is_alive(pid):
+    try:
+        os.kill(pid, 0)   # signal 0: only checks that the process exists
+    except ProcessLookupError:
+        return False
+    except PermissionError:   # exists, owned by someone else
+        return True
+    return True
+
+
 def sample(card, vllm_url):
     return [time.time(),
             nv.nvmlDeviceGetPowerUsage(card) / 1000,                # mW -> W
@@ -109,6 +122,7 @@ def main():
     p.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
     p.add_argument("--out")
     p.add_argument("--print-memory", nargs="+", metavar="UUID", help="print MiB in use per device and exit")
+    p.add_argument("--watch-pid", type=int, help="stop sampling once this process has ended")
     args = p.parse_args()
 
     nv.nvmlInit()
@@ -119,11 +133,15 @@ def main():
     if not (args.device_uuid and args.vllm_url and args.out):
         p.error("--device-uuid, --vllm-url and --out are required for sampling")
     card = find_card(args.device_uuid)
+    watch = args.watch_pid
+    if watch is not None and not is_alive(watch):   # e.g. not visible from inside a container
+        print(f"gpu_sampler: process {watch} is not visible here; sampling until killed", file=sys.stderr)
+        watch = None
     with open(args.out, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)
         next_time = time.time()
-        while True:
+        while watch is None or is_alive(watch):
             writer.writerow(sample(card, args.vllm_url))
             f.flush()
             next_time += args.interval          # fixed schedule, so sampling does not drift

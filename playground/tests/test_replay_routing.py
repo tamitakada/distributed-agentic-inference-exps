@@ -1,6 +1,6 @@
 """Tests for replay.py's routing across instances (step 4). No GPU needed; run inside the container:
 
-    apptainer exec "$SIF" python3 test_replay_routing.py
+    apptainer exec "$SIF" python3 tests/test_replay_routing.py
 
 Starts two mock vLLM servers, which record every request they receive, generates a small trace, runs
 replay.py under each policy and on-move setting, and checks the results against what the servers
@@ -13,7 +13,7 @@ their streams at its time limit; that is expected.)
 import collections, json, os, random, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-R = os.path.join(HERE, "replay.py")
+R = os.path.join(HERE, "..", "replay", "replay.py")
 MOCK = r'''# Mock vLLM: /v1/models, /tokenize, streaming /v1/completions; records every request it receives.
 import asyncio, json, sys
 from aiohttp import web
