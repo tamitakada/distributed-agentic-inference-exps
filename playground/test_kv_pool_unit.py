@@ -34,7 +34,10 @@ class PoolTestCase(unittest.TestCase):
 
     def tearDown(self):
         for path in glob.glob(f"/dev/shm/{self.name}.*"):
-            os.remove(path)
+            try:
+                os.remove(path)
+            except FileNotFoundError:   # SQLite removes its -wal/-shm files when the last connection closes
+                pass
 
     def pool(self, layout=None, pool_bytes=10 * SLOT, network=None, clock=None):
         pool = KVPool(self.name, layout or {"slot_bytes": SLOT, "model": "m"}, pool_bytes, network)
@@ -52,6 +55,16 @@ class PoolTestCase(unittest.TestCase):
     def transfers(self, pool):
         return pool._db().execute("SELECT key, src, dst, trigger, requested_at, departs_at, visible_at "
                                   "FROM transfers ORDER BY rowid").fetchall()
+
+
+def _hold_new_pool_database(name, ready, release):
+    """Like a process that is still creating the pool: the database is new and locked for writing."""
+    db = sqlite3.connect(f"/dev/shm/{name}.db", timeout=30, isolation_level=None)
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("CREATE TABLE placeholder (x)")
+    ready.set()
+    release.wait(10)
+    db.execute("ROLLBACK")
 
 
 def _concurrent_writer(name, index):   # module level, so multiprocessing can run it
@@ -148,6 +161,16 @@ class ChunkTests(PoolTestCase):
         self.assertEqual(a.verify(), (2, []))
         a.slots[slots[b"k2"]][5] ^= 0xFF
         self.assertEqual(a.verify(), (2, [b"k2"]))
+
+    def test_opening_a_pool_while_another_process_creates_it(self):
+        ready, release = multiprocessing.Event(), multiprocessing.Event()
+        holder = multiprocessing.Process(target=_hold_new_pool_database, args=(self.name, ready, release))
+        holder.start()
+        self.assertTrue(ready.wait(10))
+        multiprocessing.Process(target=lambda: (__import__("time").sleep(0.5), release.set())).start()
+        pool = self.pool()   # must wait for the other process instead of failing with "database is locked"
+        holder.join()
+        self.assertEqual(pool.stats()["num_slots"], 10)
 
     def test_concurrent_processes(self):
         with multiprocessing.Pool(4) as workers:

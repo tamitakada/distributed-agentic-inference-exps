@@ -298,10 +298,25 @@ class KVPool:
     def _db(self):
         if not hasattr(self._local, "db"):
             db = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
-            db.execute("PRAGMA journal_mode = WAL")
             db.execute("PRAGMA synchronous = OFF")   # the pool lives in RAM anyway
+            self._use_wal(db)
             self._local.db = db
         return self._local.db
+
+    @staticmethod
+    def _use_wal(db, timeout=30):
+        """Switch the database to WAL mode (lets readers and one writer work at once). Unlike other
+        statements, the switch fails at once instead of waiting while another process writes, e.g. one
+        still creating the pool (a new database only becomes WAL when that first write commits), so retry."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                db.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
 
     @contextmanager
     def _transaction(self):
