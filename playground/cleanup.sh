@@ -9,13 +9,17 @@
 #      themselves once the programs inside are gone, and only stopped if they do not.
 #   2. Removes the shared-memory files vLLM/PyTorch/NCCL leave in /dev/shm, and the shared KV pool
 #      (/dev/shm/$KV_POOL_NAME.*, default kvpool) unless KEEP_KV_POOL=1.
-#   3. Removes the logs/vllm_*.pid files.
-#   4. Waits for GPU memory to be released and prints how much is still in use.
+#   3. Waits until the memory of the devices the experiment used is released, and prints how much is
+#      still in use: the devices recorded by launch_vllm.sh (logs/vllm_*.device), or the GPU/MIG UUIDs
+#      in GPU_UUIDS if set. Other GPUs on the node (e.g. other users') are not looked at.
+#   4. Removes the logs/vllm_*.pid and logs/vllm_*.device files.
 # Results and logs are kept. Note: this also stops any other vLLM you run on this node.
 set -uo pipefail
 
 STOP_TIMEOUT=${STOP_TIMEOUT:-30}   # seconds to wait for a clean shutdown before SIGKILL
 GPU_IDLE_MIB=${GPU_IDLE_MIB:-500}  # memory use (MiB) above which a GPU counts as still occupied
+SIF=${SIF:-$HOME/vllm.sif}
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ME=$(id -un)
 
 # Command lines (regexes) of the processes the experiment starts.
@@ -91,24 +95,30 @@ if [ "${KEEP_KV_POOL:-0}" != 1 ]; then
         -print -delete 2> /dev/null | sed 's/^/removed /'
 fi
 
-# 3. PID files
-rm -f logs/vllm_*.pid
-
-# 4. GPU memory
-if ! command -v nvidia-smi > /dev/null; then
-    echo "nvidia-smi not found on this node; check GPU memory from inside the container"
-    exit 0
+# 3. Memory of our devices
+DEVICES=${GPU_UUIDS:-$(cat logs/vllm_*.device 2> /dev/null | sort -u)}
+if [ -z "$DEVICES" ]; then
+    echo "no devices recorded by launch_vllm.sh; set GPU_UUIDS to check specific ones"
+else
+    for _ in $(seq "$STOP_TIMEOUT"); do
+        USAGE=$(apptainer -q exec --nv "$SIF" python3 "$SCRIPT_DIR/gpu_sampler.py" --print-memory $DEVICES 2>&1) \
+            || { echo "could not read GPU memory: $USAGE"; USAGE=""; break; }
+        BUSY=$(echo "$USAGE" | awk -v t="$GPU_IDLE_MIB" '$2 > t')
+        [ -z "$BUSY" ] && break
+        sleep 1
+    done
+    if [ -n "$USAGE" ]; then
+        echo "memory in use (MiB) on our devices:"
+        echo "$USAGE" | sed 's/^/   /'
+    fi
 fi
-for _ in $(seq "$STOP_TIMEOUT"); do
-    BUSY=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk -v t="$GPU_IDLE_MIB" '$1 > t')
-    [ -z "$BUSY" ] && break
-    sleep 1
-done
-echo "GPU memory in use:"
-nvidia-smi --query-gpu=index,uuid,memory.used --format=csv,noheader
-if [ -n "$BUSY" ]; then
-    echo "WARNING: a GPU still uses more than ${GPU_IDLE_MIB} MiB. None of your experiment processes hold it,"
-    echo "so it is another job/user or a process stuck in the driver (resetting a GPU needs root: ask your admins)."
+
+# 4. PID and device files
+rm -f logs/vllm_*.pid logs/vllm_*.device
+
+if [ -n "${BUSY:-}" ]; then
+    echo "WARNING: a device above still uses more than ${GPU_IDLE_MIB} MiB. None of your experiment processes"
+    echo "hold it, so it is another job/user or a process stuck in the driver (resetting needs root: ask your admins)."
     exit 1
 fi
 echo "clean"

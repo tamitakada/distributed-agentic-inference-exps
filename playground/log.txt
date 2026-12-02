@@ -1,0 +1,79 @@
+== 1. unit tests
+
+OK
+INFO:    Cleanup error: while stopping driver for /var/lib/apptainer/mnt/session/final: fuse-overlayfs exited: fuse: reading device: Software caused connection abort
+== 2. on_demand, bandwidth 1e9 B/s, latency 0.05 s
+[pull] seed 100
+   OK   B: output identical to the reference (first differing token None, largest logprob difference 0.0e+00)
+   OK   B's request triggered 62 chunk transfers
+   OK   each chunk takes 0.0094s to send + 0.05s latency
+   OK   chunks were sent back to back (pipelined)
+   OK   B recorded a wait for the request
+   OK   recorded wait 0.635s = 62 chunks x 0.0094s + latency = 0.635s
+   OK   B's request took 4.29s, at least the 0.64s wait
+   OK   beyond the wait, B took 3.65s (A's GPU-cache reference: 3.53s, allowed slack 2.0s)
+[queueing] seeds [101, 102]
+   OK   B: output tokens identical to the reference (largest logprob difference 4.2e-02, for information)
+   OK   B: output tokens identical to the reference (largest logprob difference 3.2e-02, for information)
+   OK   the link sent the 124 chunks of both requests one at a time
+   OK   the later request waited 1.215s, for (nearly) all 124 chunks (1.170s of sending)
+[opt_out] seed 103
+   OK   nothing was loaded from the pool
+   OK   nothing was sent
+   OK   nothing was waited for
+on_demand: PASS
+== 2. on_demand, bandwidth 1e8 B/s, latency 0.05 s
+[pull] seed 100
+   OK   B: output identical to the reference (first differing token None, largest logprob difference 0.0e+00)
+   OK   B's request triggered 62 chunk transfers
+   OK   each chunk takes 0.0944s to send + 0.05s latency
+   OK   chunks were sent back to back (pipelined)
+   OK   B recorded a wait for the request
+   OK   recorded wait 5.901s = 62 chunks x 0.0944s + latency = 5.901s
+   OK   B's request took 9.55s, at least the 5.90s wait
+   OK   beyond the wait, B took 3.65s (A's GPU-cache reference: 3.53s, allowed slack 2.0s)
+[queueing] seeds [101, 102]
+   OK   B: output tokens identical to the reference (largest logprob difference 0.0e+00, for information)
+   OK   B: output tokens identical to the reference (largest logprob difference 0.0e+00, for information)
+   OK   the link sent the 124 chunks of both requests one at a time
+   OK   the later request waited 11.749s, for (nearly) all 124 chunks (11.702s of sending)
+[opt_out] seed 103
+   OK   nothing was loaded from the pool
+   OK   nothing was sent
+   OK   nothing was waited for
+on_demand: PASS
+== 2. continuous, bandwidth 1e9 B/s, latency 0.05 s
+[arrived] seed 200
+   OK   A's chunks were streamed to B (63 chunks)
+   OK   B: output identical to the reference (first differing token None, largest logprob difference 0.0e+00)
+   OK   B loaded the prompt from the pool
+   OK   B did not wait
+   OK   no further chunks were sent to B
+   OK   B took 3.85s (A's reference 3.53s, slack 2.0s)
+[in_flight] seed 201
+   SKIP the stream ended before B's request could be sent; use a lower bandwidth
+[both] stream directions
+   OK   streams only go between different sites: [('instance-8100', 'instance-8101')]
+continuous: PASS
+== 2. continuous, bandwidth 1e8 B/s, latency 0.05 s
+[arrived] seed 200
+   OK   A's chunks were streamed to B (63 chunks)
+   OK   B: output identical to the reference (first differing token None, largest logprob difference 0.0e+00)
+   OK   B loaded the prompt from the pool
+   OK   B did not wait
+   OK   no further chunks were sent to B
+   OK   B took 3.85s (A's reference 3.55s, slack 2.0s)
+[in_flight] seed 201
+   OK   B: output identical to the reference (first differing token None, largest logprob difference 0.0e+00)
+   OK   B waited for chunks still on their way
+   OK   B waited until a chunk it needed arrived (2.532s after sending the request): not before 62 of the 63 streamed chunks were there (2.532s), not after the last (2.626s)
+   OK   B's request took 6.17s, at least its 2.53s wait
+[both] stream directions
+   OK   streams only go between different sites: [('instance-8100', 'instance-8101')]
+continuous: PASS
+== 3. summary
+ bandwidth B/s chunks chunk MB   wait s expected s latency s
+         1e+09     62     9.44    0.635      0.635      4.29
+         1e+08     62     9.44    5.901      5.901      9.55
+OK   waits scale as 1 / bandwidth (bytes per chunk implied by each run: 9.44 MB, 9.44 MB)
+== result: PASS

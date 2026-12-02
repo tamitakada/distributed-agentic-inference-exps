@@ -5,6 +5,9 @@ Usage:
 
 --device-uuid is a GPU-... or MIG-... UUID from `nvidia-smi -L`. Writes CSV rows until killed.
 
+    python3 gpu_sampler.py --print-memory <UUID> [<UUID> ...]
+prints the memory in use (MiB) on each device (for a MIG slice, the slice's own) and exits.
+
 GPU columns (from NVML). For a MIG slice these describe the whole card (NVML cannot measure one slice),
 and gpu_util_pct is usually empty (NVML does not report it in MIG mode).
 vLLM columns (from the server's /metrics endpoint; empty if it cannot be reached):
@@ -40,8 +43,14 @@ def as_str(value):
 
 def find_card(uuid):
     """Return the NVML handle of the physical GPU: the GPU itself, or the card a MIG slice belongs to."""
+    return find_device(uuid)[0]
+
+
+def find_device(uuid):
+    """Return (card handle, device handle): the same handle for a GPU, the card and the slice for MIG."""
     if not uuid.startswith("MIG-"):
-        return nv.nvmlDeviceGetHandleByUUID(uuid)
+        gpu = nv.nvmlDeviceGetHandleByUUID(uuid)
+        return gpu, gpu
     for i in range(nv.nvmlDeviceGetCount()):
         gpu = nv.nvmlDeviceGetHandleByIndex(i)
         for j in range(nv.nvmlDeviceGetMaxMigDeviceCount(gpu)):
@@ -50,7 +59,7 @@ def find_card(uuid):
             except nv.NVMLError:
                 continue
             if as_str(nv.nvmlDeviceGetUUID(mig)) == uuid:
-                return gpu
+                return gpu, mig
     raise SystemExit(f"MIG device {uuid} not found (check `nvidia-smi -L`)")
 
 
@@ -95,13 +104,20 @@ def sample(card, vllm_url):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--device-uuid", required=True, help="GPU-... or MIG-... UUID from `nvidia-smi -L`")
-    p.add_argument("--vllm-url", required=True, help="base URL of the vLLM instance on that device")
+    p.add_argument("--device-uuid", help="GPU-... or MIG-... UUID from `nvidia-smi -L`")
+    p.add_argument("--vllm-url", help="base URL of the vLLM instance on that device")
     p.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
-    p.add_argument("--out", required=True)
+    p.add_argument("--out")
+    p.add_argument("--print-memory", nargs="+", metavar="UUID", help="print MiB in use per device and exit")
     args = p.parse_args()
 
     nv.nvmlInit()
+    if args.print_memory:
+        for uuid in args.print_memory:
+            print(uuid, nv.nvmlDeviceGetMemoryInfo(find_device(uuid)[1]).used // 2**20)
+        return
+    if not (args.device_uuid and args.vllm_url and args.out):
+        p.error("--device-uuid, --vllm-url and --out are required for sampling")
     card = find_card(args.device_uuid)
     with open(args.out, "w", newline="") as f:
         writer = csv.writer(f)

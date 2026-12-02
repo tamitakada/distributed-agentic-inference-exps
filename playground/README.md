@@ -4,16 +4,18 @@
 |---|---|
 | `prepare_trace.py` | SWE-chat parquet → `traces.jsonl` (token counts, tool idle times, think times, subagents). Run once. |
 | `launch_vllm.sh` | Starts one vLLM instance on one GPU or MIG slice (via Apptainer) and waits until it is ready. |
-| `replay.py` | The client: Poisson session arrivals, mock harness, per-call logging. |
+| `replay.py` | The client: Poisson session arrivals, mock harness, routing across instances, per-call logging. |
+| `fetch_openhands_prompt.py` | Downloads and renders OpenHands' system prompt (release 1.6.0) for `--system-prompt`. |
 | `gpu_sampler.py` | Samples GPU power/energy/utilization and vLLM's KV usage, queue and preemptions at a fixed interval. |
-| `run_experiment.sh` | Runs sampler + replay against one instance, with idle-power baselines before and after. |
+| `run_experiment.sh` | Runs one replay client across one or more instances, a GPU sampler per instance, idle-power baselines before and after, and copies the pool's records. |
 | `kv_pool.py` | Shared host-memory KV chunk pool (`/dev/shm` slots + SQLite index) usable by several processes. |
 | `shared_pool_tier.py` | vLLM secondary tier that stores/loads KV chunks in that pool (plugs into vLLM's OffloadingConnector). |
 | `check_kv_pool.py`, `test_kv_pool.sh` | End-to-end test of the shared pool on one instance (step 1). |
 | `test_kv_share.py`, `test_kv_share.sh` | End-to-end test of two instances sharing one pool, incl. concurrency (step 2). |
 | `test_kv_pool_unit.py` | Unit tests (no GPU) for the pool, the emulated network and the tier. |
 | `test_kv_network.py`, `test_kv_network.sh` | End-to-end test of the emulated network between two instances (step 3). |
-| `cleanup.sh` | Stops every experiment process on this node, clears leftover shared memory, and checks GPU memory is free. |
+| `test_replay_routing.py` | Tests (no GPU, mock servers) for routing across instances in `replay.py` (step 4). |
+| `cleanup.sh` | Stops every experiment process on this node, clears leftover shared memory, and checks that the memory of the devices you launched on is free. |
 
 ## Steps
 
@@ -35,14 +37,19 @@ export SIF=$HOME/vllm.sif MODEL=Qwen/Qwen3-4B; unset MAX_MODEL_LEN
 ./launch_vllm.sh GPU-aaaa 8100
 ./launch_vllm.sh GPU-bbbb 8101
 
-# 3. Run one client per instance (concurrently), with the same UUID the instance runs on
-./run_experiment.sh <UUID-0> 8100 results/dev0 --trace traces.jsonl \
-    --num-sessions 50 --mean-interarrival 60 --duration 3600 --seed 0 &
-./run_experiment.sh <UUID-1> 8101 results/dev1 --trace traces.jsonl \
-    --num-sessions 50 --mean-interarrival 60 --duration 3600 --seed 1 &
-wait
+# 3. Optional: OpenHands' system prompt as a prefix shared by every session (needs internet once)
+apptainer exec "$SIF" python3 fetch_openhands_prompt.py --out openhands_system_prompt.txt
 
-# 4. Stop everything (servers, engine processes, samplers, clients) before the next launch
+# 4. Run the replay. Independent instances: one client each, as before ...
+./run_experiment.sh results/dev0 <UUID-0>:8100 -- --trace traces.jsonl --mean-interarrival 60 --duration 3600 &
+./run_experiment.sh results/dev1 <UUID-1>:8101 -- --trace traces.jsonl --mean-interarrival 60 --duration 3600 --seed 1 &
+wait
+#    ... or one client routing sessions across both (start them with a shared KV pool, see below)
+./run_experiment.sh results/shared <UUID-0>:8100 <UUID-1>:8101 -- --trace traces.jsonl \
+    --mean-interarrival 30 --duration 3600 --policy threshold --on-move wait \
+    --system-prompt openhands_system_prompt.txt
+
+# 5. Stop everything (servers, engine processes, samplers, clients) before the next launch
 ./cleanup.sh
 ```
 
@@ -133,3 +140,26 @@ Tests:
 
     apptainer exec "$SIF" python3 -m unittest -v test_kv_pool_unit          # no GPU, seconds
     KV_CPU_BYTES=... KV_POOL_BYTES=... MODEL=... ./test_kv_network.sh <UUID_A> 8100 <UUID_B> 8101
+
+## Routing sessions across instances (step 4)
+
+With several `--url`s, one `replay.py` client spreads sessions over the instances. New sessions start on
+the instance with the fewest active sessions; subagents start where their parent is. Per LLM call:
+
+    --policy sticky         stay on the session's instance (never moves)
+    --policy least_loaded   go to the instance with the fewest calls in progress
+    --policy threshold      stay, unless another instance has at least --move-threshold (default 2) fewer
+
+A call on another instance than the agent's previous call "moves" the agent (`moved` in calls.jsonl). With
+`--on-move wait` its KV is loaded from the shared pool (over the emulated link: it may wait); with
+`--on-move recompute` the instance computes it instead (`max_load_tokens: 0`). Each call is sent with an
+`X-Request-Id` (`request_id` in calls.jsonl) that is part of vLLM's request id, so it can be joined with the
+pool's `transfers` (trigger) and `waits` (req_id) in the run's `kv_pool.db`.
+
+Sessions keep arriving until `--duration`, drawn from the trace in shuffled order (repeating if it runs
+out; `repeat` in the session_start event). Runs start empty, so leave out a warm-up period when analyzing.
+
+Test (no GPU, about a minute): `apptainer exec "$SIF" python3 test_replay_routing.py`
+
+`--system-prompt FILE` tokenizes the file with the served model and puts it at the start of every agent's
+context (lengths stay as recorded), so sessions share that prefix, in the GPU cache and in the pool.

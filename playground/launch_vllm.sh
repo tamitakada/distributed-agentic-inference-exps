@@ -80,6 +80,7 @@ apptainer exec --nv \
     > "logs/vllm_$PORT.log" 2>&1 &
 PID=$!
 echo "$PID" > "logs/vllm_$PORT.pid"
+echo "$DEVICE_UUID" > "logs/vllm_$PORT.device"   # cleanup.sh checks the memory of these devices only
 
 echo "waiting for vLLM on port $PORT (log: logs/vllm_$PORT.log)"
 until curl -sf "http://127.0.0.1:$PORT/health" > /dev/null; do
