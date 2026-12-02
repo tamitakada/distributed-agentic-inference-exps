@@ -18,7 +18,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."   # the project root: the paths below are relative to it
 
 UUID_A=$1; PORT_A=$2; UUID_B=$3; PORT_B=$4
-: "${KV_POOL_BYTES:?set KV_POOL_BYTES (shared pool size in bytes)}"
+: "${KV_POOL_BYTES:?set KV_POOL_BYTES (room of each instance in the shared pool, in bytes)}"
 : "${KV_CPU_BYTES:?set KV_CPU_BYTES (size of the CPU tier of each instance in bytes)}"
 SIF=${SIF:-$HOME/vllm.sif}
 OUT=${OUT:-results/kv_network_test}

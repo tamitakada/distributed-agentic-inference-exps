@@ -18,11 +18,12 @@ kvshare/              loaded by vLLM (launch_vllm.sh puts this folder on its Pyt
   kv_pool.py          shared host-memory KV chunk pool (/dev/shm slots + SQLite index), emulated network
   shared_pool_tier.py vLLM secondary tier storing/loading KV chunks in that pool
 tests/
-  test_kv_pool_unit.py     unit tests (no GPU): pool, emulated network, tier
+  test_kv_pool_unit.py     unit tests (no GPU): pool, per-site capacity, emulated network, tier, stress
   test_replay_routing.py   routing tests (no GPU, mock servers)
   test_kv_pool.sh          end-to-end, one instance (step 1)      + check_kv_pool.py (shared helpers)
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
+  test_kv_capacity.sh/.py  end-to-end, each instance's own room in the pool (static split)
 data/                 inputs: SWE-chat parquet files, traces.jsonl, openhands_system_prompt.txt
 logs/                 created by launch_vllm.sh: vLLM logs, PID and device files
 results/              one folder per run
@@ -115,10 +116,31 @@ and loads chunks back from it when neither the GPU nor the instance's own CPU ti
 
     GPU <-> instance CPU tier (vLLM, KV_CPU_BYTES) <-> shared pool (kvshare/shared_pool_tier.py, KV_POOL_BYTES)
 
-Instances started with the same `KV_POOL_NAME` share one pool; each chunk is stored once. Chunk size and
-layout are taken from the running model, never assumed, and an instance whose layout differs from the
-pool's refuses to start. Both sizes are in bytes and must fit in `/dev/shm` together; nothing is assumed
-about the GPU or host memory. `cleanup.sh` deletes the pool unless `KEEP_KV_POOL=1`.
+Instances started with the same `KV_POOL_NAME` share one pool file, but not its room: like the GPU and
+CPU tiers, the pool is split statically. Each instance ("site") gets `KV_POOL_BYTES` of its own (values
+may differ per instance; the file holds their sum), as if each site had its own host memory:
+- a site holds the chunks it stored, computed itself or received over the emulated network, and they
+  count against its own room only;
+- a site that runs out of room evicts its own least-recently-used chunks (never ones it is reading or
+  still writing), and can never take room from, or evict the chunks of, another site;
+- receiving a chunk takes room at the receiver, as a real copy would. A chunk held by several sites is
+  kept once in the file (the copies are identical) but counts at each of them, and stays until the last
+  site drops it.
+So a busy instance can't grow into a quiet one's share. In `continuous` mode every chunk is pushed to the
+other sites, so a busy site's stream does fill the receivers' room (as replication would in reality).
+
+Chunk size and layout are taken from the running model, never assumed, and an instance whose layout
+differs from the pool's refuses to start. All sizes are in bytes and must fit in `/dev/shm` together;
+nothing is assumed about the GPU or host memory. `cleanup.sh` deletes the pool unless `KEEP_KV_POOL=1`;
+an instance restarted on a kept pool must keep its `KV_POOL_BYTES` (or use another `KV_SITE`). The run's
+`kv_pool.db` has the per-site `holdings`, every `transfers` and every `evictions` (which site dropped which
+chunk, when).
+
+Test of the split (busy A floods its room while quiet B holds a prompt; A must never take B's room, and B's
+prompt must still be served from B's copy). Keep `KV_POOL_BYTES` small here, a few prompts' worth:
+
+    KV_CPU_BYTES=$((4 * 2**30)) KV_POOL_BYTES=$((2 * 2**30)) MODEL=Qwen/Qwen3-4B \
+        ./tests/test_kv_capacity.sh <UUID_A> 8100 <UUID_B> 8101
 
 Test (stops/starts vLLM itself; checks that a fresh instance loads the KV from the pool and generates
 identical output):
@@ -127,7 +149,9 @@ identical output):
 
 `KV_POOL_VERIFY=1` records a CRC32 checksum of every chunk stored and checks it on every load (a failing
 chunk is logged as `KV pool checksum mismatch` and recomputed instead of loaded). It costs CPU time, so it
-is meant for testing. `python3 kvshare/kv_pool.py verify <pool name>` checks every chunk of a pool offline.
+is meant for testing. `python3 kvshare/kv_pool.py verify <pool name>` checks every chunk of a pool offline,
+the pool's bookkeeping (no site over its room, every used slot held by a site, ...), and prints how full
+each site is.
 
 Two instances sharing one pool (step 2): KV computed on one is loaded by the other, live and under
 concurrent load, and must reproduce the reference output exactly:
@@ -136,14 +160,16 @@ concurrent load, and must reproduce the reference output exactly:
 
 ## Emulated network between instances (KV sharing, step 3)
 
-Each instance is a "site" (default name `instance-<PORT>`). A chunk belongs to the site that stored it;
-another site can use it only after it has crossed an emulated link (one per direction) that sends one
+Each instance is a "site" (default name `instance-<PORT>`). A site can use a chunk it does not hold only
+after receiving it (into its own room, see above) over an emulated link (one per direction) that sends one
 chunk at a time: it departs when the link is free, takes chunk bytes / bandwidth, and arrives `latency`
 later. Until then the lookup answers "retry later": vLLM holds that request and keeps serving others.
 
-    KV_TRANSFER_MODE=instant      no emulation (default; steps 1-2)
+    KV_TRANSFER_MODE=instant      no network delay (default; steps 1-2): a chunk is received as soon as a
+                                  request at another site needs it (still a copy: it takes room there)
     KV_TRANSFER_MODE=continuous   every stored chunk is sent to every other site right away
     KV_TRANSFER_MODE=on_demand    a chunk is sent when a request at another site needs it
+A chunk is sent by the site that stored it, or, if that site has evicted it, by another site holding it.
     KV_LINK_BANDWIDTH=<bytes/s>   KV_LINK_LATENCY=<s>   KV_LINKS='{"instance-8100->instance-8101": {...}}'
 
 Copying a chunk into the pool is an artifact of the emulation (a real site would send it straight from

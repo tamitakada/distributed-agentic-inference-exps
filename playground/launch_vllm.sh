@@ -13,7 +13,9 @@
 #   VLLM_ARGS      extra flags passed to `vllm serve`, e.g. "--max-num-seqs 16 --enforce-eager"
 #
 # Shared KV pool (optional; enabled when KV_POOL_BYTES is set). See kvshare/kv_pool.py and kvshare/shared_pool_tier.py.
-#   KV_POOL_BYTES  size of the shared host-memory pool, in bytes (used by the instance that creates it)
+#   KV_POOL_BYTES  this instance's room in the shared pool, in bytes: its own share, which no other instance
+#                  can use (as if each site had its own host memory). May differ per instance; the pool
+#                  file in /dev/shm grows to the sum of the instances' values.
 #   KV_CPU_BYTES   size of this instance's own CPU tier in bytes (required with KV_POOL_BYTES)
 #   KV_POOL_NAME   pool name; instances with the same name share the pool   (default: kvpool)
 #   KV_SITE        this instance's name in the pool                         (default: instance-<PORT>)

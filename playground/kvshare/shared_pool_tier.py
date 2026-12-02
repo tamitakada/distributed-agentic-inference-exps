@@ -8,15 +8,22 @@ the shared pool:
     load:  shared pool (here) -> primary CPU (vLLM) -> GPU
 Copies run on a small thread pool, so the scheduler never waits for them.
 
-Lookups follow the emulated network. A chunk stored by this site is usable once written. A chunk
-stored by another site is usable once it has arrived here AND has been written to the pool (the copy
-overlaps the emulated transfer, see kv_pool.py). Until then the lookup answers RETRY: vLLM holds the
-request (and keeps serving others) and asks again on its next step. This includes chunks whose
-store is still in progress (reserved, not yet written), in every mode, so a request waits for them
-instead of recomputing; after store_timeout seconds a store still not written counts as missing. In
-on_demand mode, the first lookup of a chunk that has not been sent here puts it on the link, even if
-it is still being written. Each request's waiting time is recorded in the pool's `waits` table when
-the request finishes.
+This site has its own room in the pool (pool_bytes), as if it were its own host memory: it holds the
+chunks it stores and receives, evicts only its own (least recently used first), and other sites
+cannot take its room (see kv_pool.py).
+
+Lookups follow the emulated network. A chunk this site holds is usable once written. A chunk held
+only by other sites must first be received here (which takes room here) and is usable once it has
+arrived AND has been written to the pool (the copy overlaps the emulated transfer, see kv_pool.py).
+Until then the lookup answers RETRY: vLLM holds the request (and keeps serving others) and asks
+again on its next step. This includes chunks whose store is still in progress (reserved, not yet
+written), in every mode, so a request waits for them instead of recomputing; after store_timeout
+seconds a store still not written counts as missing. In on_demand and instant mode, the first lookup
+of a chunk this site does not hold sends it here (on_demand: over the link, even if it is still
+being written; instant: at once). In continuous mode, chunks are only received as they are stored,
+so a chunk this site does not hold (it had no room for it, or evicted it) is a miss. If this site
+has no room to receive a chunk (everything it holds is being read or written), it is a miss too.
+Each request's waiting time is recorded in the pool's `waits` table when the request finishes.
 
 Config (one entry of "secondary_tiers" in kv_connector_extra_config):
     {"type": "SharedPoolTier", "module_path": "shared_pool_tier",
@@ -25,7 +32,8 @@ Config (one entry of "secondary_tiers" in kv_connector_extra_config):
      "transfer_mode": "instant" | "continuous" | "on_demand",
      "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...},
      "store_timeout": 30}
-pool_bytes is only used by the instance that creates the pool; site defaults to vLLM's engine id.
+pool_bytes is this site's room in the pool (required); sites may have different sizes, and the pool
+holds their sum. site defaults to vLLM's engine id.
 All instances sharing a pool must use the same network settings.
 verify_checksums records a CRC32 of every stored chunk and checks it on every load; a chunk that
 fails is logged as an error and not loaded (vLLM recomputes it). Costs CPU time; meant for testing.
@@ -74,8 +82,10 @@ class SharedPoolTier(SecondaryTierManager):
         self.primary = np.asarray(primary_kv_view).view(np.uint8)
         self.site = site or offloading_spec.config.engine_id
         network = network_config(transfer_mode, link_bandwidth, link_latency, links)
-        self.pool = KVPool(pool_name, chunk_layout(offloading_spec, self.block_size_bytes), pool_bytes, network)
-        self.pool.register_site(self.site)
+        if pool_bytes is None:
+            raise ValueError("SharedPoolTier needs pool_bytes: this site's room in the shared pool")
+        self.pool = KVPool(pool_name, chunk_layout(offloading_spec, self.block_size_bytes), network)
+        self.pool.register_site(self.site, pool_bytes)
         self.mode = network["mode"]
         self.verify_checksums = bool(verify_checksums)
         self.store_timeout = float(store_timeout)
@@ -100,11 +110,11 @@ class SharedPoolTier(SecondaryTierManager):
             owner, ready, arrives_at, ready_at, reserved_at = found
             if not ready and now - reserved_at > self.store_timeout:
                 return LookupResult.MISS   # a store that never completed
-            if arrives_at is None:   # stored by another site and not sent here
-                if self.mode != "on_demand":
+            if arrives_at is None:   # held only by other sites and not sent here
+                if self.mode == "continuous":
                     return LookupResult.MISS
                 arrives_at = self.pool.request_transfer(key, self.site, trigger=req_context.req_id)
-                if arrives_at is None:
+                if arrives_at is None:   # gone meanwhile, or no room here
                     return LookupResult.MISS
             if not ready:   # still being written: wait for the store (and the network)
                 self._waiting(req_context.req_id, key, now, max(arrives_at, now))
@@ -140,7 +150,7 @@ class SharedPoolTier(SecondaryTierManager):
     def submit_load(self, job_metadata):
         keys = list(job_metadata.keys)
         chunk_of = dict(zip(keys, job_metadata.chunk_ids.tolist()))
-        slot_of = self.pool.pin(keys)
+        slot_of = self.pool.pin(keys, self.site)
         if not slot_of:   # evicted since the lookup
             self.finished.put(JobResult(job_id=job_metadata.job_id, success=False))
             return
@@ -165,6 +175,7 @@ class SharedPoolTier(SecondaryTierManager):
 
     def shutdown(self):
         self.copier.shutdown(wait=True)
+        self.pool.close()
 
     # ---- copies (run on the copy threads) ----
 
@@ -184,7 +195,7 @@ class SharedPoolTier(SecondaryTierManager):
             checksums = {}
             for key, slot in slot_of.items():
                 source = self.primary[chunk_of[key]]
-                self.pool.slots[slot] = source
+                self.pool.slot(slot)[:] = source
                 if self.verify_checksums:
                     checksums[key] = checksum(source)
             self.pool.mark_ready(slot_of, checksums)   # in continuous mode, also starts the streams
@@ -201,11 +212,11 @@ class SharedPoolTier(SecondaryTierManager):
             expected = self.pool.recorded_checksums(slot_of) if self.verify_checksums else {}
             loaded = []
             for key, slot in slot_of.items():
-                if expected.get(key) is not None and checksum(self.pool.slots[slot]) != expected[key]:
+                if expected.get(key) is not None and checksum(self.pool.slot(slot)) != expected[key]:
                     logger.error("KV pool checksum mismatch for chunk %s in slot %d; not loading it",
                                  key.hex(), slot)
                     continue
-                self.primary[chunk_of[key]] = self.pool.slots[slot]
+                self.primary[chunk_of[key]] = self.pool.slot(slot)
                 loaded.append(key)
             complete = len(loaded) == num_requested
             self.finished.put(JobResult(job_id=job_id, success=complete,
@@ -216,4 +227,4 @@ class SharedPoolTier(SecondaryTierManager):
             self.finished.put(JobResult(job_id=job_id, success=False))
             raise
         finally:
-            self.pool.unpin(slot_of)
+            self.pool.unpin(slot_of, self.site)

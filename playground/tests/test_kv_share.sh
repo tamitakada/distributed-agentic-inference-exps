@@ -14,12 +14,13 @@
 # Usage: ./tests/test_kv_share.sh <DEVICE_UUID_A> <PORT_A> <DEVICE_UUID_B> <PORT_B>
 # Uses the same settings as launch_vllm.sh (SIF, MODEL, MAX_MODEL_LEN, VLLM_ARGS, ...), and needs
 # KV_POOL_BYTES and KV_CPU_BYTES. Optional: PROMPT_TOKENS (default 4000), OUT (default results/kv_share_test).
-# The pool must hold all 8 test prompts (about 8 x PROMPT_TOKENS tokens of KV), or eviction makes checks fail.
+# Each instance's KV_POOL_BYTES must hold all 8 test prompts (about 8 x PROMPT_TOKENS tokens of KV): an
+# instance keeps a copy of every chunk it loads. Otherwise eviction makes checks fail.
 set -uo pipefail
 cd "$(dirname "$0")/.."   # the project root: the paths below are relative to it
 
 UUID_A=$1; PORT_A=$2; UUID_B=$3; PORT_B=$4
-: "${KV_POOL_BYTES:?set KV_POOL_BYTES (shared pool size in bytes)}"
+: "${KV_POOL_BYTES:?set KV_POOL_BYTES (room of each instance in the shared pool, in bytes)}"
 : "${KV_CPU_BYTES:?set KV_CPU_BYTES (size of the CPU tier of each instance in bytes)}"
 export KV_POOL_VERIFY=1
 SIF=${SIF:-$HOME/vllm.sif}
