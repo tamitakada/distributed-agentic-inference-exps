@@ -11,11 +11,15 @@ on_demand cases
               B's request really waited that long.
   queueing    Two requests on B pull two prompts at once over the same link. Checks: the link sends
               one chunk at a time, and the later request waits for (nearly) both prompts' chunks.
+              If both then run at the same time, vLLM batches them, which rounds slightly differently
+              from the reference computed alone: only the tokens must match here (the bytes from the
+              pool are checked by checksums).
   opt_out     A request with max_load_tokens = 0 (recompute instead): nothing is sent or waited for.
 continuous cases
   arrived     B's request comes after the stream finished: no waiting, no new transfers.
   in_flight   B's request comes while the stream is still running: B waits until the last chunk it
-              needs arrives, and not longer.
+              needs arrives, and not longer. A also streams chunks holding its generated tokens, which
+              B's request (the prompt alone) does not need.
   both        Streams only go from a chunk's owner to the other site, never to the owner.
 """
 import argparse
@@ -78,10 +82,20 @@ class Run:
     def expected_chunk_time(self):
         return self.chunk_bytes / self.args.bandwidth
 
-    def matches(self, reference, result, what):
+    def matches(self, reference, result, what, tokens_only=False):
         first, lp = compare(reference, result)
-        check(first is None and lp == 0, f"{what}: output identical to the reference "
-              f"(first differing token {first}, largest logprob difference {lp:.1e})")
+        if tokens_only:
+            check(first is None, f"{what}: output tokens identical to the reference "
+                  f"(largest logprob difference {lp:.1e}, for information)")
+        else:
+            check(first is None and lp == 0, f"{what}: output identical to the reference "
+                  f"(first differing token {first}, largest logprob difference {lp:.1e})")
+
+    def prompt_chunks(self):
+        """How many chunks B loads for one prompt: the full chunks, leaving at least one token to compute."""
+        layout = json.loads(db_rows(self.args.pool_db, "SELECT value FROM meta WHERE name = 'layout'")[0][0])
+        tokens_per_chunk = layout["tokens_per_hash"] * layout["blocks_per_chunk"]
+        return (self.args.prompt_tokens - 1) // tokens_per_chunk
 
     # ---- on_demand ----
 
@@ -126,7 +140,7 @@ class Run:
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda pr: self.on_b(pr[0]), refs))
         for (_, ref), (_, result) in zip(refs, results):
-            self.matches(ref, result, "B")
+            self.matches(ref, result, "B", tokens_only=True)
         rows = sorted(r for marker, _ in results for r in pulls(self.args.pool_db, marker))
         rows.sort(key=lambda r: r[2])
         per_chunk = self.expected_chunk_time()
@@ -196,11 +210,11 @@ class Run:
         prompt = make_prompt(seed, self.args.prompt_tokens)
         probe(self.urls["A"], prompt, no_load=True)
         streams = self.wait_for_streams(start, settle=0.3)
-        to_b = [r for r in streams if r[3] == self.args.site_b]
-        last_arrival = max((r[4] for r in to_b), default=0)
+        arrivals = sorted(r[4] for r in streams if r[3] == self.args.site_b)
+        needed = self.prompt_chunks()
         sent = time.time()
-        if last_arrival <= sent:
-            print(f"   SKIP the stream ended before B's request could be sent; use a lower bandwidth")
+        if len(arrivals) < needed or arrivals[needed - 1] <= sent:
+            print("   SKIP the stream ended before B's request could be sent; use a lower bandwidth")
             return
         marker, result = self.on_b(prompt)
         ref = probe(self.urls["A"], prompt)   # A's GPU cache still holds the prompt
@@ -209,11 +223,13 @@ class Run:
         check(record is not None, "B waited for chunks still on their way")
         if record:
             first_wait, wait_until, chunks = record
-            check(abs(wait_until - last_arrival) < 1e-6,
-                  f"B waited until the last chunk arrived ({last_arrival - sent:.3f}s after sending the request)")
-            check(result["latency_s"] >= last_arrival - sent - 0.05,
-                  f"B's request took {result['latency_s']:.2f}s, at least the remaining "
-                  f"{last_arrival - sent:.2f}s of the stream")
+            check(any(abs(wait_until - a) < 1e-6 for a in arrivals)
+                  and arrivals[needed - 1] - 1e-6 <= wait_until <= arrivals[-1] + 1e-6,
+                  f"B waited until a chunk it needed arrived ({wait_until - sent:.3f}s after sending the request): "
+                  f"not before {needed} of the {len(arrivals)} streamed chunks were there "
+                  f"({arrivals[needed - 1] - sent:.3f}s), not after the last ({arrivals[-1] - sent:.3f}s)")
+            check(result["latency_s"] >= wait_until - sent - 0.05,
+                  f"B's request took {result['latency_s']:.2f}s, at least its {wait_until - sent:.2f}s wait")
 
     def both(self):
         print("[both] stream directions")
