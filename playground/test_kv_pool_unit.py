@@ -67,6 +67,16 @@ def _hold_new_pool_database(name, ready, release):
     db.execute("ROLLBACK")
 
 
+def usable(pool, key, site):
+    """(owner, when `site` can use the chunk) if written; None if missing or not yet written.
+    The time is None if the chunk was not sent to `site`."""
+    found = pool.availability(key, site)
+    if found is None or not found[1]:
+        return None
+    owner, _, arrives_at, ready_at, _ = found
+    return owner, None if arrives_at is None else max(arrives_at, ready_at if arrives_at else 0.0)
+
+
 def _concurrent_writer(name, index):   # module level, so multiprocessing can run it
     pool = KVPool(name, {"slot_bytes": 64}, pool_bytes=64 * 1000)
     keys = [f"{index}-{j}".encode() for j in range(200)]
@@ -75,7 +85,7 @@ def _concurrent_writer(name, index):   # module level, so multiprocessing can ru
         if slot:
             pool.slots[slot[key]] = index
             pool.mark_ready([key])
-    return sum(pool.availability(k, f"P{index}") is not None for k in keys)
+    return sum(usable(pool, k, f"P{index}") is not None for k in keys)
 
 
 class ChunkTests(PoolTestCase):
@@ -83,10 +93,11 @@ class ChunkTests(PoolTestCase):
         a, b = self.pool(), self.pool(pool_bytes=1)   # second handle takes the size from the pool
         self.assertEqual(b.num_slots, 10)
         slots = a.reserve([b"k"], "A")
-        self.assertIsNone(b.availability(b"k", "A"))   # reserved, not written yet
+        self.assertIsNone(usable(b, b"k", "A"))                 # reserved, not written yet...
+        self.assertEqual(b.availability(b"k", "A")[:2], ("A", False))   # ...but known to be on its way
         a.slots[slots[b"k"]] = 7
         a.mark_ready(slots)
-        self.assertEqual(b.availability(b"k", "A"), ("A", 0.0))
+        self.assertEqual(usable(b, b"k", "A"), ("A", 0.0))
         self.assertTrue((b.slots[slots[b"k"]] == 7).all())
 
     def test_reserve_skips_keys_already_present(self):
@@ -105,12 +116,12 @@ class ChunkTests(PoolTestCase):
         clock.t = 10
         got = a.reserve([b"n1", b"n2", b"n3"], "A")     # only 2 evictable chunks: mid, new
         self.assertEqual(set(got), {b"n1", b"n2"})
-        self.assertIsNotNone(a.availability(b"old", "A"))
-        self.assertIsNone(a.availability(b"mid", "A"))
+        self.assertIsNotNone(usable(a, b"old", "A"))
+        self.assertIsNone(usable(a, b"mid", "A"))
         self.assertEqual(a.reserve([b"n3"], "A"), {})   # old pinned, n1/n2 unwritten: nothing evictable
         a.unpin([b"old"])
         self.assertEqual(len(a.reserve([b"n3"], "A")), 1)   # now 'old' is the LRU victim
-        self.assertIsNone(a.availability(b"old", "A"))
+        self.assertIsNone(usable(a, b"old", "A"))
 
     def test_release_frees_the_slot(self):
         a = self.pool(pool_bytes=1 * SLOT)
@@ -237,12 +248,57 @@ class NetworkTests(PoolTestCase):
         self.assertEqual(a.request_transfer(b"k", "B", "r2"), first)
         self.assertEqual(len(self.transfers(a)), 1)
 
-    def test_transfer_of_missing_or_unwritten_chunk(self):
+    def test_transfer_of_missing_chunk(self):
         a = self.pool(network=self.net())
-        a.reserve([b"unwritten"], "A")
         self.assertIsNone(a.request_transfer(b"missing", "B", "r"))
-        self.assertIsNone(a.request_transfer(b"unwritten", "B", "r"))
         self.assertEqual(self.transfers(a), [])
+
+    def ready_at_column(self, pool):
+        return [r[0] for r in pool._db().execute("SELECT ready_at FROM transfers ORDER BY rowid")]
+
+    def test_pull_of_a_chunk_still_being_written_overlaps_the_write(self):
+        clock = FakeClock(0.0)
+        a = self.pool(network=self.net(bandwidth=1000, latency=0.5), clock=clock)   # 1.5 s per chunk
+        slots = a.reserve([b"fast", b"slow"], "A")
+        self.assertEqual(a.request_transfer(b"fast", "B", "r"), 1.5)   # sent while still being written
+        self.assertEqual(a.request_transfer(b"slow", "B", "r"), 2.5)
+        self.assertIsNone(usable(a, b"fast", "B"))                     # not written yet: not usable
+        clock.t = 1.0
+        a.mark_ready([b"fast"])                                        # written before it arrives: hidden
+        clock.t = 4.0
+        a.mark_ready([b"slow"])                                        # written after it arrives: not hidden
+        self.assertEqual(usable(a, b"fast", "B"), ("A", 1.5))
+        self.assertEqual(usable(a, b"slow", "B"), ("A", 4.0))
+        self.assertEqual(self.ready_at_column(a), [1.0, 4.0])          # recorded, to see what was not hidden
+
+    def test_continuous_streams_from_the_handover_not_from_the_write(self):
+        clock = FakeClock(10.0)
+        a = self.pool(network=self.net(mode="continuous", bandwidth=1000, latency=0), clock=clock)
+        a.register_site("A")
+        a.register_site("B")
+        slots = a.reserve([b"k1", b"k2"], "A")                         # handed over at t=10: streams start
+        rows = self.transfers(a)
+        self.assertEqual([(r[4], r[5], r[6]) for r in rows], [(10.0, 10.0, 11.0), (10.0, 11.0, 12.0)])
+        clock.t = 10.5
+        a.mark_ready(slots)                                            # write took 0.5 s: fully hidden
+        self.assertEqual([usable(a, k, "B") for k in [b"k1", b"k2"]], [("A", 11.0), ("A", 12.0)])
+        self.assertEqual(self.ready_at_column(a), [10.5, 10.5])
+
+    def test_transfer_of_a_written_chunk_records_when_it_was_written(self):
+        clock = FakeClock(3.0)
+        a = self.pool(network=self.net(), clock=clock)
+        self.store(a, [b"k"], "A")
+        clock.t = 7.0
+        a.request_transfer(b"k", "B", "r")
+        self.assertEqual(self.ready_at_column(a), [3.0])
+
+    def test_released_store_removes_the_chunk_and_its_transfers_targets(self):
+        a = self.pool(network=self.net(mode="continuous"))
+        a.register_site("A")
+        a.register_site("B")
+        a.reserve([b"k"], "A")
+        a.release([b"k"])
+        self.assertIsNone(a.availability(b"k", "B"))
 
     def test_availability_by_mode(self):
         for mode in ["instant", "continuous", "on_demand"]:
@@ -250,9 +306,9 @@ class NetworkTests(PoolTestCase):
                 self.setUp()
                 a = self.pool(network=network_config(mode, 1000, 0.5))
                 self.store(a, [b"k"], "A")
-                self.assertEqual(a.availability(b"k", "A"), ("A", 0.0))   # the owner always has it
-                expected = 0.0 if mode == "instant" else None              # B: not registered, nothing sent
-                self.assertEqual(a.availability(b"k", "B"), ("A", expected))
+                self.assertEqual(usable(a, b"k", "A"), ("A", 0.0))   # the owner always has it
+                expected = 0.0 if mode == "instant" else None         # B: not registered, nothing sent
+                self.assertEqual(usable(a, b"k", "B"), ("A", expected))
                 self.tearDown()
 
     def test_continuous_streams_to_every_other_registered_site(self):
@@ -265,7 +321,7 @@ class NetworkTests(PoolTestCase):
         self.assertEqual(sorted(rows), sorted([(b"k1", "A", "B", "stream", 1.0), (b"k2", "A", "B", "stream", 2.0),
                                                (b"k1", "A", "C", "stream", 1.0), (b"k2", "A", "C", "stream", 2.0)]))
         a.register_site("D")                                      # joins later: earlier chunks are not sent
-        self.assertEqual(a.availability(b"k1", "D"), ("A", None))
+        self.assertEqual(usable(a, b"k1", "D"), ("A", None))
 
     def test_site_that_computed_a_chunk_itself_has_it(self):
         clock = FakeClock()
@@ -275,19 +331,20 @@ class NetworkTests(PoolTestCase):
         self.store(a, [b"k"], "A")                                  # streamed to B, arrives at t=100
         clock.t = 5
         self.assertEqual(a.reserve([b"k"], "B"), {})               # B computed it too: nothing to store...
-        self.assertEqual(a.availability(b"k", "B"), ("A", 5.0))    # ...but B has it from now on
+        self.assertEqual(usable(a, b"k", "B"), ("A", 5.0))         # ...but B has it from now on
 
     def test_computing_a_chunk_another_site_is_still_writing(self):
         clock = FakeClock()
         a = self.pool(network=self.net(mode="continuous", bandwidth=10, latency=0), clock=clock)
         a.register_site("A")
         a.register_site("B")
-        slots = a.reserve([b"k"], "A")                             # A starts writing
+        slots = a.reserve([b"k"], "A")                             # A starts writing (stream: arrives at B at 100)
         clock.t = 1
         a.reserve([b"k"], "B")                                     # B computed it meanwhile
-        self.assertIsNone(a.availability(b"k", "B"))               # not usable until written
+        self.assertIsNone(usable(a, b"k", "B"))                    # not usable until written
+        clock.t = 2
         a.mark_ready(slots)                                        # the stream must not delay B's own copy
-        self.assertEqual(a.availability(b"k", "B"), ("A", 1.0))
+        self.assertEqual(usable(a, b"k", "B"), ("A", 2.0))         # max(B's own copy at 1, written at 2)
 
     def test_eviction_forgets_arrivals(self):
         clock = FakeClock()
@@ -296,8 +353,8 @@ class NetworkTests(PoolTestCase):
         a.request_transfer(b"k", "B", "r")
         self.store(a, [b"other"], "A")                             # evicts k
         self.store(a, [b"k"], "B")                                 # stored again, now by B
-        self.assertEqual(a.availability(b"k", "A"), ("B", None))   # A must receive it anew
-        self.assertEqual(a.availability(b"k", "B"), ("B", 0.0))
+        self.assertEqual(usable(a, b"k", "A"), ("B", None))        # A must receive it anew
+        self.assertEqual(usable(a, b"k", "B"), ("B", 0.0))
 
     def test_waits_are_recorded(self):
         a = self.pool()
@@ -471,6 +528,71 @@ class TierTests(PoolTestCase):
             result, = self.load(b, [b"good", b"bad"], [4, 5])
         self.assertEqual(result.successful_keys, [b"good"])
         self.assertTrue((b.cpu[4] == a.cpu[0]).all())
+
+    def test_a_store_in_progress_is_waited_for_in_every_mode(self):
+        for mode in ["instant", "continuous", "on_demand"]:
+            with self.subTest(mode=mode):
+                self.setUp()
+                a, b = self.tier("A", mode=mode), self.tier("B", mode=mode)
+                slots = a.pool.reserve([b"k"], "A")                     # A started storing: not written yet
+                self.assertEqual(self.lookup(b, b"k"), self.R.RETRY)    # B waits instead of recomputing
+                self.assertEqual(self.lookup(a, b"k"), self.R.RETRY)    # so does A itself
+                self.clock.t = 100.2
+                a.pool.mark_ready(slots)
+                self.clock.t = 102.0                                    # past any network arrival (101.5)
+                self.assertEqual(self.lookup(b, b"k"), self.R.HIT)
+                self.tearDown()
+
+    def test_on_demand_pull_starts_while_the_chunk_is_still_being_written(self):
+        a, b = self.tier("A"), self.tier("B")
+        slots = a.pool.reserve([b"k"], "A")
+        self.assertEqual(self.lookup(b, b"k", req="r1"), self.R.RETRY)
+        (_, _, _, trigger, requested, departs, visible), = self.transfers(a.pool)
+        self.assertEqual((trigger, requested, visible), ("r1", 100.0, 101.5))   # network clock started at the lookup
+        self.clock.t = 101.0
+        a.pool.mark_ready(slots)                                        # write done before the arrival: hidden
+        self.assertEqual(self.lookup(b, b"k", req="r1"), self.R.RETRY)
+        self.clock.t = 101.5
+        self.assertEqual(self.lookup(b, b"k", req="r1"), self.R.HIT)
+
+    def test_write_slower_than_the_network_delays_use_until_written(self):
+        a, b = self.tier("A", mode="continuous"), self.tier("B", mode="continuous")
+        slots = a.pool.reserve([b"k"], "A")                             # stream arrives at 101.5
+        self.clock.t = 101.6
+        self.assertEqual(self.lookup(b, b"k", req="w"), self.R.RETRY)   # arrived, but not written yet
+        self.clock.t = 103.0
+        a.pool.mark_ready(slots)
+        self.assertEqual(self.lookup(b, b"k", req="w"), self.R.HIT)
+        b.on_request_finished(self.ReqContext(req_id="w"))
+        (first, until, chunks), = a.pool._db().execute("SELECT first_wait_at, wait_until, chunks FROM waits").fetchall()
+        self.assertEqual((first, until, chunks), (101.6, 103.0, 1))     # the wait includes the write
+
+    def test_a_store_that_never_completes_times_out(self):
+        a, b = self.tier("A", store_timeout=5), self.tier("B", store_timeout=5)
+        a.pool.reserve([b"k"], "A")
+        self.assertEqual(self.lookup(b, b"k"), self.R.RETRY)
+        self.clock.t = 106.0
+        self.assertEqual(self.lookup(b, b"k"), self.R.MISS)
+
+    def test_a_store_that_fails_becomes_a_miss(self):
+        a, b = self.tier("A"), self.tier("B")
+        a.pool.reserve([b"k"], "A")
+        self.assertEqual(self.lookup(b, b"k"), self.R.RETRY)
+        a.pool.release([b"k"])
+        self.clock.t = 110.0
+        self.assertEqual(self.lookup(b, b"k"), self.R.MISS)
+
+    def test_wait_covers_a_mix_of_written_and_unwritten_chunks(self):
+        a, b = self.tier("A"), self.tier("B")
+        self.store(a, [b"k1"], [0])                                     # written; pull arrives at 101.5
+        slots = a.pool.reserve([b"k2"], "A")                            # being written; pull arrives at 102.5
+        self.assertEqual([self.lookup(b, k, req="m") for k in [b"k1", b"k2"]], [self.R.RETRY] * 2)
+        self.clock.t = 104.0
+        a.pool.mark_ready(slots)
+        self.assertEqual([self.lookup(b, k, req="m") for k in [b"k1", b"k2"]], [self.R.HIT] * 2)
+        b.on_request_finished(self.ReqContext(req_id="m"))
+        until, chunks = a.pool._db().execute("SELECT wait_until, chunks FROM waits").fetchone()
+        self.assertEqual((until, chunks), (104.0, 2))                   # k2 was written at 104, after arriving
 
     def test_instances_with_different_network_settings_are_rejected(self):
         self.tier("A", bandwidth=SLOT)

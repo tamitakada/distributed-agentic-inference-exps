@@ -18,8 +18,11 @@ on_demand cases
 continuous cases
   arrived     B's request comes after the stream finished: no waiting, no new transfers.
   in_flight   B's request comes while the stream is still running: B waits until the last chunk it
-              needs arrives, and not longer. A also streams chunks holding its generated tokens, which
+              needs is usable, and not longer. A also streams chunks holding its generated tokens, which
               B's request (the prompt alone) does not need.
+A chunk is usable at B at max(network arrival, written to the pool): streams start when A hands a
+chunk over, and the copy into the pool overlaps the emulated transfer. The continuous cases also
+report how much of that copy time the network hid.
   both        Streams only go from a chunk's owner to the other site, never to the owner.
 """
 import argparse
@@ -107,6 +110,9 @@ class Run:
         self.matches(ref, result, "B")
         rows = pulls(self.args.pool_db, marker)
         check(len(rows) > 0, f"B's request triggered {len(rows)} chunk transfers")
+        written = db_rows(self.args.pool_db, "SELECT COUNT(*) FROM transfers WHERE trigger LIKE ? "
+                                             "AND (ready_at IS NULL OR ready_at > requested_at)", f"%{marker}%")[0][0]
+        check(written == 0, "every pulled chunk was already written when the pull started")
         if not rows:
             return {}
         self.chunk_bytes = rows[0][0]
@@ -167,20 +173,34 @@ class Run:
     # ---- continuous ----
 
     def streams_since(self, rowid):
-        return db_rows(self.args.pool_db, "SELECT rowid, bytes, src, dst, visible_at FROM transfers "
+        """(rowid, bytes, src, dst, usable_at, visible_at, ready_at) of streams started after rowid;
+        usable_at = max(network arrival, written), or the arrival while not yet written."""
+        return db_rows(self.args.pool_db, "SELECT rowid, bytes, src, dst, MAX(visible_at, COALESCE(ready_at, 0)), "
+                                          "visible_at, ready_at FROM transfers "
                                           "WHERE trigger = 'stream' AND rowid > ? ORDER BY rowid", rowid)
 
-    def wait_for_streams(self, rowid, settle=0.5, timeout=60):
-        """Wait until the streams started after rowid stop growing (all chunks stored and sent)."""
+    def wait_for_streams(self, rowid, settle=0.5, timeout=60, written=True):
+        """Wait until the streams started after rowid stop growing (and, if written, every streamed
+        chunk has been written to the pool)."""
         previous, stable_since, deadline = -1, time.monotonic(), time.monotonic() + timeout
         while time.monotonic() < deadline:
             rows = self.streams_since(rowid)
             if len(rows) != previous:
                 previous, stable_since = len(rows), time.monotonic()
-            elif rows and time.monotonic() - stable_since >= settle:
+            elif rows and time.monotonic() - stable_since >= settle and (
+                    not written or all(r[6] is not None for r in rows)):
                 return rows
             time.sleep(0.05)
         return self.streams_since(rowid)
+
+    def report_overlap(self, rows):
+        """How much of the copy into the pool the emulated transfer hid."""
+        rows = [r for r in rows if r[6] is not None]
+        if not rows:
+            return
+        unhidden = [max(0.0, ready - visible) for *_, visible, ready in rows]
+        check(True, f"copy into the pool hidden by the network for {sum(u == 0 for u in unhidden)} of "
+                    f"{len(rows)} streamed chunks; largest delay beyond the arrival {max(unhidden):.3f}s (info)")
 
     def last_rowid(self):
         return db_rows(self.args.pool_db, "SELECT COALESCE(MAX(rowid), 0) FROM transfers")[0][0]
@@ -192,6 +212,8 @@ class Run:
         streams = self.wait_for_streams(start)
         to_b = [r for r in streams if r[3] == self.args.site_b]
         check(len(to_b) > 0, f"A's chunks were streamed to B ({len(to_b)} chunks)")
+        check(all(r[6] is not None for r in to_b), "every streamed chunk was written to the pool")
+        self.report_overlap(to_b)
         if to_b:
             time.sleep(max(0.0, max(r[4] for r in to_b) - time.time()) + 0.2)
         before = self.last_rowid()
@@ -209,8 +231,9 @@ class Run:
         start = self.last_rowid()
         prompt = make_prompt(seed, self.args.prompt_tokens)
         probe(self.urls["A"], prompt, no_load=True)
-        streams = self.wait_for_streams(start, settle=0.3)
-        arrivals = sorted(r[4] for r in streams if r[3] == self.args.site_b)
+        streams = self.wait_for_streams(start, settle=0.3, written=False)
+        # provisional usable times: a chunk not yet written is still pending
+        arrivals = sorted(r[4] if r[6] is not None else float("inf") for r in streams if r[3] == self.args.site_b)
         needed = self.prompt_chunks()
         sent = time.time()
         if len(arrivals) < needed or arrivals[needed - 1] <= sent:
@@ -221,11 +244,14 @@ class Run:
         self.matches(ref, result, "B")
         record = wait_record(self.args.pool_db, marker)
         check(record is not None, "B waited for chunks still on their way")
+        streams = self.wait_for_streams(start, settle=0.3)      # now written: final usable times
+        arrivals = sorted(r[4] for r in streams if r[3] == self.args.site_b)
+        self.report_overlap([r for r in streams if r[3] == self.args.site_b])
         if record:
             first_wait, wait_until, chunks = record
             check(any(abs(wait_until - a) < 1e-6 for a in arrivals)
                   and arrivals[needed - 1] - 1e-6 <= wait_until <= arrivals[-1] + 1e-6,
-                  f"B waited until a chunk it needed arrived ({wait_until - sent:.3f}s after sending the request): "
+                  f"B waited until a chunk it needed was usable ({wait_until - sent:.3f}s after sending the request): "
                   f"not before {needed} of the {len(arrivals)} streamed chunks were there "
                   f"({arrivals[needed - 1] - sent:.3f}s), not after the last ({arrivals[-1] - sent:.3f}s)")
             check(result["latency_s"] >= wait_until - sent - 0.05,

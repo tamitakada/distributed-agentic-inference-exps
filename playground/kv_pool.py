@@ -9,18 +9,25 @@ The first process to open a pool creates it with the given size and records the 
 (model, dtype, chunk bytes, ...) and the network settings. Later processes must use the same layout
 and network settings, or they fail with an error.
 
-Chunks. A chunk becomes visible to lookups only after its bytes are fully written (`ready`), and a
-slot that is being read (`pins` > 0) is never evicted. Eviction is least-recently-used. Optionally,
-writers record a CRC32 checksum of each chunk, so readers (and `verify`) can check the bytes.
+Chunks. A chunk is reserved when its owner starts storing it (`reserved_at`: the moment vLLM hands
+it over) and becomes `ready` once its bytes are fully written (`stored_at`). Only ready chunks can be
+loaded, and a slot that is being read (`pins` > 0) is never evicted. Eviction is least-recently-used.
+Optionally, writers record a CRC32 checksum of each chunk, so readers (and `verify`) can check the bytes.
 
 Network. Every chunk has one copy, but it belongs to the site that stored it (`owner`). Another
 site may use it only once it has "arrived" there over an emulated link (src -> dst) with a bandwidth
 and latency. A link sends one chunk at a time, so transfers queue: a chunk departs when the link is
 free, takes chunk bytes / bandwidth to send, and arrives `latency` seconds later. Modes:
   instant     no emulation: every site can use every ready chunk at once
-  continuous  every stored chunk is sent to every other registered site as soon as it is stored
+  continuous  every chunk is sent to every other registered site as soon as its owner starts storing it
   on_demand   a chunk is sent to a site only when that site looks it up (a request there needs it)
 A site that computes a chunk itself also has it, even if another site stored it first.
+
+Copying a chunk into the pool is an artifact of the emulation (a real site would send it straight
+from its host memory), so it overlaps the emulated transfer instead of preceding it: transfers can
+start as soon as the chunk is handed over, even before it is written, and a chunk is usable at a
+site at max(network arrival, written). `transfers.ready_at` records when it was written, so
+(ready_at - visible_at) > 0 shows copy time the emulated network could not hide.
 
 Check a pool from the command line (best while no instance is using it):
     python3 kv_pool.py verify <name>
@@ -47,22 +54,24 @@ CREATE TABLE IF NOT EXISTS chunks (
     ready     INTEGER NOT NULL DEFAULT 0, -- 1 once the slot holds the complete chunk
     pins      INTEGER NOT NULL DEFAULT 0, -- reads in progress: the slot must not be reused
     checksum  INTEGER,                    -- CRC32 of the chunk, if the writer recorded one
-    stored_at REAL,
+    reserved_at REAL NOT NULL,            -- when the owner started storing it (vLLM handed it over)
+    stored_at REAL,                       -- when it became ready
     last_used REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunks_by_use ON chunks (ready, pins, last_used);
 CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS links (src TEXT, dst TEXT, free_at REAL NOT NULL, PRIMARY KEY (src, dst));
-CREATE TABLE IF NOT EXISTS arrivals (    -- when a chunk becomes usable at a site other than its owner
+CREATE TABLE IF NOT EXISTS arrivals (    -- when a chunk arrives over the network at a site other than its owner
     key BLOB, site TEXT, visible_at REAL NOT NULL, PRIMARY KEY (key, site));
 CREATE TABLE IF NOT EXISTS transfers (   -- log of every emulated transfer
     key BLOB, src TEXT, dst TEXT, bytes INTEGER, trigger TEXT,
-    requested_at REAL, departs_at REAL, visible_at REAL);
-CREATE TABLE IF NOT EXISTS waits (       -- per request: how long it waited for chunks to arrive
+    requested_at REAL, departs_at REAL, visible_at REAL,
+    ready_at REAL);                      -- when the chunk was written to the pool (NULL: not yet)
+CREATE TABLE IF NOT EXISTS waits (       -- per request: how long it waited for chunks (network or store)
     site TEXT, req_id TEXT, first_wait_at REAL, wait_until REAL, chunks INTEGER,
     PRIMARY KEY (site, req_id));
 """
-POOL_FORMAT = 3   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 4   # bump when SCHEMA changes, so an old pool is rejected instead of misread
 MODES = ("instant", "continuous", "on_demand")
 
 
@@ -148,7 +157,8 @@ class KVPool:
         """Allocate slots for the keys not yet in the pool, evicting least-recently-used chunks if
         needed. Returns {key: slot} for the keys reserved; their data must be written, then
         mark_ready() or release() called. Keys already stored by another site now count as
-        present at `owner` too, since it has just computed them itself."""
+        present at `owner` too, since it has just computed them itself. In continuous mode, the
+        reserved chunks start streaming to every other registered site now."""
         now = self.clock()
         reserved = {}
         with self._transaction() as db:
@@ -167,25 +177,25 @@ class KVPool:
                 for key, _ in victims:
                     self._forget(db, key)
                 slots += [s for _, s in victims]
+            sites = [site for (site,) in db.execute("SELECT site FROM sites WHERE site != ?", (owner,))]
             for key, slot in zip(new, slots):   # keys beyond the available slots are not stored
-                db.execute("INSERT INTO chunks (key, slot, owner, last_used) VALUES (?, ?, ?, ?)",
-                           (key, slot, owner, now))
+                db.execute("INSERT INTO chunks (key, slot, owner, reserved_at, last_used) VALUES (?, ?, ?, ?, ?)",
+                           (key, slot, owner, now, now))
                 reserved[key] = slot
+                if self.network["mode"] == "continuous":
+                    for site in sites:
+                        self._send(db, key, owner, site, "stream", now)
         return reserved
 
     def mark_ready(self, keys, checksums=None):
-        """checksums: optional {key: checksum(chunk bytes)}, recorded for later verification.
-        In continuous mode, also puts the chunks on the links to every other registered site."""
+        """checksums: optional {key: checksum(chunk bytes)}, recorded for later verification."""
         now = self.clock()
         checksums = checksums or {}
         with self._transaction() as db:
             db.executemany("UPDATE chunks SET ready = 1, checksum = ?, stored_at = ?, last_used = ? WHERE key = ?",
                            ((checksums.get(k), now, now, k) for k in keys))
-            if self.network["mode"] == "continuous":
-                for key in keys:
-                    owner = db.execute("SELECT owner FROM chunks WHERE key = ?", (key,)).fetchone()[0]
-                    for (site,) in db.execute("SELECT site FROM sites WHERE site != ?", (owner,)).fetchall():
-                        self._send(db, key, owner, site, "stream", now)
+            db.executemany("UPDATE transfers SET ready_at = ? WHERE key = ? AND ready_at IS NULL",
+                           ((now, k) for k in keys))
 
     def release(self, keys):
         """Undo reserve() for chunks whose data could not be written."""
@@ -235,23 +245,30 @@ class KVPool:
             db.execute("INSERT OR IGNORE INTO sites VALUES (?, ?)", (site, self.clock()))
 
     def availability(self, key, site):
-        """When `site` can use the chunk: (owner, visible_at). visible_at is 0 for the owner and in
-        instant mode, None if the chunk has not been sent to `site`. Returns None if the chunk is not
-        in the pool or not completely written."""
+        """What `site` knows about a chunk, or None if it is not in the pool. Returns
+        (owner, ready, arrives_at, ready_at, reserved_at):
+          ready       whether the chunk is completely written (only then can it be loaded)
+          arrives_at  when it arrives at `site` over the network: 0 for the owner and in instant mode,
+                      None if it has not been sent to `site`
+          ready_at    when it was written (None if not yet)
+        The chunk is usable at `site` once ready, at max(arrives_at, ready_at)."""
         row = self._db().execute(
-            "SELECT owner, (SELECT visible_at FROM arrivals WHERE key = ? AND site = ?) "
-            "FROM chunks WHERE key = ? AND ready = 1", (key, site, key)).fetchone()
+            "SELECT owner, ready, (SELECT visible_at FROM arrivals WHERE key = ? AND site = ?), stored_at, reserved_at "
+            "FROM chunks WHERE key = ?", (key, site, key)).fetchone()
         if row is None:
             return None
-        owner, visible_at = row
-        return owner, 0.0 if owner == site or self.network["mode"] == "instant" else visible_at
+        owner, ready, arrives_at, ready_at, reserved_at = row
+        if owner == site or self.network["mode"] == "instant":
+            arrives_at = 0.0
+        return owner, bool(ready), arrives_at, ready_at, reserved_at
 
     def request_transfer(self, key, dst, trigger):
-        """Send a chunk to `dst` now unless it is already there or on its way. Returns visible_at,
-        or None if the chunk is no longer in the pool."""
+        """Send a chunk to `dst` now unless it is already there or on its way. Works for chunks still
+        being written: the emulated transfer overlaps the write. Returns when it arrives over the
+        network (visible_at), or None if the chunk is not in the pool."""
         now = self.clock()
         with self._transaction() as db:
-            row = db.execute("SELECT owner FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
+            row = db.execute("SELECT owner FROM chunks WHERE key = ?", (key,)).fetchone()
             if row is None:
                 return None
             return self._send(db, key, row[0], dst, trigger, now)
@@ -278,10 +295,11 @@ class KVPool:
         departs = max(now, row[0] if row else now)
         sent = departs + self.slot_bytes / bandwidth
         visible = sent + latency
+        ready_at = db.execute("SELECT stored_at FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
         db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?)", (src, dst, sent))
         db.execute("INSERT OR REPLACE INTO arrivals VALUES (?, ?, ?)", (key, dst, visible))
-        db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                   (key, src, dst, self.slot_bytes, trigger, now, departs, visible))
+        db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (key, src, dst, self.slot_bytes, trigger, now, departs, visible, ready_at[0] if ready_at else None))
         return visible
 
     def _arrive(self, db, key, site, when):

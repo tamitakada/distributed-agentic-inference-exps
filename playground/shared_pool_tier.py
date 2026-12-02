@@ -8,18 +8,23 @@ the shared pool:
     load:  shared pool (here) -> primary CPU (vLLM) -> GPU
 Copies run on a small thread pool, so the scheduler never waits for them.
 
-Lookups follow the emulated network. A chunk stored by this site is usable at once. A chunk stored
-by another site is usable once it has arrived here; until then the lookup answers RETRY, and vLLM
-holds the request (and keeps serving others) and asks again on its next step. In on_demand mode, the
-first lookup of a chunk that has not been sent here puts it on the link. Each request's waiting
-time is recorded in the pool's `waits` table when the request finishes.
+Lookups follow the emulated network. A chunk stored by this site is usable once written. A chunk
+stored by another site is usable once it has arrived here AND has been written to the pool (the copy
+overlaps the emulated transfer, see kv_pool.py). Until then the lookup answers RETRY: vLLM holds the
+request (and keeps serving others) and asks again on its next step. This includes chunks whose
+store is still in progress (reserved, not yet written), in every mode, so a request waits for them
+instead of recomputing; after store_timeout seconds a store still not written counts as missing. In
+on_demand mode, the first lookup of a chunk that has not been sent here puts it on the link, even if
+it is still being written. Each request's waiting time is recorded in the pool's `waits` table when
+the request finishes.
 
 Config (one entry of "secondary_tiers" in kv_connector_extra_config):
     {"type": "SharedPoolTier", "module_path": "shared_pool_tier",
      "pool_name": "kvpool", "pool_bytes": <bytes>, "site": "<instance name>", "copy_threads": 4,
      "verify_checksums": false,
      "transfer_mode": "instant" | "continuous" | "on_demand",
-     "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...}}
+     "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...},
+     "store_timeout": 30}
 pool_bytes is only used by the instance that creates the pool; site defaults to vLLM's engine id.
 All instances sharing a pool must use the same network settings.
 verify_checksums records a CRC32 of every stored chunk and checks it on every load; a chunk that
@@ -61,7 +66,8 @@ class SharedPoolTier(SecondaryTierManager):
 
     def __init__(self, offloading_spec, primary_kv_view, tier_type, pool_bytes=None, pool_name="kvpool",
                  site=None, copy_threads=4, verify_checksums=False, transfer_mode="instant",
-                 link_bandwidth=None, link_latency=0.0, links=None, backpressure_detector=None):
+                 link_bandwidth=None, link_latency=0.0, links=None, store_timeout=30.0,
+                 backpressure_detector=None):
         super().__init__(offloading_spec=offloading_spec, primary_kv_view=primary_kv_view,
                          tier_type=tier_type, backpressure_detector=backpressure_detector)
         # primary CPU tier as (num_chunks, chunk_bytes) bytes; chunk i is row i
@@ -72,11 +78,12 @@ class SharedPoolTier(SecondaryTierManager):
         self.pool.register_site(self.site)
         self.mode = network["mode"]
         self.verify_checksums = bool(verify_checksums)
+        self.store_timeout = float(store_timeout)
         self.copier = ThreadPoolExecutor(int(copy_threads), thread_name_prefix="kvpool-copy")
         self.in_flight = set()                # futures of submitted copies
         self.in_flight_lock = threading.Lock()
         self.finished = queue.SimpleQueue()   # JobResults, filled by copy threads
-        self.arriving = {}                    # key -> visible_at, for chunks on their way here
+        self.arriving = {}                    # key -> usable_at, for written chunks on their way here
         self.waits = {}                       # req_id -> [first_wait_at, wait_until, keys waited for]
         logger.info("Shared KV pool %r: %s, site %r, network %s, checksum verification %s", pool_name,
                     self.pool.stats(), self.site, network, "on" if self.verify_checksums else "off")
@@ -85,26 +92,38 @@ class SharedPoolTier(SecondaryTierManager):
 
     def lookup(self, key, req_context):
         now = self.pool.clock()
-        visible_at = self.arriving.get(key)
-        if visible_at is None or visible_at <= now:   # not known to be on its way: ask the pool
+        usable_at = self.arriving.get(key)
+        if usable_at is None or usable_at <= now:   # not known to be on its way: ask the pool
             found = self.pool.availability(key, self.site)
             if found is None:
                 return LookupResult.MISS
-            _, visible_at = found
-            if visible_at is None:   # stored by another site and not sent here
+            owner, ready, arrives_at, ready_at, reserved_at = found
+            if not ready and now - reserved_at > self.store_timeout:
+                return LookupResult.MISS   # a store that never completed
+            if arrives_at is None:   # stored by another site and not sent here
                 if self.mode != "on_demand":
                     return LookupResult.MISS
-                visible_at = self.pool.request_transfer(key, self.site, trigger=req_context.req_id)
-                if visible_at is None:
+                arrives_at = self.pool.request_transfer(key, self.site, trigger=req_context.req_id)
+                if arrives_at is None:
                     return LookupResult.MISS
-        if visible_at <= now:
+            if not ready:   # still being written: wait for the store (and the network)
+                self._waiting(req_context.req_id, key, now, max(arrives_at, now))
+                return LookupResult.RETRY
+            usable_at = max(arrives_at, ready_at)
+        wait = self.waits.get(req_context.req_id)
+        if wait is not None and key in wait[2]:
+            wait[1] = max(wait[1], usable_at)   # the time this key really became usable
+        if usable_at <= now:
             self.arriving.pop(key, None)
             return LookupResult.HIT
-        self.arriving[key] = visible_at
-        first, until, keys = self.waits.setdefault(req_context.req_id, [now, visible_at, set()])
-        self.waits[req_context.req_id][1] = max(until, visible_at)
-        keys.add(key)
+        self.arriving[key] = usable_at
+        self._waiting(req_context.req_id, key, now, usable_at)
         return LookupResult.RETRY
+
+    def _waiting(self, req_id, key, now, until):
+        first, previous, keys = self.waits.setdefault(req_id, [now, until, set()])
+        self.waits[req_id][1] = max(previous, until)
+        keys.add(key)
 
     def on_request_finished(self, req_context):
         waited = self.waits.pop(req_context.req_id, None)
