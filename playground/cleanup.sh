@@ -5,6 +5,8 @@
 # What it does (only for YOUR processes on THIS node):
 #   1. Stops vLLM servers and their engine/worker processes, gpu_sampler.py, replay.py and the
 #      launch/run scripts: SIGTERM first, SIGKILL for anything still alive after STOP_TIMEOUT seconds.
+#      Apptainer's own processes (runtime, squashfuse/fuse-overlayfs mounts) are left to exit by
+#      themselves once the programs inside are gone, and only stopped if they do not.
 #   2. Removes the shared-memory files vLLM/PyTorch/NCCL leave in /dev/shm, and the shared KV pool
 #      (/dev/shm/$KV_POOL_NAME.*, default kvpool) unless KEEP_KV_POOL=1.
 #   3. Removes the logs/vllm_*.pid files.
@@ -41,6 +43,23 @@ alive() {   # keep only PIDs that still exist
     for pid in "$@"; do kill -0 "$pid" 2> /dev/null && echo "$pid"; done
 }
 
+# Apptainer's runtime and the FUSE helpers that mount the image: stopping them while programs inside
+# still run pulls the filesystem away ("fuse-overlayfs: ... software caused connection abort")
+RUNTIME='squashfuse|fuse-overlayfs|fuse2fs|Apptainer runtime|apptainer/bin/starter|(^|/)apptainer '
+is_runtime() { ps -o args= -p "$1" 2> /dev/null | grep -qE "$RUNTIME"; }
+
+stop() {   # SIGTERM, wait up to STOP_TIMEOUT seconds, then SIGKILL
+    [ $# -eq 0 ] && return
+    kill -TERM "$@" 2> /dev/null
+    for _ in $(seq "$STOP_TIMEOUT"); do
+        [ -z "$(alive "$@")" ] && return
+        sleep 1
+    done
+    echo "force-killing PIDs that ignored SIGTERM: $(echo $(alive "$@"))"
+    kill -KILL $(alive "$@") 2> /dev/null
+    sleep 2
+}
+
 # 1. Processes
 PIDS=$(experiment_pids)
 if [ -z "$PIDS" ]; then
@@ -48,17 +67,16 @@ if [ -z "$PIDS" ]; then
 else
     echo "stopping:"
     ps -o pid=,etime=,args= -p "$(echo $PIDS | tr ' ' ',')" | cut -c1-150
-    kill -TERM $PIDS 2> /dev/null
-    for _ in $(seq "$STOP_TIMEOUT"); do
-        [ -z "$(alive $PIDS)" ] && break
+    PROGRAMS=() APPTAINER=()
+    for pid in $PIDS; do
+        if is_runtime "$pid"; then APPTAINER+=("$pid"); else PROGRAMS+=("$pid"); fi
+    done
+    stop ${PROGRAMS[@]+"${PROGRAMS[@]}"}
+    for _ in $(seq "$STOP_TIMEOUT"); do   # Apptainer unmounts and exits once its programs are gone
+        [ -z "$(alive ${APPTAINER[@]+"${APPTAINER[@]}"})" ] && break
         sleep 1
     done
-    LEFT=$(alive $PIDS)
-    if [ -n "$LEFT" ]; then
-        echo "force-killing PIDs that ignored SIGTERM: $(echo $LEFT)"
-        kill -KILL $LEFT 2> /dev/null
-        sleep 2
-    fi
+    stop $(alive ${APPTAINER[@]+"${APPTAINER[@]}"})
     LEFT=$(alive $PIDS)
     [ -n "$LEFT" ] && echo "WARNING: still alive (likely stuck in the driver): $(echo $LEFT)"
 fi
