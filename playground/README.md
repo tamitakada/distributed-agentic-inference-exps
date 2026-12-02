@@ -71,7 +71,9 @@ wait
   `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `instance`, `moved`
   (true on the first call of a turn that moved the session), `request_id`.
 - `events.jsonl`, per session: `session_start` (`instance`, `turns_total`), `turn_start` (`turn`, `instance`,
-  and `moved_from` when the session moved for this turn), then one of `session_end`, `session_clipped`
+  and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
+  `turn_end` (`turn`, `instance`, `llm_calls` incl. subagents, `duration_s`; written once the turn's last call,
+  tool time and subagents are done), then one of `session_end`, `session_clipped`
   (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).
   Per run: `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
   `duration` or `all_sessions_finished`; `sessions_started`, `sessions_available`, `sessions_exhausted`,
@@ -187,6 +189,16 @@ session's KV from the shared pool (over the emulated link: it may wait); with `-
 computes it instead (`max_load_tokens: 0`). The turn's later calls find the KV on their instance. Each call is sent with an
 `X-Request-Id` (`request_id` in calls.jsonl) that is part of vLLM's request id, so it can be joined with the
 pool's `transfers` (trigger) and `waits` (req_id) in the run's `kv_pool.db`.
+
+Each move also gets a `migration_end` event whose `time` is when the session's KV became usable on the new
+instance (`from_instance`, `to_instance`, `request_id` of the moved call):
+- `kv: "loaded"` (`--on-move wait` with a pool): the end of the moved call's wait for the pool/network, read
+  from the pool's `waits` table (`--kv-pool-db`, default `/dev/shm/$KV_POOL_NAME.db`), with `kv_wait_s` and
+  `chunks_waited`; or the call's send time (`kv_wait_s` 0) if it did not have to wait.
+- `kv: "recomputed"` (`--on-move recompute`, or no pool): the moved call's first token, i.e. prefill done.
+- `time` is null if the moved call failed.
+The client looks this up in the background (vLLM writes the wait record when the call finishes), so it
+never delays the session; the event can therefore come a moment after the turn's next events.
 
 Sessions arrive in a shuffled order, each at most once. The run ends at `--duration`, or as soon as every
 session has started and finished. If the trace runs out before `--duration`, no more sessions start, and

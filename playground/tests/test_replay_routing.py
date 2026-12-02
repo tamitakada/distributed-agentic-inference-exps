@@ -13,29 +13,43 @@ actually received:
     opt out of loading; sticky never moves
   - the run ends at --duration, or earlier once every session has finished; running out of sessions
     is reported (sessions_exhausted, run_end)
+  - every finished turn has a turn_end (same instance, its number of LLM calls, after its last call)
+  - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
+    write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
+    send time if it did not wait; with recompute or no pool, at the call's first token
 (The mock servers print errors when the replay aborts their streams at its time limit; that is expected.)
 """
-import collections, json, os, random, subprocess, sys, tempfile, time
+import collections, json, os, random, sqlite3, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = os.path.join(HERE, "..", "replay", "replay.py")
 MOCK = r'''# Mock vLLM: /v1/models, /tokenize, streaming /v1/completions; records every request it receives.
-import asyncio, json, sys
+import asyncio, json, sqlite3, sys, time
 from aiohttp import web
 port = int(sys.argv[1]); log = open(f"received_{port}.jsonl", "a")
+async def record_wait(rid, first, until):   # like the pool tier: written when the request finishes
+    await asyncio.sleep(0.3)
+    db = sqlite3.connect("waits.db", timeout=10)
+    with db:
+        db.execute("INSERT INTO waits VALUES (?, ?, ?, ?, ?)", (f"site-{port}", f"cmpl-{rid}-0-ab12", first, until, 3))
+    db.close()
 async def models(r): return web.json_response({"data": [{"id": "m", "max_model_len": int(sys.argv[2])}]})
 async def tokenize(r):
     b = await r.json(); return web.json_response({"tokens": [1000 + ord(c) % 5000 for c in b["prompt"]], "count": 0, "max_model_len": 0})
 async def comp(r):
-    b = await r.json(); n = b["max_tokens"]
-    log.write(json.dumps({"port": port, "request_id": r.headers.get("X-Request-Id"), "kv": b.get("kv_transfer_params"),
+    b = await r.json(); n = b["max_tokens"]; rid = r.headers.get("X-Request-Id")
+    # requests whose id ends in an even hex digit "wait" 0.05 s for 3 chunks (unless they opt out of loading)
+    wait = [time.time(), time.time() + 0.05] if rid and not b.get("kv_transfer_params") and int(rid[-1], 16) % 2 == 0 else None
+    log.write(json.dumps({"port": port, "request_id": rid, "kv": b.get("kv_transfer_params"), "wait": wait,
                           "prompt_len": len(b["prompt"]), "head": b["prompt"][:40]}) + "\n"); log.flush()
     resp = web.StreamResponse(); await resp.prepare(r); await asyncio.sleep(0.05)
     for i in range(n):
         await resp.write(b"data: " + json.dumps({"choices": [{"text": "x", "token_ids": [7]}]}).encode() + b"\n\n")
         await asyncio.sleep(0.002)
     usage = {"prompt_tokens": len(b["prompt"]), "completion_tokens": n}
-    await resp.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\ndata: [DONE]\n\n"); return resp
+    await resp.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\ndata: [DONE]\n\n")
+    if wait: asyncio.create_task(record_wait(rid, *wait))
+    return resp
 app = web.Application(); app.router.add_get("/v1/models", models); app.router.add_post("/tokenize", tokenize); app.router.add_post("/v1/completions", comp)
 web.run_app(app, host="127.0.0.1", port=port, print=None)
 '''
@@ -68,6 +82,11 @@ def make_inputs(sessions=12, turns=3):
         f.write("You are a helpful agent. " * 8)   # the mock tokenizes one token per character
     with open("mock_vllm.py", "w") as f:
         f.write(MOCK)
+    db = sqlite3.connect("waits.db")   # same table as kvshare/kv_pool.py's
+    db.execute("CREATE TABLE waits (site TEXT, req_id TEXT, first_wait_at REAL, wait_until REAL, chunks INTEGER, "
+               "PRIMARY KEY (site, req_id))")
+    db.commit()
+    db.close()
 
 
 PORTS = [18401, 18402]
@@ -80,12 +99,12 @@ def check(cond, msg):
         failures.append(msg)
 
 
-def run(name, urls, *extra, duration=60, interarrival=0.4):
+def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db"):
     for port in PORTS:   # truncate (the mocks keep these files open in append mode)
         open(f"received_{port}.jsonl", "w").close()
     out = f"out_{name}"
     cmd = [sys.executable, R, "--trace", "traces.jsonl", "--out-dir", out, "--mean-interarrival", str(interarrival),
-           "--duration", str(duration), "--system-prompt", "system_prompt.txt"]
+           "--duration", str(duration), "--system-prompt", "system_prompt.txt", "--kv-pool-db", kv_pool_db]
     for port in urls:
         cmd += ["--url", f"http://127.0.0.1:{port}"]
     start = time.monotonic()
@@ -119,7 +138,63 @@ def common(calls, events, received, proc, ports):
     ends = [e for e in events if e["event"] == "run_end"]
     check(len(ends) == 1 and events[-1]["event"] == "run_end", "exactly one run_end event, the last one")
     check_turns(ok_calls, events)
+    check_turn_ends(calls, events)
     return ok_calls
+
+
+def check_turn_ends(calls, events):
+    """Every turn of a finished session has a turn_end after its last call; cut sessions miss at most
+    the turn they were cut in."""
+    starts = {(e["session"], e["turn"]): e for e in events if e["event"] == "turn_start"}
+    ends = {(e["session"], e["turn"]): e for e in events if e["event"] == "turn_end"}
+    finished = {e["session"] for e in events if e["event"] == "session_end"}
+    cut = {e["session"]: e["turn"] for e in events if e["event"] == "session_cut"}
+    per_turn = collections.defaultdict(list)
+    for c in calls:
+        per_turn[(c["session"], c["turn"])].append(c)
+    problems = []
+    for key, start in starts.items():
+        end = ends.get(key)
+        if end is None:
+            if key[0] in finished or cut.get(key[0]) != key[1]:
+                problems.append(f"turn {key} has no turn_end")
+            continue
+        last = max(c["start_time"] + c["e2e_s"] for c in per_turn[key])
+        if end["instance"] != start["instance"] or end["llm_calls"] != len(per_turn[key]) \
+                or not start["time"] <= last <= end["time"] or abs(end["duration_s"] - (end["time"] - start["time"])) > 0.01:
+            problems.append(f"turn {key}: turn_end {end} does not match its calls")
+    check(not problems and len(ends) > 0, f"every finished turn has a matching turn_end ({len(ends)})"
+                                          + (f": {problems[:3]}" if problems else ""))
+
+
+def check_migrations(ok_calls, events, received, kv):
+    """One migration_end per moved turn (first call completed), at the time the KV was ready."""
+    migrations = {(e["session"], e["turn"]): e for e in events if e["event"] == "migration_end"}
+    moved_calls = {(c["session"], c["turn"]): c for c in ok_calls if c["moved"]}
+    starts = {(e["session"], e["turn"]): e for e in events if e["event"] == "turn_start"}
+    check(len(migrations) == sum(e["event"] == "migration_end" for e in events) and migrations.keys() == moved_calls.keys(),
+          f"one migration_end per moved turn ({len(migrations)} vs {len(moved_calls)})")
+    problems, waited = [], 0
+    for key, m in migrations.items():
+        c = moved_calls.get(key)
+        if c is None:
+            continue
+        wait = received[c["request_id"]]["wait"]
+        if kv == "loaded" and wait:
+            expect, waited = wait[1], waited + 1
+        elif kv == "loaded":
+            expect = c["start_time"]
+        else:
+            expect = c["start_time"] + c["ttft_s"]
+        if m["kv"] != kv or m["from_instance"] != starts[key]["moved_from"] or m["to_instance"] != c["instance"] \
+                or m["request_id"] != c["request_id"] or abs(m["time"] - expect) > 1e-6 \
+                or (kv == "loaded" and m["chunks_waited"] != (3 if wait else 0)):
+            problems.append(f"{key}: {m}")
+    check(not problems, f"migration_end ({kv}): instances and KV-ready time match"
+                        + (f" ({waited} waited for the pool, {len(migrations) - waited} did not)" if kv == "loaded" else "")
+                        + (f": {problems[:2]}" if problems else ""))
+    if kv == "loaded":
+        check(0 < waited < len(migrations), "both cases occurred: waited, and KV ready at send time")
 
 
 def check_turns(ok_calls, events):
@@ -180,6 +255,12 @@ try:
         expected = {c["request_id"] for c in moved} if on_move == "recompute" else set()
         check(opted == expected, f"on-move {on_move}: {'only the first calls of moved turns' if expected else 'no call'} "
                                  f"opted out of loading")
+        check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed")
+
+    calls, events, received, proc, _ = run("least_no_pool", PORTS, "--policy", "least_loaded", interarrival=0.15,
+                                           kv_pool_db="no_such_pool.db")
+    ok = common(calls, events, received, proc, PORTS)
+    check_migrations(ok, events, received, "recomputed")
 
     calls, events, received, proc, _ = run("threshold_high", PORTS, "--policy", "threshold", "--move-threshold", "1000",
                                            interarrival=0.15)

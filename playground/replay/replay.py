@@ -34,8 +34,16 @@ Outputs in --out-dir:
   calls.jsonl    one line per LLM call: instance, moved (true on the first call of a turn that moved the
                  session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
-  events.jsonl   per session: session_start / turn_start (instance; moved_from on a move) / session_end /
+  events.jsonl   per session: session_start / turn_start (instance; moved_from on a move) /
+                 migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
                  session_clipped / session_cut; per run: sessions_exhausted / run_end
+
+migration_end, one per move: `time` is when the session's KV became usable at the new instance.
+  kv "loaded" (--on-move wait with a shared pool): the end of the moved call's wait for the pool/network
+      (the pool's `waits` record for that call, read from --kv-pool-db), or the call's send time if it
+      did not have to wait. kv_wait_s / chunks_waited: how long and for how many chunks it waited.
+  kv "recomputed" (--on-move recompute, or no pool): the moved call's first token, i.e. prefill done.
+  time is null if the moved call failed.
 """
 import argparse
 import asyncio
@@ -43,6 +51,7 @@ import json
 import math
 import os
 import random
+import sqlite3
 import time
 import uuid
 
@@ -164,12 +173,14 @@ def timing_metrics(t_send, token_times, usage):
 
 class Replayer:
     def __init__(self, http, urls, model, max_model_len, cache_reported, router, on_move, shared_prefix,
-                 out_dir):
+                 out_dir, kv_pool_db):
         self.http, self.urls, self.model, self.max_model_len = http, urls, model, max_model_len
         self.cache_reported = cache_reported   # does this vLLM report cached tokens when streaming?
         self.router, self.on_move, self.shared_prefix = router, on_move, shared_prefix
         self.calls = JsonlLog(f"{out_dir}/calls.jsonl")
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
+        self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
+        self.background = set()            # migration_end lookups still running
 
     async def session(self, index, trace, rng):
         tags = {"session": index, "session_id": trace["session_id"]}
@@ -187,10 +198,14 @@ class Replayer:
                 previous = instance
                 if turn > 0:
                     instance = self.router.next_turn(previous)
-                moved = instance != previous
-                self.events.write(event="turn_start", time=time.time(), turn=turn, instance=instance,
-                                  **({"moved_from": previous} if moved else {}), **tags)
-                await self.agent(t["calls"], context, rng, instance, moved, {**tags, "turn": turn, "agent": "main"})
+                moved_from = previous if instance != previous else None
+                started = time.time()
+                self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
+                                  **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
+                llm_calls = await self.agent(t["calls"], context, rng, instance, moved_from,
+                                             {**tags, "turn": turn, "agent": "main"})
+                self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
+                                  llm_calls=llm_calls, duration_s=time.time() - started, **tags)
             self.events.write(event="session_end", time=time.time(), **tags)
         except asyncio.CancelledError:   # replay time limit reached
             self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
@@ -198,15 +213,48 @@ class Replayer:
         finally:
             self.router.end_session(instance)
 
-    async def agent(self, calls, context, rng, instance, moved, tags):
+    async def agent(self, calls, context, rng, instance, moved_from, tags):
         """Replay one agent loop on `instance`: LLM call, then tools (idle) and subagents concurrently,
-        repeat. moved: the session just moved here, so the first call's prefix KV is elsewhere."""
+        repeat. moved_from: the instance the session just moved from (its KV is there) or None.
+        Returns the number of LLM calls made, subagents included."""
+        n = 0
         for i, call in enumerate(calls):
-            await self.llm_call(call, context, instance, moved and i == 0, {**tags, "call": i})
-            subagents = [self.agent(sub, Context(rng, self.shared_prefix), rng, instance, False,
+            moved = moved_from is not None and i == 0
+            record = await self.llm_call(call, context, instance, moved, {**tags, "call": i})
+            if moved:   # find out in the background when the KV was ready here; don't delay the session
+                task = asyncio.create_task(self.migration_end(record, moved_from, tags))
+                self.background.add(task)
+                task.add_done_callback(self.background.discard)
+            subagents = [self.agent(sub, Context(rng, self.shared_prefix), rng, instance, None,
                                     {**tags, "agent": f"{tags['agent']}/sub{k}"})
                          for k, sub in enumerate(call["subagents"])]
-            await asyncio.gather(asyncio.sleep(call["tool_idle"]), *subagents)
+            results = await asyncio.gather(asyncio.sleep(call["tool_idle"]), *subagents)
+            n += 1 + sum(results[1:])
+        return n
+
+    async def migration_end(self, record, moved_from, tags):
+        """Write the migration_end event of a moved turn, given the record of its first call."""
+        loaded = self.on_move == "wait" and self.kv_pool_db is not None
+        event = {"event": "migration_end", "time": None, "turn": tags["turn"], "from_instance": moved_from,
+                 "to_instance": record["instance"], "kv": "loaded" if loaded else "recomputed",
+                 "request_id": record["request_id"], "kv_wait_s": None, "chunks_waited": None,
+                 "session": tags["session"], "session_id": tags["session_id"]}
+        if record["status"] == "ok" and not loaded:
+            if record["ttft_s"] is not None:
+                event["time"] = record["start_time"] + record["ttft_s"]
+        elif record["status"] == "ok":
+            wait = None
+            for _ in range(20):   # vLLM records the wait when the request finishes: allow it up to 2 s
+                wait = await asyncio.to_thread(read_wait, self.kv_pool_db, record["request_id"])
+                if wait:
+                    break
+                await asyncio.sleep(0.1)
+            if wait:
+                first, until, chunks = wait
+                event.update(time=until, kv_wait_s=until - first, chunks_waited=chunks)
+            else:   # did not wait: the KV was ready (or not needed) when the call was sent
+                event.update(time=record["start_time"], kv_wait_s=0.0, chunks_waited=0)
+        self.events.write(**event)
 
     async def llm_call(self, call, context, instance, moved, tags):
         n_out = call["output_tokens"]
@@ -251,6 +299,21 @@ class Replayer:
                 record["cached_tokens"], record["cache_hit_rate"] = 0, 0.0
             self.calls.write(**record)
         context.append_output(output_ids[:n_out], n_out)
+        return record
+
+
+def read_wait(db_path, request_id):
+    """The pool's wait record for a request: (first_wait_at, wait_until, chunks), or None if it did not
+    wait. vLLM adds a prefix/suffix to the X-Request-Id, hence the substring match."""
+    try:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            return db.execute("SELECT first_wait_at, wait_until, chunks FROM waits WHERE instr(req_id, ?) > 0",
+                              (request_id,)).fetchone()
+        finally:
+            db.close()
+    except sqlite3.OperationalError:   # pool not created yet / no waits table
+        return None
 
 
 async def cached_tokens_reported(http, url, model):
@@ -314,8 +377,11 @@ async def main(args):
                        "sessions_available": len(traces), "start_time": start}, f, indent=2)
 
         router = Router(len(args.url), args.policy, args.move_threshold)
+        kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
+        if len(args.url) > 1 and kv_pool_db is None:
+            print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
         replayer = Replayer(http, args.url, model, max_model_len, cache_reported, router, args.on_move,
-                            shared_prefix, args.out_dir)
+                            shared_prefix, args.out_dir, kv_pool_db)
         rng = random.Random(args.seed)
         order = list(traces)
         rng.shuffle(order)          # each session at most once
@@ -342,6 +408,7 @@ async def main(args):
         results = await asyncio.gather(*tasks, return_exceptions=True)   # let cancelled sessions log themselves
         errors = [r for r in results if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError)]
         cut = sum(isinstance(r, asyncio.CancelledError) for r in results)
+        await asyncio.gather(*replayer.background)   # remaining migration_end lookups (at most ~2 s)
         replayer.events.write(event="run_end", time=time.time(), reason=reason, sessions_started=len(tasks),
                               sessions_available=len(order), sessions_exhausted=exhausted, sessions_cut=cut,
                               sessions_failed=len(errors))
@@ -377,4 +444,7 @@ if __name__ == "__main__":
                    help="threshold policy: move when another instance has this many fewer calls in progress")
     p.add_argument("--on-move", choices=["wait", "recompute"], default="wait",
                    help="when a session moves: load its KV from the shared pool, or recompute it")
+    p.add_argument("--kv-pool-db", default=f"/dev/shm/{os.environ.get('KV_POOL_NAME', 'kvpool')}.db",
+                   help="the shared KV pool's index, read for migration_end times "
+                        "(default: /dev/shm/$KV_POOL_NAME.db, KV_POOL_NAME defaults to kvpool)")
     asyncio.run(main(p.parse_args()))
