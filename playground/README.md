@@ -12,7 +12,7 @@ replay/
   replay.py           the client: Poisson session arrivals, mock harness, routing, per-call logging
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
 traces/
-  prepare_trace.py    SWE-chat parquet -> traces.jsonl (token counts, tool idle, think times, subagents)
+  prepare_trace.py    SWE-chat parquet -> traces.jsonl (token counts, tool idle, think times)
   fetch_openhands_prompt.py   OpenHands' system prompt (release 1.6.0), for --system-prompt
 kvshare/              loaded by vLLM (launch_vllm.sh puts this folder on its Python path)
   kv_pool.py          shared host-memory KV chunk pool (/dev/shm slots + SQLite index), emulated network
@@ -35,7 +35,7 @@ results/              one folder per run
 ```bash
 # 0. Download the needed tables (gated dataset: accept the terms on HF and `huggingface-cli login` first)
 huggingface-cli download SALT-NLP/SWE-chat --repo-type dataset --local-dir data \
-    --include conversations.parquet subagent_tasks.parquet conversations_subagents.parquet
+    --include conversations.parquet
 
 # 1. Build the trace (needs pandas + pyarrow; `pip install --user pandas pyarrow` if missing)
 python3 traces/prepare_trace.py --data-dir data --out data/traces.jsonl
@@ -74,8 +74,8 @@ wait
   (true on the first call of a turn that moved the session), `request_id`.
 - `events.jsonl`, per session: `session_start` (`instance`, `turns_total`, `peak_context_tokens`), `turn_start` (`turn`, `instance`,
   `context_tokens`, and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
-  `turn_end` (`turn`, `instance`, `llm_calls` incl. subagents, `duration_s`; written once the turn's last call,
-  tool time and subagents are done), then one of `session_end`, `session_clipped`
+  `turn_end` (`turn`, `instance`, `llm_calls`, `duration_s`; written once the turn's last call
+  and its tool time are done), then one of `session_end`, `session_clipped`
   (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).
   Per run: `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
   `duration` or `all_sessions_finished`; `sessions_started`, `sessions_available`, `sessions_exhausted`,
@@ -106,8 +106,10 @@ All timestamps are Unix wall-clock seconds, so the files can be joined.
   context shrank (e.g. compaction), only the originally cached prefix is reused.
 - Output length is forced with `min_tokens = max_tokens = n` and `ignore_eos`.
 - Tool idle time = last tool result − end of the LLM response; parallel tools overlap.
-- Subagents are replayed in place of their spawn tool's idle time, concurrently if launched together;
-  the parent waits for all of them. Spawns without a recorded subagent transcript fall back to plain idle time.
+- Subagents are treated like any other tool call: spawning one is idle time, until its result came back in
+  the original session; the subagent's own LLM calls are not sent to vLLM. (Traces built by an older
+  prepare_trace.py, which replayed subagents and left their time out of the tool idle time, are refused:
+  rebuild traces.jsonl.)
 - Think time = next user prompt − end of the previous turn.
 - A session stops (logged as `session_clipped`) at the first turn whose largest call would exceed `max_model_len`.
 
@@ -211,7 +213,7 @@ Tests:
 
 With several `--url`s, one `replay/replay.py` client spreads sessions over the instances, routing at turn
 boundaries. The policy picks the instance for a session's first turn, and again at the start of every
-later turn, for that whole turn (all its LLM calls, subagents included). A turn's context is the prompt
+later turn, for that whole turn (all its LLM calls). A turn's context is the prompt
 length of its first call (`context_tokens` in `turn_start`): the session state the turn starts from.
 
     --policy sticky         first turn round robin over the instances; then stay (never moves)

@@ -10,7 +10,8 @@ run ends at --duration, or earlier if every session has started and finished; if
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
 Each session replays its turns:
   user prompt -> the original number of LLM calls, each with the recorded prompt/output length
-  -> after each call: idle for the recorded tool time (subagents are replayed concurrently instead)
+  -> after each call: idle for the recorded tool time (spawning a subagent is a tool call like any
+     other: idle until its result came back; the subagent's own LLM calls are not replayed)
   -> wait the recorded user think time -> next prompt.
 Prompts are synthetic token IDs. Each agent keeps its own growing token sequence, so prefix-cache
 reuse in vLLM matches what a real harness would send. With --system-prompt, every agent's sequence
@@ -20,9 +21,9 @@ e.g. to fit long sessions into a small GPU; timing and session structure are unc
 --max-context N samples only sessions that fit entirely within N tokens, so none get clipped.
 
 Routing (with several --url) happens at turn boundaries: the policy picks the instance for a session's
-first turn, and again at the start of every later turn, for the whole turn (all its LLM calls,
-subagents included). A turn's "context" is the prompt length of its first LLM call: the session's
-state (KV) the turn starts from.
+first turn, and again at the start of every later turn, for the whole turn (all its LLM calls).
+A turn's "context" is the prompt length of its first LLM call: the session's state (KV) the turn
+starts from.
   sticky        first turn: round robin over the instances; then stay on the session's instance
   least_loaded  first turn: the instance with the fewest active sessions; then the instance with the
                 fewest calls in progress
@@ -78,13 +79,11 @@ def scale_trace(trace, factor):
         return [{**c,
                  "prompt_tokens": max(1, math.floor(c["prompt_tokens"] * factor)),
                  "cache_read": math.floor(c["cache_read"] * factor),
-                 "output_tokens": max(1, math.floor(c["output_tokens"] * factor)),
-                 "subagents": [scale_calls(sub) for sub in c["subagents"]]}
+                 "output_tokens": max(1, math.floor(c["output_tokens"] * factor))}
                 for c in calls]
 
     def max_context(calls):
-        return max(max([c["prompt_tokens"] + c["output_tokens"]] + [max_context(s) for s in c["subagents"]])
-                   for c in calls)
+        return max(c["prompt_tokens"] + c["output_tokens"] for c in calls)
 
     turns = []
     for t in trace["turns"]:
@@ -103,7 +102,7 @@ class JsonlLog:
 
 
 class Context:
-    """The token sequence one agent (main agent or a subagent) has built up so far."""
+    """The token sequence a session's agent has built up so far."""
 
     def __init__(self, rng, shared_prefix):
         self.rng = rng
@@ -244,10 +243,9 @@ class Replayer:
             self.router.end_session(instance)
 
     async def agent(self, calls, context, rng, instance, moved_from, tags):
-        """Replay one agent loop on `instance`: LLM call, then tools (idle) and subagents concurrently,
-        repeat. moved_from: the instance the session just moved from (its KV is there) or None.
-        Returns the number of LLM calls made, subagents included."""
-        n = 0
+        """Replay one agent loop on `instance`: LLM call, then its tool time (idle), repeat.
+        moved_from: the instance the session just moved from (its KV is there) or None.
+        Returns the number of LLM calls made."""
         for i, call in enumerate(calls):
             moved = moved_from is not None and i == 0
             record = await self.llm_call(call, context, instance, moved, {**tags, "call": i})
@@ -255,12 +253,8 @@ class Replayer:
                 task = asyncio.create_task(self.migration_end(record, moved_from, tags))
                 self.background.add(task)
                 task.add_done_callback(self.background.discard)
-            subagents = [self.agent(sub, Context(rng, self.shared_prefix), rng, instance, None,
-                                    {**tags, "agent": f"{tags['agent']}/sub{k}"})
-                         for k, sub in enumerate(call["subagents"])]
-            results = await asyncio.gather(asyncio.sleep(call["tool_idle"]), *subagents)
-            n += 1 + sum(results[1:])
-        return n
+            await asyncio.sleep(call["tool_idle"])
+        return len(calls)
 
     async def migration_end(self, record, moved_from, tags):
         """Write the migration_end event of a moved turn, given the record of its first call."""
@@ -371,6 +365,9 @@ async def tokenize(http, url, model, text):
 async def main(args):
     with open(args.trace) as f:
         traces = [json.loads(line) for line in f]
+    if any("subagents" in c for t in traces[:100] for turn in t["turns"] for c in turn["calls"]):
+        raise SystemExit(f"{args.trace} was built by an older traces/prepare_trace.py, whose tool times leave out "
+                         f"subagents (they used to be replayed); rebuild it with the current prepare_trace.py")
     if args.max_context:   # keep only sessions whose every call fits (after --token-scale)
         traces = [t for t in traces
                   if max(turn["max_context"] for turn in t["turns"]) * args.token_scale <= args.max_context]

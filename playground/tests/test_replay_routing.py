@@ -7,7 +7,7 @@ replay.py under each policy and on-move setting, and checks the results against 
 actually received:
   - each call reached the instance it logged, with its X-Request-Id; every prompt starts with the
     shared system prompt; no session is replayed twice
-  - routing happens at turn boundaries: every call of a turn (subagents included) runs on the instance
+  - routing happens at turn boundaries: every call of a turn runs on the instance
     of its turn_start event; moved_from is set exactly when that differs from the previous turn's; only
     the first call of a moved turn is marked 'moved', and with --on-move recompute exactly those calls
     opt out of loading; sticky never moves
@@ -62,14 +62,11 @@ web.run_app(app, host="127.0.0.1", port=port, print=None)
 def make_inputs(sessions=12, turns=3):
     rng = random.Random(1)
 
-    def calls(n, start, sub=False):
+    def calls(n, start):
         out, p = [], start
         for i in range(n):
             o = rng.randint(5, 30)
-            c = {"prompt_tokens": p, "cache_read": max(0, p - 50), "output_tokens": o, "tool_idle": 0.1, "subagents": []}
-            if sub and i == 1:
-                c["subagents"] = [[{"prompt_tokens": 40, "cache_read": 0, "output_tokens": 5, "tool_idle": 0.05, "subagents": []},
-                                   {"prompt_tokens": 80, "cache_read": 40, "output_tokens": 5, "tool_idle": 0.0, "subagents": []}]]
+            c = {"prompt_tokens": p, "cache_read": max(0, p - 50), "output_tokens": o, "tool_idle": 0.1}
             out.append(c)
             p += o + rng.randint(10, 60)
         return out
@@ -78,7 +75,7 @@ def make_inputs(sessions=12, turns=3):
         for s in range(sessions):
             all_turns, start = [], 300
             for t in range(turns):
-                cs = calls(3, start, sub=(t == 0))
+                cs = calls(3, start)
                 peak = max(c["prompt_tokens"] + c["output_tokens"] for c in cs)   # as traces/prepare_trace.py
                 all_turns.append({"think_time": 0 if t == 0 else 0.3, "max_context": peak, "calls": cs})
                 start = cs[-1]["prompt_tokens"] + 80
@@ -249,7 +246,7 @@ def check_turns(ok_calls, events):
                 if (c["session"], c["turn"]) in moved_turns and c["agent"] == "main" and c["call"] == 0}
     if marked != expected:
         problems.append(f"'moved' calls differ from the first calls of moved turns ({len(marked)} vs {len(expected)})")
-    check(not problems, "every call (subagents too) ran on its turn's instance; moved_from and 'moved' match "
+    check(not problems, "every call ran on its turn's instance; moved_from and 'moved' match "
                         "the turn-level moves" + (f": {problems[:3]}" if problems else ""))
     return moved_turns
 
@@ -321,6 +318,18 @@ try:
                              "--policy", "adversarial"], capture_output=True, text=True)
     check(single.returncode != 0 and "exactly 2 instances" in single.stdout + single.stderr,
           "adversarial with one instance is refused")
+
+    print("-- trace format")
+    with open("old_traces.jsonl", "w") as f:   # built by the old prepare_trace.py (calls carry "subagents")
+        for line in open("traces.jsonl"):
+            t = json.loads(line)
+            for turn in t["turns"]:
+                for c in turn["calls"]:
+                    c["subagents"] = []
+            f.write(json.dumps(t) + "\n")
+    old = subprocess.run([sys.executable, R, "--trace", "old_traces.jsonl", "--out-dir", "out_old", "--mean-interarrival",
+                          "1", "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}"], capture_output=True, text=True)
+    check(old.returncode != 0 and "rebuild it" in old.stdout + old.stderr, "a trace from the old prepare_trace.py is refused")
 
     print("-- how the run ends")
     calls, events, received, proc, elapsed = run("all_finish", PORTS, duration=120, interarrival=0.2)
