@@ -23,7 +23,8 @@ of a chunk this site does not hold sends it here (on_demand: over the link, even
 being written; instant: at once). In continuous mode, chunks are only received as they are stored,
 so a chunk this site does not hold (it had no room for it, or evicted it) is a miss. If this site
 has no room to receive a chunk (everything it holds is being read or written), it is a miss too.
-Each request's waiting time is recorded in the pool's `waits` table when the request finishes.
+Each request's waiting time is recorded in the pool's `waits` table when the request finishes, and the
+timing of every load (handed over, copied, reported done to vLLM) in its `loads` table.
 
 Config (one entry of "secondary_tiers" in kv_connector_extra_config):
     {"type": "SharedPoolTier", "module_path": "shared_pool_tier",
@@ -93,6 +94,7 @@ class SharedPoolTier(SecondaryTierManager):
         self.in_flight = set()                # futures of submitted copies
         self.in_flight_lock = threading.Lock()
         self.finished = queue.SimpleQueue()   # JobResults, filled by copy threads
+        self.loads = {}                       # job_id -> timing of a load in progress (the pool's `loads` table)
         self.arriving = {}                    # key -> usable_at, for written chunks on their way here
         self.waits = {}                       # req_id -> [first_wait_at, wait_until, keys waited for]
         logger.info("Shared KV pool %r: %s, site %r, network %s, checksum verification %s", pool_name,
@@ -149,17 +151,27 @@ class SharedPoolTier(SecondaryTierManager):
 
     def submit_load(self, job_metadata):
         keys = list(job_metadata.keys)
+        self.loads[job_metadata.job_id] = timing = {
+            "req_id": job_metadata.req_context.req_id, "chunks": len(keys), "loaded": 0,
+            "submitted_at": self.pool.clock(), "copy_started_at": None, "copied_at": None}
         chunk_of = dict(zip(keys, job_metadata.chunk_ids.tolist()))
         slot_of = self.pool.pin(keys, self.site)
         if not slot_of:   # evicted since the lookup
             self.finished.put(JobResult(job_id=job_metadata.job_id, success=False))
             return
-        self._submit(self._load, job_metadata.job_id, slot_of, chunk_of, len(keys))
+        self._submit(self._load, job_metadata.job_id, slot_of, chunk_of, len(keys), timing)
 
     def get_finished_jobs(self):
-        results = []
+        results, loads, now = [], [], self.pool.clock()
         while not self.finished.empty():
-            results.append(self.finished.get())
+            result = self.finished.get()
+            results.append(result)
+            t = self.loads.pop(result.job_id, None)
+            if t is not None:
+                loads.append((self.site, t["req_id"], result.job_id, t["chunks"], t["loaded"], t["submitted_at"],
+                              t["copy_started_at"], t["copied_at"], now))
+        if loads:
+            self.pool.record_loads(loads)
         return results
 
     def has_pending_work(self):
@@ -206,8 +218,9 @@ class SharedPoolTier(SecondaryTierManager):
             self.finished.put(JobResult(job_id=job_id, success=False))
             raise
 
-    def _load(self, job_id, slot_of, chunk_of, num_requested):
+    def _load(self, job_id, slot_of, chunk_of, num_requested, timing):
         start = time.monotonic()
+        timing["copy_started_at"] = self.pool.clock()
         try:
             expected = self.pool.recorded_checksums(slot_of) if self.verify_checksums else {}
             loaded = []
@@ -219,6 +232,7 @@ class SharedPoolTier(SecondaryTierManager):
                 self.primary[chunk_of[key]] = self.pool.slot(slot)
                 loaded.append(key)
             complete = len(loaded) == num_requested
+            timing.update(loaded=len(loaded), copied_at=self.pool.clock())
             self.finished.put(JobResult(job_id=job_id, success=complete,
                                         successful_keys=None if complete else loaded,
                                         transfer_time=time.monotonic() - start,

@@ -24,6 +24,7 @@ tests/
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
   test_kv_capacity.sh/.py  end-to-end, each instance's own room in the pool (static split)
+  run_tests.sbatch         all of the above as one Slurm batch job: sbatch tests/run_tests.sbatch
 data/                 inputs: SWE-chat parquet files, traces.jsonl, openhands_system_prompt.txt
 logs/                 created by launch_vllm.sh: vLLM logs, PID and device files
 results/              one folder per run
@@ -72,7 +73,7 @@ wait
   `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `instance`, `moved`
   (true on the first call of a turn that moved the session), `request_id`.
 - `events.jsonl`, per session: `session_start` (`instance`, `turns_total`), `turn_start` (`turn`, `instance`,
-  and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
+  `context_tokens`, and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
   `turn_end` (`turn`, `instance`, `llm_calls` incl. subagents, `duration_s`; written once the turn's last call,
   tool time and subagents are done), then one of `session_end`, `session_clipped`
   (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).
@@ -89,7 +90,9 @@ wait
 - `config.json` also records `cached_tokens_reported`: whether this vLLM version reports per-call cached tokens
   when streaming. If false, `cached_tokens` in `calls.jsonl` is empty; use the prefix-cache counters instead.
 
-- `kv_pool.db`: a copy of the shared KV pool's index at the end of the run (transfers, waits), if a pool was used.
+- `kv_pool.db`: a copy of the shared KV pool's index at the end of the run (holdings, transfers, waits, loads,
+  evictions), if a pool was used.
+- `vllm_<PORT>.log`: a copy of each instance's vLLM log, from its launch to the end of the run.
 
 All timestamps are Unix wall-clock seconds, so the files can be joined.
 
@@ -191,8 +194,13 @@ instead, with `"kv_transfer_params": {"max_load_tokens": 0}`.
 
 The pool's index records every transfer (`transfers`: chunk, src, dst, trigger = request id or
 "stream", departure and arrival) and each request's wait (`waits`: first lookup that had to wait,
-arrival of the last chunk it waited for, number of chunks). Requests are found by their vLLM id,
-which contains the client's `X-Request-Id`.
+arrival of the last chunk it waited for, number of chunks). Every load from the pool is timed too
+(`loads`: when vLLM handed it to the pool tier, when the copy pool -> CPU tier started and ended, and when
+the tier reported it done to vLLM, which then copies it CPU -> GPU). Requests are found by their vLLM id,
+which contains the client's `X-Request-Id`. A moved call's timeline is then: sent (`calls.jsonl`
+`start_time`) -> done waiting (`waits.wait_until`) -> load handed over (`loads.submitted_at`) -> copied
+(`loads.copied_at`) -> reported (`loads.reported_at`) -> first token (`start_time + ttft_s`); a gap before
+`submitted_at` is vLLM holding the request back, e.g. for room in its CPU tier or GPU cache.
 
 Tests:
 
@@ -202,12 +210,21 @@ Tests:
 ## Routing sessions across instances (step 4)
 
 With several `--url`s, one `replay/replay.py` client spreads sessions over the instances, routing at turn
-boundaries. A session's first turn runs on the instance with the fewest active sessions; at the start of
-every later turn the policy picks the instance for that whole turn (all its LLM calls, subagents included):
+boundaries. The policy picks the instance for a session's first turn, and again at the start of every
+later turn, for that whole turn (all its LLM calls, subagents included). A turn's context is the prompt
+length of its first call (`context_tokens` in `turn_start`): the session state the turn starts from.
 
-    --policy sticky         stay on the session's instance (never moves)
-    --policy least_loaded   go to the instance with the fewest calls in progress
-    --policy threshold      stay, unless another instance has at least --move-threshold (default 2) fewer
+    --policy sticky         first turn round robin over the instances; then stay (never moves)
+    --policy least_loaded   first turn on the instance with the fewest active sessions;
+                            then the instance with the fewest calls in progress
+    --policy threshold      first turn as least_loaded; then stay, unless another instance has at
+                            least --move-threshold (default 2) fewer calls in progress
+    --policy adversarial    exactly 2 instances: every turn with a context of at least --state-threshold
+                            tokens runs on the first --url, every smaller one on the second, so large-state
+                            sessions pile up on one instance and small ones on the other. A session moves
+                            when it grows past the threshold (or back, if its context shrinks). Default
+                            threshold: the trace's median turn context (after --token-scale/--max-context),
+                            so about half the turns count as large; it is printed and in config.json.
 
 A turn on another instance than the session's previous turn "moves" the session (`moved_from` in its
 `turn_start` event, `moved` on the turn's first call). With `--on-move wait` that first call loads the

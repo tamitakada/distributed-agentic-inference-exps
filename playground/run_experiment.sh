@@ -5,8 +5,10 @@
 # Example (two instances sharing a KV pool, sessions may move between them):
 #   ./run_experiment.sh results/run1 GPU-aaaa:8100 GPU-bbbb:8101 -- --trace data/traces.jsonl \
 #       --mean-interarrival 60 --duration 3600 --policy threshold --system-prompt data/openhands_system_prompt.txt
-# Outputs in OUT_DIR: replay.py's files, gpu_<PORT>.csv per instance, and kv_pool.db (a copy of the
-# shared pool's index with its transfers and waits) if the instances use a pool.
+# Outputs in OUT_DIR: replay.py's files, gpu_<PORT>.csv per instance, vllm_<PORT>.log (a copy of each
+# instance's log, from its launch to the end of the run), and kv_pool.db (a copy of the shared pool's
+# index: holdings, transfers, waits, loads, evictions) if the instances use a pool. These copies are
+# made even if the replay fails.
 set -euo pipefail
 
 OUT=$1
@@ -41,10 +43,16 @@ done
 trap 'kill "${SAMPLERS[@]}" 2> /dev/null' EXIT
 
 sleep "$IDLE_SECONDS"
-apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/replay.py" "${URLS[@]}" --out-dir "$OUT" "$@"
+status=0
+apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/replay.py" "${URLS[@]}" --out-dir "$OUT" "$@" || status=$?
 sleep "$IDLE_SECONDS"
 
-if [ -f "$POOL_DB" ]; then   # consistent copy of the pool's index (transfers, waits) for analysis
+if [ -f "$POOL_DB" ]; then   # consistent copy of the pool's index for analysis
     apptainer exec "$SIF" python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))" \
         "$POOL_DB" "$OUT/kv_pool.db"
 fi
+for instance in "${INSTANCES[@]}"; do   # the vLLM logs (launch_vllm.sh writes them to logs/ in its working directory)
+    port=${instance##*:}
+    cp "logs/vllm_$port.log" "$OUT/" 2> /dev/null || echo "no vLLM log for port $port in logs/ (run from where you ran launch_vllm.sh)"
+done
+exit "$status"

@@ -19,7 +19,13 @@ def plot_timeline(events: pd.DataFrame):
                                  (events["turn"]==turn["turn"])]
             
             mig_end = turn_events[turn_events["event"]=="migration_end"]
+            if not mig_end.empty:
+                mig_end = mig_end.iloc[0]
+            
             turn_end = turn_events[turn_events["event"]=="turn_end"]
+            if not turn_end.empty:
+                turn_end = turn_end.iloc[0]
+            
             
             if prev_inst and turn["instance"] != prev_inst:
                 assert((mig_end.empty and turn_end.empty) or
@@ -28,12 +34,12 @@ def plot_timeline(events: pd.DataFrame):
             exec_start = turn["time"]
             if not mig_end.empty:
                 exec_start = mig_end["time"]
-                # print(turn["time"], mig_end["time"], mig_end["time"] - turn["time"])
                 plt.barh(i,
                          mig_end["time"] - turn["time"],
                          left=turn["time"],
                          height=0.5,
-                         color=colors[i])
+                         color=colors[i],
+                         alpha=0.5)
             
             if not turn_end.empty:
                 plt.barh(i,

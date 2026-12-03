@@ -3,7 +3,7 @@
 Usage:
     python3 replay/replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
-        [--policy sticky|least_loaded|threshold] [--on-move wait|recompute] [--system-prompt FILE]
+        [--policy sticky|least_loaded|threshold|adversarial] [--on-move wait|recompute] [--system-prompt FILE]
 
 Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order. The
 run ends at --duration, or earlier if every session has started and finished; if the trace runs out
@@ -19,12 +19,21 @@ starts with that text's tokens (prompt lengths stay as recorded), so sessions sh
 e.g. to fit long sessions into a small GPU; timing and session structure are unchanged.
 --max-context N samples only sessions that fit entirely within N tokens, so none get clipped.
 
-Routing (with several --url) happens at turn boundaries: a session's first turn runs on the instance
-with the fewest active sessions; at the start of every later turn the policy picks the instance for
-the whole turn (all its LLM calls, subagents included):
-  sticky        stay on the session's instance
-  least_loaded  go to the instance with the fewest calls in progress
-  threshold     stay, unless another instance has at least --move-threshold fewer calls in progress
+Routing (with several --url) happens at turn boundaries: the policy picks the instance for a session's
+first turn, and again at the start of every later turn, for the whole turn (all its LLM calls,
+subagents included). A turn's "context" is the prompt length of its first LLM call: the session's
+state (KV) the turn starts from.
+  sticky        first turn: round robin over the instances; then stay on the session's instance
+  least_loaded  first turn: the instance with the fewest active sessions; then the instance with the
+                fewest calls in progress
+  threshold     first turn: as least_loaded; then stay, unless another instance has at least
+                --move-threshold fewer calls in progress
+  adversarial   (exactly 2 instances) every turn whose context is at least --state-threshold tokens
+                runs on the first --url, every smaller one on the second: large-state sessions pile up
+                on one instance, small ones on the other. A session moves once it grows past the
+                threshold (or back, if its context shrinks, e.g. compaction). Default threshold: the
+                median turn context of the trace (after --token-scale/--max-context), so about half
+                the turns count as large.
 A turn on another instance than the session's previous turn "moves" the session. Its KV is then
 loaded from the shared pool (--on-move wait; this may wait for the emulated network) or recomputed
 (--on-move recompute) by the turn's first call; the turn's later calls find it on their instance.
@@ -34,7 +43,7 @@ Outputs in --out-dir:
   calls.jsonl    one line per LLM call: instance, moved (true on the first call of a turn that moved the
                  session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
-  events.jsonl   per session: session_start / turn_start (instance; moved_from on a move) /
+  events.jsonl   per session: session_start / turn_start (instance, context_tokens; moved_from on a move) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
                  session_clipped / session_cut; per run: sessions_exhausted / run_end
 
@@ -52,6 +61,7 @@ import math
 import os
 import random
 import sqlite3
+import statistics
 import time
 import uuid
 
@@ -119,24 +129,31 @@ class Context:
 class Router:
     """Chooses the instance (index into the --url list) for each session turn."""
 
-    def __init__(self, num_instances, policy, move_threshold):
-        self.policy, self.move_threshold = policy, move_threshold
+    def __init__(self, num_instances, policy, move_threshold, state_threshold):
+        self.policy, self.move_threshold, self.state_threshold = policy, move_threshold, state_threshold
         self.in_flight = [0] * num_instances   # calls in progress, per instance
         self.sessions = [0] * num_instances    # active sessions, per instance they are on
+        self.started = 0                       # sessions started so far (for round robin)
 
     @staticmethod
     def least(counts):
         return min(range(len(counts)), key=lambda i: (counts[i], i))
 
-    def start_session(self):
-        """Instance for a new session's first turn."""
-        instance = self.least(self.sessions)
+    def start_session(self, context):
+        """Instance for a new session's first turn; context: that turn's context in tokens."""
+        if self.policy == "sticky":
+            instance = self.started % len(self.sessions)
+        elif self.policy == "adversarial":
+            instance = self.by_size(context)
+        else:
+            instance = self.least(self.sessions)
+        self.started += 1
         self.sessions[instance] += 1
         return instance
 
-    def next_turn(self, home):
+    def next_turn(self, home, context):
         """Instance for a session's next turn; home: where its previous turn ran (where its KV is)."""
-        instance = self.choose(home)
+        instance = self.choose(home, context)
         self.sessions[home] -= 1
         self.sessions[instance] += 1
         return instance
@@ -144,13 +161,23 @@ class Router:
     def end_session(self, instance):
         self.sessions[instance] -= 1
 
-    def choose(self, home):
+    def by_size(self, context):
+        return 0 if context >= self.state_threshold else 1   # large state: first --url, small: second
+
+    def choose(self, home, context):
         if self.policy == "sticky":
             return home
+        if self.policy == "adversarial":
+            return self.by_size(context)
         best = self.least(self.in_flight)
         if self.policy == "least_loaded":
             return best
         return best if self.in_flight[home] - self.in_flight[best] >= self.move_threshold else home
+
+
+def turn_context(turn):
+    """The context a turn starts from: the prompt length of its first LLM call (0 if it makes none)."""
+    return turn["calls"][0]["prompt_tokens"] if turn["calls"] else 0
 
 
 def timing_metrics(t_send, token_times, usage):
@@ -184,7 +211,8 @@ class Replayer:
 
     async def session(self, index, trace, rng):
         tags = {"session": index, "session_id": trace["session_id"]}
-        instance = self.router.start_session()   # where the session's turns run (and its KV is)
+        # where the session's turns run (and its KV is)
+        instance = self.router.start_session(turn_context(trace["turns"][0]) if trace["turns"] else 0)
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
                           instance=instance, **tags)
         context, turn = Context(rng, self.shared_prefix), 0
@@ -196,11 +224,12 @@ class Replayer:
                                       needed_context=t["max_context"], max_model_len=self.max_model_len, **tags)
                     return
                 previous = instance
-                if turn > 0:
-                    instance = self.router.next_turn(previous)
+                if turn > 0 and t["calls"]:   # (a turn without LLM calls has nothing to place)
+                    instance = self.router.next_turn(previous, turn_context(t))
                 moved_from = previous if instance != previous else None
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
+                                  context_tokens=turn_context(t),
                                   **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
                 llm_calls = await self.agent(t["calls"], context, rng, instance, moved_from,
                                              {**tags, "turn": turn, "agent": "main"})
@@ -370,13 +399,20 @@ async def main(args):
                 shared_prefix = await tokenize(http, args.url[0], model, f.read())
             print(f"shared system prompt: {len(shared_prefix)} tokens")
 
+        if args.state_threshold is None:   # median turn context of the sessions that can be sampled
+            args.state_threshold = int(statistics.median(turn_context(turn) * args.token_scale
+                                                         for t in traces for turn in t["turns"] if turn["calls"]))
+        if args.policy == "adversarial":
+            print(f"adversarial: turns with a context of at least {args.state_threshold} tokens run on {args.url[0]}, "
+                  f"smaller ones on {args.url[1]}")
+
         start = time.time()
         with open(f"{args.out_dir}/config.json", "w") as f:
             json.dump({**vars(args), "model": model, "max_model_len": max_model_len,
                        "cached_tokens_reported": cache_reported, "system_prompt_tokens": len(shared_prefix),
                        "sessions_available": len(traces), "start_time": start}, f, indent=2)
 
-        router = Router(len(args.url), args.policy, args.move_threshold)
+        router = Router(len(args.url), args.policy, args.move_threshold, args.state_threshold)
         kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
         if len(args.url) > 1 and kv_pool_db is None:
             print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
@@ -439,12 +475,18 @@ if __name__ == "__main__":
                         "fits in this many tokens, e.g. the server's max model len")
     p.add_argument("--system-prompt", help="text file whose tokens start every agent's context "
                                            "(e.g. from traces/fetch_openhands_prompt.py)")
-    p.add_argument("--policy", choices=["sticky", "least_loaded", "threshold"], default="sticky")
+    p.add_argument("--policy", choices=["sticky", "least_loaded", "threshold", "adversarial"], default="sticky")
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")
+    p.add_argument("--state-threshold", type=int, default=None,
+                   help="adversarial policy: turns with at least this many context tokens (after --token-scale) run "
+                        "on the first --url, smaller ones on the second (default: the trace's median turn context)")
     p.add_argument("--on-move", choices=["wait", "recompute"], default="wait",
                    help="when a session moves: load its KV from the shared pool, or recompute it")
     p.add_argument("--kv-pool-db", default=f"/dev/shm/{os.environ.get('KV_POOL_NAME', 'kvpool')}.db",
                    help="the shared KV pool's index, read for migration_end times "
                         "(default: /dev/shm/$KV_POOL_NAME.db, KV_POOL_NAME defaults to kvpool)")
-    asyncio.run(main(p.parse_args()))
+    args = p.parse_args()
+    if args.policy == "adversarial" and len(args.url) != 2:
+        p.error("--policy adversarial needs exactly 2 instances (--url twice)")
+    asyncio.run(main(args))

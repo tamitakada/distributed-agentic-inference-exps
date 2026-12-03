@@ -14,12 +14,15 @@ actually received:
   - the run ends at --duration, or earlier once every session has finished; running out of sessions
     is reported (sessions_exhausted, run_end)
   - every finished turn has a turn_end (same instance, its number of LLM calls, after its last call)
+  - turn_start carries the turn's context (first call's prompt length); sticky places new sessions round
+    robin; adversarial puts every turn of >= --state-threshold context tokens on instance 0, smaller ones on
+    instance 1 (default threshold: the trace's median turn context), and refuses a single instance
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
 (The mock servers print errors when the replay aborts their streams at its time limit; that is expected.)
 """
-import collections, json, os, random, sqlite3, subprocess, sys, tempfile, time
+import collections, json, os, random, sqlite3, statistics, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = os.path.join(HERE, "..", "replay", "replay.py")
@@ -139,7 +142,25 @@ def common(calls, events, received, proc, ports):
     check(len(ends) == 1 and events[-1]["event"] == "run_end", "exactly one run_end event, the last one")
     check_turns(ok_calls, events)
     check_turn_ends(calls, events)
+    first_calls = {(c["session"], c["turn"]): c for c in calls if c["agent"] == "main" and c["call"] == 0}
+    starts = [e for e in events if e["event"] == "turn_start"]
+    check(all(e["context_tokens"] == first_calls[(e["session"], e["turn"])]["prompt_tokens_target"]
+              for e in starts if (e["session"], e["turn"]) in first_calls),
+          "turn_start's context_tokens is the prompt length of the turn's first call")
     return ok_calls
+
+
+def check_adversarial(events, threshold, received, ok):
+    starts = [e for e in events if e["event"] == "turn_start"]
+    wrong = [e for e in starts if e["instance"] != (0 if e["context_tokens"] >= threshold else 1)]
+    check(not wrong, f"adversarial (threshold {threshold}): every turn of >= {threshold} tokens ran on instance 0, "
+                     f"every smaller one on instance 1" + (f": {wrong[:2]}" if wrong else ""))
+    large = sum(e["context_tokens"] >= threshold for e in starts)
+    check(0 < large < len(starts), f"both kinds of turns occurred ({large} large, {len(starts) - large} small)")
+    moves = [e for e in starts if "moved_from" in e]
+    check(moves and all(e["moved_from"] == 1 and e["instance"] == 0 for e in moves),
+          f"sessions moved to the large-state instance as they grew past the threshold ({len(moves)} moves)")
+    check_migrations(ok, events, received, "loaded")
 
 
 def check_turn_ends(calls, events):
@@ -240,7 +261,8 @@ try:
     calls, events, received, proc, _ = run("sticky", PORTS, "--policy", "sticky")
     ok = common(calls, events, received, proc, PORTS)
     starts = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
-    check(set(starts.values()) == {0, 1}, "new sessions start on both instances")
+    check([starts[i] for i in sorted(starts)] == [i % 2 for i in sorted(starts)],
+          "new sessions are placed round robin (0, 1, 0, 1, ...)")
     check(all(c["instance"] == starts[c["session"]] for c in ok), "every call stays on its session's instance")
     check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events), "nothing moves")
     check(not any(r["kv"] for r in received.values()), "no request opted out of loading")
@@ -271,6 +293,28 @@ try:
                                            interarrival=0.1)
     ok = common(calls, events, received, proc, PORTS)
     check(any(c["moved"] for c in ok), f"threshold 1 under load: sessions move ({sum(c['moved'] for c in ok)} turns)")
+
+    print("-- adversarial")
+    contexts = sorted(t["calls"][0]["prompt_tokens"] for line in open("traces.jsonl")
+                      for t in json.loads(line)["turns"] if t["calls"])
+    threshold = contexts[2 * len(contexts) // 3]
+    calls, events, received, proc, _ = run("adversarial", PORTS, "--policy", "adversarial",
+                                           "--state-threshold", str(threshold), interarrival=0.15)
+    ok = common(calls, events, received, proc, PORTS)
+    check_adversarial(events, threshold, received, ok)
+
+    calls, events, received, proc, _ = run("adversarial_default", PORTS, "--policy", "adversarial", interarrival=0.15)
+    ok = common(calls, events, received, proc, PORTS)
+    config = json.load(open("out_adversarial_default/config.json"))
+    check(config["state_threshold"] == int(statistics.median(contexts)),
+          f"default threshold is the trace's median turn context ({config['state_threshold']})")
+    check_adversarial(events, config["state_threshold"], received, ok)
+
+    single = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_adv_single",
+                             "--mean-interarrival", "1", "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}",
+                             "--policy", "adversarial"], capture_output=True, text=True)
+    check(single.returncode != 0 and "exactly 2 instances" in single.stdout + single.stderr,
+          "adversarial with one instance is refused")
 
     print("-- how the run ends")
     calls, events, received, proc, elapsed = run("all_finish", PORTS, duration=120, interarrival=0.2)

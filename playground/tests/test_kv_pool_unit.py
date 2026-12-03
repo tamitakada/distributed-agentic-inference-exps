@@ -242,7 +242,7 @@ class ChunkTests(PoolTestCase):
         self.pool()
         db = sqlite3.connect(f"/dev/shm/{self.name}.db")
         layout = json.loads(db.execute("SELECT value FROM meta WHERE name = 'layout'").fetchone()[0])
-        db.execute("UPDATE meta SET value = ? WHERE name = 'layout'", (json.dumps({**layout, "pool_format": 4}),))
+        db.execute("UPDATE meta SET value = ? WHERE name = 'layout'", (json.dumps({**layout, "pool_format": 5}),))
         db.commit()
         db.close()
         with self.assertRaisesRegex(ValueError, "pool_format"):
@@ -919,6 +919,37 @@ class TierTests(PoolTestCase):
         self.assertTrue(self.load(b, [b"k"], [3])[0].success)
         self.assertTrue((b.cpu[3] == a.cpu[0]).all())
         self.assertEqual(a.pool.check(), [])
+
+    def test_every_load_is_timed(self):
+        a, b = self.tier("A"), self.tier("B")
+        self.store(a, [b"k1", b"k2"], [0, 1])                       # store jobs are not loads: not recorded
+        self.assertEqual([self.lookup(b, k) for k in [b"k1", b"k2"]], [self.R.RETRY] * 2)
+        self.clock.t = 103.0                                         # both arrived (101.5, 102.5)
+        self.assertEqual([self.lookup(b, k) for k in [b"k1", b"k2"]], [self.R.HIT] * 2)
+        self.load(b, [b"k1", b"k2"], [4, 5])                         # (self.load collects the finished job)
+        rows = a.pool._db().execute("SELECT site, req_id, job_id, chunks, loaded, submitted_at, copy_started_at, "
+                                    "copied_at, reported_at FROM loads").fetchall()
+        self.assertEqual(rows, [("B", "load", 2, 2, 2, 103.0, 103.0, 103.0, 103.0)])
+
+    def test_load_timing_steps_follow_each_other(self):
+        a = self.tier("A", mode="instant")
+        self.store(a, [b"k"], [0])
+        ticks = iter(range(200, 300))                               # every clock reading is one second later
+        a.pool.clock = lambda: float(next(ticks))
+        a.submit_load(self.Job(job_id=7, keys=[b"k"], chunk_ids=np.array([3]), is_promotion=True,
+                               req_context=self.ReqContext(req_id="r")))
+        a.drain_jobs()
+        self.assertTrue(a.get_finished_jobs()[0].success)
+        row = a.pool._db().execute("SELECT submitted_at, copy_started_at, copied_at, reported_at FROM loads").fetchone()
+        self.assertTrue(row[0] < row[1] < row[2] < row[3], row)   # submitted, copy started/ended, reported
+
+    def test_a_load_with_nothing_to_copy_is_recorded(self):
+        a, b = self.tier("A", mode="instant"), self.tier("B", mode="instant")
+        self.store(a, [b"k"], [0])
+        self.assertFalse(self.load(b, [b"k"], [1])[0].success)       # B never received it: nothing pinned
+        row = a.pool._db().execute("SELECT site, chunks, loaded, copy_started_at, copied_at, reported_at "
+                                   "FROM loads").fetchone()
+        self.assertEqual(row, ("B", 1, 0, None, None, 100.0))
 
     def test_no_room_to_receive_is_a_miss(self):
         a, b = self.tier("A"), self.tier("B", pool_chunks=1)

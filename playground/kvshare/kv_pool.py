@@ -84,8 +84,15 @@ CREATE TABLE IF NOT EXISTS evictions (   -- log of every eviction: which site dr
 CREATE TABLE IF NOT EXISTS waits (       -- per request: how long it waited for chunks (network or store)
     site TEXT, req_id TEXT, first_wait_at REAL, wait_until REAL, chunks INTEGER,
     PRIMARY KEY (site, req_id));
+CREATE TABLE IF NOT EXISTS loads (       -- per load from the pool (vLLM may split a request's into several)
+    site TEXT, req_id TEXT, job_id INTEGER,
+    chunks INTEGER,                      -- chunks vLLM asked for
+    loaded INTEGER,                      -- chunks copied (fewer: evicted since the lookup, or checksum mismatch)
+    submitted_at REAL,                   -- vLLM handed the load to the pool tier
+    copy_started_at REAL, copied_at REAL, -- the copy pool -> CPU tier ran (NULL: nothing to copy)
+    reported_at REAL);                   -- the tier told vLLM it was done (vLLM then copies CPU -> GPU)
 """
-POOL_FORMAT = 5   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 6   # bump when SCHEMA changes, so an old pool is rejected instead of misread
 MODES = ("instant", "continuous", "on_demand")
 
 
@@ -344,6 +351,11 @@ class KVPool:
     def link_params(self, src, dst):
         params = self.network["links"].get(f"{src}->{dst}", self.network)
         return params["bandwidth"], params["latency"]
+
+    def record_loads(self, rows):
+        """rows: (site, req_id, job_id, chunks, loaded, submitted_at, copy_started_at, copied_at, reported_at)"""
+        with self._transaction() as db:
+            db.executemany("INSERT INTO loads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
 
     def record_wait(self, site, req_id, first_wait_at, wait_until, chunks):
         with self._transaction() as db:
