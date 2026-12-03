@@ -6,6 +6,7 @@ Time-dependent behavior (link transfers) uses a fake clock, so the expected time
   ChunkTests        storing, writing, pinning, eviction within one site, pool files, checksums
   CapacityTests     the static split between sites: each site's own room, LRU and pins; copies count at
                     every holder; a slot is freed by the last holder; growing the pool as sites join
+  ScaleTests        operations stay fast in a large pool (they run on vLLM's scheduler thread)
   NetworkTests      link timing and queueing, the three modes, who sends a chunk
   StressTests       random operations on several sites (and several processes), checking after every
                     step that the bookkeeping is consistent and every chunk still has its own bytes
@@ -499,6 +500,30 @@ class CapacityTests(PoolTestCase):
         db.execute("DELETE FROM free_slots")
         db.execute("DELETE FROM chunks")
         self.assertTrue(any("free slots" in p for p in a.check()))
+
+
+class ScaleTests(PoolTestCase):
+    """Pool operations run on vLLM's scheduler thread, so their cost must not grow with the pool's size
+    (a 7 s stall per 900-chunk load was seen with ~14k chunks per site)."""
+
+    def test_operations_stay_fast_in_a_large_pool(self):
+        import time
+        a = self.pool(sites={"A": 20_000, "B": 20_000}, network=network_config("on_demand", 1e12, 0.0))
+        for site in "AB":
+            for start in range(0, 20_000, 2_000):
+                slots = a.reserve([f"{site}{i}".encode() for i in range(start, start + 2_000)], site)
+                a.mark_ready(slots)
+        keys = [f"new{i}".encode() for i in range(900)]
+        timings = {}
+        t = time.perf_counter(); a.mark_ready(a.reserve(keys, "A")); timings["store 900 (evicting)"] = time.perf_counter() - t
+        t = time.perf_counter()
+        for k in keys:
+            a.request_transfer(k, "B", "r")
+        timings["pull 900"] = time.perf_counter() - t
+        t = time.perf_counter(); a.unpin(a.pin(keys, "B"), "B"); timings["pin + unpin 900"] = time.perf_counter() - t
+        slow = {k: round(v, 2) for k, v in timings.items() if v > 1.0}
+        self.assertEqual(slow, {}, f"operations on a 40k-chunk pool took over 1 s: {timings}")
+        self.assertConsistent(a)
 
 
 class NetworkTests(PoolTestCase):

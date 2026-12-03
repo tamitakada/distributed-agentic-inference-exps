@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     reserved_at REAL NOT NULL,            -- when the owner started storing it (vLLM handed it over)
     stored_at REAL                        -- when it became ready
 );
-CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL, capacity INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL, capacity INTEGER NOT NULL,
+                                  held INTEGER NOT NULL DEFAULT 0);   -- chunks it holds (= its rows in holdings)
 CREATE TABLE IF NOT EXISTS holdings (    -- which site holds which chunk (counts against that site's capacity)
     key BLOB, site TEXT,
     visible_at REAL NOT NULL,             -- when the site has it: when it stored/computed it, or its arrival
@@ -92,7 +93,7 @@ CREATE TABLE IF NOT EXISTS loads (       -- per load from the pool (vLLM may spl
     copy_started_at REAL, copied_at REAL, -- the copy pool -> CPU tier ran (NULL: nothing to copy)
     reported_at REAL);                   -- the tier told vLLM it was done (vLLM then copies CPU -> GPU)
 """
-POOL_FORMAT = 6   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 7   # bump when SCHEMA changes, so an old pool is rejected instead of misread
 MODES = ("instant", "continuous", "on_demand")
 
 
@@ -190,7 +191,7 @@ class KVPool:
                                  f"({self.slot_bytes} B)")
             first = int(db.execute("SELECT value FROM meta WHERE name = 'num_slots'").fetchone()[0])
             self._grow_data_file((first + capacity) * self.slot_bytes)   # first: fails if it does not fit
-            db.execute("INSERT INTO sites VALUES (?, ?, ?)", (site, self.clock(), capacity))
+            db.execute("INSERT INTO sites (site, joined_at, capacity) VALUES (?, ?, ?)", (site, self.clock(), capacity))
             db.executemany("INSERT INTO free_slots VALUES (?)", ((s,) for s in range(first, first + capacity)))
             db.execute("UPDATE meta SET value = ? WHERE name = 'num_slots'", (str(first + capacity),))
         self._map()
@@ -228,8 +229,7 @@ class KVPool:
                     raise RuntimeError("KV pool has no free slot although the site has room; see check()")
                 db.execute("INSERT INTO chunks (key, slot, owner, reserved_at) VALUES (?, ?, ?, ?)",
                            (key, slot[0], owner, now))
-                db.execute("INSERT INTO holdings (key, site, visible_at, last_used) VALUES (?, ?, ?, ?)",
-                           (key, owner, now, now))
+                self._add_holding(db, key, owner, now, now)
                 reserved[key] = slot[0]
                 if self.network["mode"] == "continuous":
                     for site in sites:
@@ -261,12 +261,12 @@ class KVPool:
         now = self.clock()
         pinned = {}
         with self._transaction() as db:
-            for key in keys:
-                row = db.execute("UPDATE holdings SET pins = pins + 1, last_used = ? WHERE key = ? AND site = ? "
-                                 "AND key IN (SELECT key FROM chunks WHERE ready = 1) RETURNING key",
-                                 (now, key, site)).fetchone()
-                if row is not None:
-                    pinned[key] = db.execute("SELECT slot FROM chunks WHERE key = ?", (key,)).fetchone()[0]
+            for key in keys:   # (one primary-key lookup each: this runs on vLLM's scheduler thread)
+                ready = db.execute("SELECT slot FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
+                if ready is not None and db.execute("UPDATE holdings SET pins = pins + 1, last_used = ? "
+                                                    "WHERE key = ? AND site = ? RETURNING key",
+                                                    (now, key, site)).fetchone() is not None:
+                    pinned[key] = ready[0]
         return pinned
 
     def unpin(self, keys, site):
@@ -310,6 +310,9 @@ class KVPool:
         problems += [f"holding at unregistered site {s}" for (s,) in q(
             "SELECT DISTINCT site FROM holdings WHERE site NOT IN (SELECT site FROM sites)")]
         problems += [f"negative pins on {k!r} at {s}" for k, s in q("SELECT key, site FROM holdings WHERE pins < 0")]
+        problems += [f"site {s} counts {held} holdings but has {n}" for s, held, n in q(
+            "SELECT s.site, s.held, (SELECT COUNT(*) FROM holdings h WHERE h.site = s.site) FROM sites s "
+            "WHERE s.held != (SELECT COUNT(*) FROM holdings h WHERE h.site = s.site)")]
         used = [s for (s,) in q("SELECT slot FROM chunks")] + [s for (s,) in q("SELECT slot FROM free_slots")]
         if sorted(used) != list(range(num_slots)):
             problems.append(f"slots in use + free slots != the {num_slots} slots of the pool")
@@ -386,8 +389,7 @@ class KVPool:
             visible = sent + latency
             db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?)", (src, dst, sent))
         ready_at = db.execute("SELECT stored_at FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
-        db.execute("INSERT INTO holdings (key, site, visible_at, last_used) VALUES (?, ?, ?, ?)",
-                   (key, dst, visible, now))
+        self._add_holding(db, key, dst, visible, now)
         db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    (key, src, dst, self.slot_bytes, trigger, now, departs, visible, ready_at[0] if ready_at else None))
         return visible
@@ -401,8 +403,7 @@ class KVPool:
             return True
         if not self._make_room(db, site, now):
             return False
-        db.execute("INSERT INTO holdings (key, site, visible_at, last_used) VALUES (?, ?, ?, ?)",
-                   (key, site, when, now))
+        self._add_holding(db, key, site, when, now)
         return True
 
     def _capacity(self, db, site):
@@ -415,8 +416,8 @@ class KVPool:
         """Ensure `site` can hold one more chunk, evicting its least-recently-used holding that it is
         not reading and not still writing itself (a copy it is receiving can go). Returns False if
         there is no such holding."""
-        held = db.execute("SELECT COUNT(*) FROM holdings WHERE site = ?", (site,)).fetchone()[0]
-        if held < self._capacity(db, site):
+        held, capacity = db.execute("SELECT held, capacity FROM sites WHERE site = ?", (site,)).fetchone()
+        if held < capacity:   # (a running count: counting the holdings would get slow as the pool grows)
             return True
         victim = db.execute("SELECT h.key FROM holdings h JOIN chunks c ON c.key = h.key "
                             "WHERE h.site = ? AND h.pins = 0 AND (c.ready = 1 OR c.owner != h.site) "
@@ -428,9 +429,15 @@ class KVPool:
         db.execute("INSERT INTO evictions VALUES (?, ?, ?)", (victim[0], site, now))
         return True
 
+    def _add_holding(self, db, key, site, visible_at, now):
+        db.execute("INSERT INTO holdings (key, site, visible_at, last_used) VALUES (?, ?, ?, ?)",
+                   (key, site, visible_at, now))
+        db.execute("UPDATE sites SET held = held + 1 WHERE site = ?", (site,))
+
     def _drop(self, db, key, site):
         """`site` no longer holds the chunk; the slot is freed once no site holds it."""
-        db.execute("DELETE FROM holdings WHERE key = ? AND site = ?", (key, site))
+        if db.execute("DELETE FROM holdings WHERE key = ? AND site = ? RETURNING key", (key, site)).fetchone():
+            db.execute("UPDATE sites SET held = held - 1 WHERE site = ?", (site,))
         if not db.execute("SELECT 1 FROM holdings WHERE key = ?", (key,)).fetchone():
             slot = db.execute("DELETE FROM chunks WHERE key = ? RETURNING slot", (key,)).fetchone()
             if slot is not None:
