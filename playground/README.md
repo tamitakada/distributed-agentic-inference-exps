@@ -72,7 +72,7 @@ wait
   `output_tokens` (from vLLM's usage), `cached_tokens` and `cache_hit_rate`, `ttft_s` (queueing + prefill),
   `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `instance`, `moved`
   (true on the first call of a turn that moved the session), `request_id`.
-- `events.jsonl`, per session: `session_start` (`instance`, `turns_total`), `turn_start` (`turn`, `instance`,
+- `events.jsonl`, per session: `session_start` (`instance`, `turns_total`, `peak_context_tokens`), `turn_start` (`turn`, `instance`,
   `context_tokens`, and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
   `turn_end` (`turn`, `instance`, `llm_calls` incl. subagents, `duration_s`; written once the turn's last call,
   tool time and subagents are done), then one of `session_end`, `session_clipped`
@@ -219,12 +219,13 @@ length of its first call (`context_tokens` in `turn_start`): the session state t
                             then the instance with the fewest calls in progress
     --policy threshold      first turn as least_loaded; then stay, unless another instance has at
                             least --move-threshold (default 2) fewer calls in progress
-    --policy adversarial    exactly 2 instances: every turn with a context of at least --state-threshold
-                            tokens runs on the first --url, every smaller one on the second, so large-state
-                            sessions pile up on one instance and small ones on the other. A session moves
-                            when it grows past the threshold (or back, if its context shrinks). Default
-                            threshold: the trace's median turn context (after --token-scale/--max-context),
-                            so about half the turns count as large; it is printed and in config.json.
+    --policy adversarial    exactly 2 instances: a session whose peak context (the largest context any of
+                            its calls reaches, known from the trace) is at least --state-threshold tokens
+                            runs on the first --url, a smaller one on the second, for its whole life (it
+                            never moves), so large-state sessions pile up on one instance and small ones on
+                            the other. Default threshold: the median peak context over the sessions that can
+                            be sampled (after --token-scale/--max-context), so about half the sessions count
+                            as large; it is printed (with how many sessions are large) and in config.json.
 
 A turn on another instance than the session's previous turn "moves" the session (`moved_from` in its
 `turn_start` event, `moved` on the turn's first call). With `--on-move wait` that first call loads the

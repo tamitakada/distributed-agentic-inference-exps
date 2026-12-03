@@ -15,8 +15,9 @@ actually received:
     is reported (sessions_exhausted, run_end)
   - every finished turn has a turn_end (same instance, its number of LLM calls, after its last call)
   - turn_start carries the turn's context (first call's prompt length); sticky places new sessions round
-    robin; adversarial puts every turn of >= --state-threshold context tokens on instance 0, smaller ones on
-    instance 1 (default threshold: the trace's median turn context), and refuses a single instance
+    robin; adversarial places every session whose peak context is >= --state-threshold on instance 0, smaller
+    ones on instance 1, never moves them (default threshold: the median peak context over the sessions, so
+    half of them are large), and refuses a single instance
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -78,7 +79,8 @@ def make_inputs(sessions=12, turns=3):
             all_turns, start = [], 300
             for t in range(turns):
                 cs = calls(3, start, sub=(t == 0))
-                all_turns.append({"think_time": 0 if t == 0 else 0.3, "max_context": 2000, "calls": cs})
+                peak = max(c["prompt_tokens"] + c["output_tokens"] for c in cs)   # as traces/prepare_trace.py
+                all_turns.append({"think_time": 0 if t == 0 else 0.3, "max_context": peak, "calls": cs})
                 start = cs[-1]["prompt_tokens"] + 80
             f.write(json.dumps({"session_id": f"S{s}", "turns": all_turns}) + "\n")
     with open("system_prompt.txt", "w") as f:
@@ -150,17 +152,20 @@ def common(calls, events, received, proc, ports):
     return ok_calls
 
 
-def check_adversarial(events, threshold, received, ok):
-    starts = [e for e in events if e["event"] == "turn_start"]
-    wrong = [e for e in starts if e["instance"] != (0 if e["context_tokens"] >= threshold else 1)]
-    check(not wrong, f"adversarial (threshold {threshold}): every turn of >= {threshold} tokens ran on instance 0, "
-                     f"every smaller one on instance 1" + (f": {wrong[:2]}" if wrong else ""))
-    large = sum(e["context_tokens"] >= threshold for e in starts)
-    check(0 < large < len(starts), f"both kinds of turns occurred ({large} large, {len(starts) - large} small)")
-    moves = [e for e in starts if "moved_from" in e]
-    check(moves and all(e["moved_from"] == 1 and e["instance"] == 0 for e in moves),
-          f"sessions moved to the large-state instance as they grew past the threshold ({len(moves)} moves)")
-    check_migrations(ok, events, received, "loaded")
+def check_adversarial(calls, events, threshold):
+    sessions = [e for e in events if e["event"] == "session_start"]
+    peaks = {json.loads(l)["session_id"]: max(t["max_context"] for t in json.loads(l)["turns"])
+             for l in open("traces.jsonl")}
+    check(all(e["peak_context_tokens"] == peaks[e["session_id"]] for e in sessions),
+          "session_start's peak_context_tokens is the session's largest context in the trace")
+    wrong = [e for e in sessions if e["instance"] != (0 if e["peak_context_tokens"] >= threshold else 1)]
+    check(not wrong, f"adversarial (threshold {threshold}): every session peaking at >= {threshold} tokens is placed "
+                     f"on instance 0, every smaller one on instance 1" + (f": {wrong[:2]}" if wrong else ""))
+    large = sum(e["instance"] == 0 for e in sessions)
+    check(0 < large < len(sessions), f"both kinds of sessions occurred ({large} large, {len(sessions) - large} small)")
+    home = {e["session"]: e["instance"] for e in sessions}
+    check(not any("moved_from" in e for e in events) and all(c["instance"] == home[c["session"]] for c in calls),
+          "nothing moves: every call runs on its session's instance")
 
 
 def check_turn_ends(calls, events):
@@ -295,20 +300,21 @@ try:
     check(any(c["moved"] for c in ok), f"threshold 1 under load: sessions move ({sum(c['moved'] for c in ok)} turns)")
 
     print("-- adversarial")
-    contexts = sorted(t["calls"][0]["prompt_tokens"] for line in open("traces.jsonl")
-                      for t in json.loads(line)["turns"] if t["calls"])
-    threshold = contexts[2 * len(contexts) // 3]
+    peaks = sorted(max(t["max_context"] for t in json.loads(line)["turns"]) for line in open("traces.jsonl"))
+    threshold = peaks[2 * len(peaks) // 3]
     calls, events, received, proc, _ = run("adversarial", PORTS, "--policy", "adversarial",
                                            "--state-threshold", str(threshold), interarrival=0.15)
-    ok = common(calls, events, received, proc, PORTS)
-    check_adversarial(events, threshold, received, ok)
+    common(calls, events, received, proc, PORTS)
+    check_adversarial(calls, events, threshold)
 
     calls, events, received, proc, _ = run("adversarial_default", PORTS, "--policy", "adversarial", interarrival=0.15)
     ok = common(calls, events, received, proc, PORTS)
     config = json.load(open("out_adversarial_default/config.json"))
-    check(config["state_threshold"] == int(statistics.median(contexts)),
-          f"default threshold is the trace's median turn context ({config['state_threshold']})")
-    check_adversarial(events, config["state_threshold"], received, ok)
+    check(config["state_threshold"] == int(statistics.median(peaks)),
+          f"default threshold is the median peak context over the sessions ({config['state_threshold']})")
+    large = sum(e["instance"] == 0 for e in events if e["event"] == "session_start")
+    check(large == 6, f"so half of the 12 sessions count as large ({large})")
+    check_adversarial(calls, events, config["state_threshold"])
 
     single = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_adv_single",
                              "--mean-interarrival", "1", "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}",

@@ -28,12 +28,12 @@ state (KV) the turn starts from.
                 fewest calls in progress
   threshold     first turn: as least_loaded; then stay, unless another instance has at least
                 --move-threshold fewer calls in progress
-  adversarial   (exactly 2 instances) every turn whose context is at least --state-threshold tokens
-                runs on the first --url, every smaller one on the second: large-state sessions pile up
-                on one instance, small ones on the other. A session moves once it grows past the
-                threshold (or back, if its context shrinks, e.g. compaction). Default threshold: the
-                median turn context of the trace (after --token-scale/--max-context), so about half
-                the turns count as large.
+  adversarial   (exactly 2 instances) a session whose peak context (the largest context any of its
+                calls reaches, known from the trace) is at least --state-threshold tokens runs on the
+                first --url, a smaller one on the second, for its whole life (never moves): large-state
+                sessions pile up on one instance, small ones on the other. Default threshold: the
+                median peak context over the sessions that can be sampled (after --token-scale and
+                --max-context), so about half the sessions count as large.
 A turn on another instance than the session's previous turn "moves" the session. Its KV is then
 loaded from the shared pool (--on-move wait; this may wait for the emulated network) or recomputed
 (--on-move recompute) by the turn's first call; the turn's later calls find it on their instance.
@@ -43,7 +43,8 @@ Outputs in --out-dir:
   calls.jsonl    one line per LLM call: instance, moved (true on the first call of a turn that moved the
                  session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
-  events.jsonl   per session: session_start / turn_start (instance, context_tokens; moved_from on a move) /
+  events.jsonl   per session: session_start (instance, peak_context_tokens) / turn_start (instance,
+                 context_tokens; moved_from on a move) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
                  session_clipped / session_cut; per run: sessions_exhausted / run_end
 
@@ -139,21 +140,21 @@ class Router:
     def least(counts):
         return min(range(len(counts)), key=lambda i: (counts[i], i))
 
-    def start_session(self, context):
-        """Instance for a new session's first turn; context: that turn's context in tokens."""
+    def start_session(self, peak_context):
+        """Instance for a new session's first turn; peak_context: the session's largest context in tokens."""
         if self.policy == "sticky":
             instance = self.started % len(self.sessions)
         elif self.policy == "adversarial":
-            instance = self.by_size(context)
+            instance = 0 if peak_context >= self.state_threshold else 1   # large: first --url, small: second
         else:
             instance = self.least(self.sessions)
         self.started += 1
         self.sessions[instance] += 1
         return instance
 
-    def next_turn(self, home, context):
+    def next_turn(self, home):
         """Instance for a session's next turn; home: where its previous turn ran (where its KV is)."""
-        instance = self.choose(home, context)
+        instance = self.choose(home)
         self.sessions[home] -= 1
         self.sessions[instance] += 1
         return instance
@@ -161,18 +162,18 @@ class Router:
     def end_session(self, instance):
         self.sessions[instance] -= 1
 
-    def by_size(self, context):
-        return 0 if context >= self.state_threshold else 1   # large state: first --url, small: second
-
-    def choose(self, home, context):
-        if self.policy == "sticky":
+    def choose(self, home):
+        if self.policy in ("sticky", "adversarial"):
             return home
-        if self.policy == "adversarial":
-            return self.by_size(context)
         best = self.least(self.in_flight)
         if self.policy == "least_loaded":
             return best
         return best if self.in_flight[home] - self.in_flight[best] >= self.move_threshold else home
+
+
+def peak_context(trace):
+    """The largest context any call of the session reaches (from the trace)."""
+    return max((turn["max_context"] for turn in trace["turns"]), default=0)
 
 
 def turn_context(turn):
@@ -212,9 +213,9 @@ class Replayer:
     async def session(self, index, trace, rng):
         tags = {"session": index, "session_id": trace["session_id"]}
         # where the session's turns run (and its KV is)
-        instance = self.router.start_session(turn_context(trace["turns"][0]) if trace["turns"] else 0)
+        instance = self.router.start_session(peak_context(trace))
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
-                          instance=instance, **tags)
+                          peak_context_tokens=peak_context(trace), instance=instance, **tags)
         context, turn = Context(rng, self.shared_prefix), 0
         try:
             for turn, t in enumerate(trace["turns"]):
@@ -225,7 +226,7 @@ class Replayer:
                     return
                 previous = instance
                 if turn > 0 and t["calls"]:   # (a turn without LLM calls has nothing to place)
-                    instance = self.router.next_turn(previous, turn_context(t))
+                    instance = self.router.next_turn(previous)
                 moved_from = previous if instance != previous else None
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
@@ -399,12 +400,13 @@ async def main(args):
                 shared_prefix = await tokenize(http, args.url[0], model, f.read())
             print(f"shared system prompt: {len(shared_prefix)} tokens")
 
-        if args.state_threshold is None:   # median turn context of the sessions that can be sampled
-            args.state_threshold = int(statistics.median(turn_context(turn) * args.token_scale
-                                                         for t in traces for turn in t["turns"] if turn["calls"]))
+        peaks = [peak_context(t) * args.token_scale for t in traces]   # of the sessions that can be sampled
+        if args.state_threshold is None:
+            args.state_threshold = int(statistics.median(peaks))
         if args.policy == "adversarial":
-            print(f"adversarial: turns with a context of at least {args.state_threshold} tokens run on {args.url[0]}, "
-                  f"smaller ones on {args.url[1]}")
+            large = sum(p >= args.state_threshold for p in peaks)
+            print(f"adversarial: sessions peaking at {args.state_threshold} tokens or more ({large} of {len(peaks)} "
+                  f"in the trace) run on {args.url[0]}, the others on {args.url[1]}")
 
         start = time.time()
         with open(f"{args.out_dir}/config.json", "w") as f:
@@ -479,8 +481,9 @@ if __name__ == "__main__":
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")
     p.add_argument("--state-threshold", type=int, default=None,
-                   help="adversarial policy: turns with at least this many context tokens (after --token-scale) run "
-                        "on the first --url, smaller ones on the second (default: the trace's median turn context)")
+                   help="adversarial policy: sessions whose peak context is at least this many tokens (after "
+                        "--token-scale) run on the first --url, the others on the second (default: the median "
+                        "peak context of the sessions that can be sampled)")
     p.add_argument("--on-move", choices=["wait", "recompute"], default="wait",
                    help="when a session moves: load its KV from the shared pool, or recompute it")
     p.add_argument("--kv-pool-db", default=f"/dev/shm/{os.environ.get('KV_POOL_NAME', 'kvpool')}.db",
