@@ -2,7 +2,7 @@
 # Run the test suite as a Slurm batch job: sbatch tests/run_tests.sbatch   (from the project root)
 #
 # Edit the #SBATCH lines for your cluster (partition, GPU request), and the settings below.
-# The job needs 2 GPUs or MIG slices (1 is enough with TESTS="unit pool"); it finds their UUIDs itself.
+# The job needs 2 GPUs or MIG slices (1 is enough with TESTS="unit routing tput pool"); it finds their UUIDs itself.
 # Output: logs/slurm-<jobid>.out (summary at the end), vLLM logs in logs/, results in results/.
 #
 # Memory: the pool and the CPU tiers live in /dev/shm or host RAM, which Slurm counts against --mem.
@@ -24,7 +24,7 @@ export MODEL=${MODEL:-Qwen/Qwen3-4B}
 export KV_CPU_BYTES=${KV_CPU_BYTES:-$((4 * 2**30))}
 POOL_BYTES=${POOL_BYTES:-$((8 * 2**30))}             # per instance: must hold 8 prompts (test_kv_share)
 CAPACITY_POOL_BYTES=${CAPACITY_POOL_BYTES:-$((2 * 2**30))}   # per instance, small: a few prompts
-TESTS=${TESTS:-"unit routing pool share network capacity"}   # which tests to run, in this order
+TESTS=${TESTS:-"unit routing tput pool share network capacity"}   # which tests to run, in this order
 # export MAX_MODEL_LEN=... VLLM_ARGS=... HF_HOME=...       # as for launch_vllm.sh, if needed
 
 cd "${SLURM_SUBMIT_DIR:-.}"   # sbatch from the project root
@@ -65,6 +65,7 @@ for t in $TESTS; do
     case $t in
         unit)     run unit apptainer exec "$SIF" python3 tests/test_kv_pool_unit.py ;;
         routing)  run routing apptainer exec "$SIF" python3 tests/test_replay_routing.py ;;
+        tput)     run tput bash -c 'apptainer exec "$0" python3 tests/test_tput_opt.py && apptainer exec "$0" python3 tests/test_profile_decode.py' "$SIF" ;;
         pool)     run pool env KV_POOL_BYTES="$POOL_BYTES" ./tests/test_kv_pool.sh "${UUIDS[0]}" "$PORT_A" ;;
         share)    run share env KV_POOL_BYTES="$POOL_BYTES" ./tests/test_kv_share.sh "${TWO[@]}" ;;
         network)  run network env KV_POOL_BYTES="$POOL_BYTES" ./tests/test_kv_network.sh "${TWO[@]}" ;;

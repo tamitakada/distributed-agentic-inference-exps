@@ -11,6 +11,7 @@ cleanup.sh            stop every experiment process on this node, clear leftover
 replay/
   replay.py           the client: Poisson session arrivals, mock harness, routing, per-call logging
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
+  profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
 traces/
   prepare_trace.py    SWE-chat parquet -> traces.jsonl (token counts, tool idle, think times)
   fetch_openhands_prompt.py   OpenHands' system prompt (release 1.6.0), for --system-prompt
@@ -20,6 +21,8 @@ kvshare/              loaded by vLLM (launch_vllm.sh puts this folder on its Pyt
 tests/
   test_kv_pool_unit.py     unit tests (no GPU): pool, per-site capacity, emulated network, tier, stress
   test_replay_routing.py   routing tests (no GPU, mock servers)
+  test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
+  test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
   test_kv_pool.sh          end-to-end, one instance (step 1)      + check_kv_pool.py (shared helpers)
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
@@ -228,6 +231,32 @@ length of its first call (`context_tokens` in `turn_start`): the session state t
                             the other. Default threshold: the median peak context over the sessions that can
                             be sampled (after --token-scale/--max-context), so about half the sessions count
                             as large; it is printed (with how many sessions are large) and in config.json.
+    --policy tput_opt       every turn (the first too) goes where the estimated total decode throughput of all
+                            instances is highest (details below); needs --decode-profile.
+
+tput_opt estimates an instance's decode throughput from its calls in progress (each one's context is its
+prompt plus the tokens generated so far). Each decode step makes one token per running sequence and takes
+`T(C) = t_min + (t_max - t_min) * C / c_max` for `C` context tokens in the batch, so the instance makes
+`B / T(C)` tokens/s with `B` sequences; sequences beyond the KV cache capacity `c_max` wait (first come, first
+served) and add nothing. For a new turn with context `c`, plan `i` adds a sequence of `c` tokens to instance
+`i`; the plan with the highest total wins, plans within 1% of the best count as tied and then the one whose
+instances' throughputs are most even wins (5 + 5 over 7 + 3), then staying on the session's instance. The
+cost of moving is not considered. Each `turn_start` records `tput_plans`: the estimated tokens/s of every
+instance under each plan (plan `i` = the turn runs on instance `i`).
+
+`c_max`, `t_min` and `t_max` come from an offline profile of an instance like the ones in the experiment
+(same model, GPU/slice and vLLM settings). Start it with launch_vllm.sh, then:
+
+    apptainer exec "$SIF" python3 replay/profile_decode.py --url http://127.0.0.1:8100 --out data/decode_profile.json
+
+It reads `c_max` from the instance's log (logs/vllm_<PORT>.log), measures the time per decode step at a few
+batch fills (25-90% of `c_max`, 4 sequences each, plus one short sequence), fits the straight line and writes
+the JSON (with the measured points and the fit's R^2; it warns if the line fits poorly). A few minutes. Then:
+
+    ./run_experiment.sh results/tput1 <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
+        --policy tput_opt --decode-profile data/decode_profile.json ...
+
+One `--decode-profile` applies to every instance; with different hardware, give one per `--url`, in order.
 
 A turn on another instance than the session's previous turn "moves" the session (`moved_from` in its
 `turn_start` event, `moved` on the turn's first call). With `--on-move wait` that first call loads the

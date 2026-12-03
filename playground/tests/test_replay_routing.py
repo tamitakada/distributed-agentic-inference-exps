@@ -18,6 +18,8 @@ actually received:
     robin; adversarial places every session whose peak context is >= --state-threshold on instance 0, smaller
     ones on instance 1, never moves them (default threshold: the median peak context over the sessions, so
     half of them are large), and refuses a single instance
+  - tput_opt: every turn's instance follows the rule applied to the estimates it recorded (highest total,
+    ties within 1% to the most even plan, then staying put); it refuses to run without a decode profile
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -163,6 +165,26 @@ def check_adversarial(calls, events, threshold):
     home = {e["session"]: e["instance"] for e in sessions}
     check(not any("moved_from" in e for e in events) and all(c["instance"] == home[c["session"]] for c in calls),
           "nothing moves: every call runs on its session's instance")
+
+
+def check_tput_opt(events):
+    """Every turn's choice follows the rule, applied to the estimates the router recorded."""
+    starts = sorted((e for e in events if e["event"] == "turn_start"), key=lambda e: e["time"])
+    home, wrong = {}, []
+    for e in starts:
+        plans = e["tput_plans"]
+        totals = [sum(p) for p in plans]
+        tied = [i for i, t in enumerate(totals) if t >= max(totals) * 0.99]
+        expected = min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), i != home.get(e["session"]), i))
+        if e["instance"] != expected or len(plans) != 2 or any(len(p) != 2 for p in plans):
+            wrong.append(e)
+        home[e["session"]] = e["instance"]
+    check(not wrong, f"tput_opt: all {len(starts)} turns (first turns too) went where the rule says, given the recorded "
+                     f"estimates" + (f": {wrong[:2]}" if wrong else ""))
+    busy = [e for e in starts if sum(x > 0 for x in e["tput_plans"][e["instance"]]) > 1]
+    check(len(busy) > 0, f"some decisions were made while the other instance was busy ({len(busy)})")
+    used = {e["instance"] for e in starts}
+    check(used == {0, 1}, "both instances were used")
 
 
 def check_turn_ends(calls, events):
@@ -318,6 +340,24 @@ try:
                              "--policy", "adversarial"], capture_output=True, text=True)
     check(single.returncode != 0 and "exactly 2 instances" in single.stdout + single.stderr,
           "adversarial with one instance is refused")
+
+    print("-- tput_opt")
+    with open("profile.json", "w") as f:   # 40 ms + 20 ms x context / 3000 tokens (small: the cache limit matters)
+        json.dump({"model": "m", "c_max": 3000, "t_min_s": 0.04, "t_max_s": 0.06}, f)
+    calls, events, received, proc, _ = run("tput_opt", PORTS, "--policy", "tput_opt", "--decode-profile", "profile.json",
+                                           interarrival=0.1)
+    ok = common(calls, events, received, proc, PORTS)
+    check_tput_opt(events)
+    if any(c["moved"] for c in ok):
+        check_migrations(ok, events, received, "loaded")
+    config = json.load(open("out_tput_opt/config.json"))
+    check(config["decode_profiles"] == [json.load(open("profile.json"))] * 2, "config.json records the profile of each instance")
+    for extra, message in [([], "tput_opt without --decode-profile is refused"),
+                           (["--decode-profile", "profile.json"] * 3, "tput_opt with 3 profiles for 2 instances is refused")]:
+        bad = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
+                              "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--url", f"http://127.0.0.1:{PORTS[1]}",
+                              "--policy", "tput_opt"] + extra, capture_output=True, text=True)
+        check(bad.returncode != 0 and "--decode-profile" in bad.stderr, message)
 
     print("-- trace format")
     with open("old_traces.jsonl", "w") as f:   # built by the old prepare_trace.py (calls carry "subagents")
