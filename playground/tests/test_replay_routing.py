@@ -20,6 +20,8 @@ actually received:
     half of them are large), and refuses a single instance
   - tput_opt: every turn's instance follows the rule applied to the estimates it recorded (highest total,
     ties within 1% to the most even plan, then the smaller backlog, then staying put); it refuses to run without a decode profile
+  - --slots: the first N sessions start Poisson, each later one when a slot frees up by the trace's idle times
+    alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -95,6 +97,7 @@ def make_inputs(sessions=12, turns=3):
 
 PORTS = [18401, 18402]
 failures = []
+loaded_moves = collections.Counter()   # moved turns over all runs with a pool: waited for it / KV ready at send
 
 
 def check(cond, msg):
@@ -256,8 +259,9 @@ def check_migrations(ok_calls, events, received, kv):
     check(not problems, f"migration_end ({kv}): instances and KV-ready time match"
                         + (f" ({waited} waited for the pool, {len(migrations) - waited} did not)" if kv == "loaded" else "")
                         + (f": {problems[:2]}" if problems else ""))
-    if kv == "loaded":
-        check(0 < waited < len(migrations), "both cases occurred: waited, and KV ready at send time")
+    if kv == "loaded":   # checked over all runs at the end (each case has a 1/2 chance per move)
+        loaded_moves["waited"] += waited
+        loaded_moves["ready"] += len(migrations) - waited
 
 
 def check_turns(ok_calls, events):
@@ -289,6 +293,34 @@ def check_turns(ok_calls, events):
     check(not problems, "every call ran on its turn's instance; moved_from and 'moved' match "
                         "the turn-level moves" + (f": {problems[:3]}" if problems else ""))
     return moved_turns
+
+
+def check_slots(events, config, proc, slots):
+    """--slots: the schedule follows replay.start_times exactly (from the trace and seed only), sessions start on
+    time, and the live count, while above `slots` because the mocks' calls take time, is recorded right."""
+    sys.path.insert(0, os.path.dirname(R))
+    from replay import idle_time, start_times
+    order = [json.loads(line) for line in open("traces.jsonl")]
+    rng = random.Random(config["seed"])
+    rng.shuffle(order)
+    expected = start_times(order, config["mean_interarrival"], rng, slots, config["max_model_len"])
+    starts = sorted((e for e in events if e["event"] == "session_start"), key=lambda e: e["session"])
+    check(len(starts) == len(order), f"every session started ({len(starts)})")
+    check([(e["slot"], e["scheduled_at"]) for e in starts] == [(slot, round(t, 3)) for t, slot in expected[:len(starts)]],
+          "each session got the slot and start time of the precomputed schedule")
+    late = [e["time"] - config["start_time"] - e["scheduled_at"] for e in starts]
+    check(all(-0.01 < d < 0.1 for d in late), f"and started on time (at most {max(late):.3f}s late)")
+    ends = [e["time"] for e in events if e["event"] in ("session_end", "session_clipped", "session_cut")]
+    for e in starts:   # live = started before (or with) this one, minus ended before it
+        live = sum(s["time"] <= e["time"] for s in starts) - sum(t < e["time"] for t in ends)
+        if e["live_sessions"] != live:
+            check(False, f"session {e['session']}: live_sessions {e['live_sessions']}, expected {live}")
+            break
+    else:
+        check(True, "live_sessions counts the sessions running at each start")
+    most = max(e["live_sessions"] for e in starts)
+    check(most > slots, f"the mocks' calls take time, so sessions outlast their slot: up to {most} live with {slots} slots")
+    check(f"at most {most} sessions were live at once ({slots} slots)" in proc.stdout, "the end-of-run summary reports it")
 
 
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
@@ -389,6 +421,19 @@ try:
                           "1", "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}"], capture_output=True, text=True)
     check(old.returncode != 0 and "rebuild it" in old.stdout + old.stderr, "a trace from the old prepare_trace.py is refused")
 
+    print("-- --slots")
+    schedules = []
+    for policy in ["sticky", "least_loaded"]:
+        calls, events, received, proc, _ = run(f"slots_{policy}", PORTS, "--policy", policy, "--slots", "3",
+                                               duration=60, interarrival=0.2)
+        common(calls, events, received, proc, PORTS)
+        check_slots(events, json.load(open(f"out_slots_{policy}/config.json")), proc, slots=3)
+        schedules.append([(e["session"], e["slot"], e["scheduled_at"]) for e in events if e["event"] == "session_start"])
+    check(sorted(schedules[0]) == sorted(schedules[1]), "both policies got exactly the same arrivals (session, slot, time)")
+    nslots = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
+                             "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--slots", "0"], capture_output=True, text=True)
+    check(nslots.returncode != 0 and "--slots" in nslots.stderr, "--slots 0 is refused")
+
     print("-- how the run ends")
     calls, events, received, proc, elapsed = run("all_finish", PORTS, duration=120, interarrival=0.2)
     common(calls, events, received, proc, PORTS)
@@ -416,6 +461,9 @@ try:
     end = events[-1]
     check(end["reason"] == "duration" and end["sessions_exhausted"] and end["sessions_cut"] > 0,
           "trace ran out, then the time limit cut the sessions still running; both reported")
+    check(loaded_moves["waited"] > 0 and loaded_moves["ready"] > 0,
+          f"over all runs, both cases of a move occurred: waited for the pool ({loaded_moves['waited']}), "
+          f"KV ready at send time ({loaded_moves['ready']})")
 finally:
     for p in procs:
         p.terminate()

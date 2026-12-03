@@ -8,8 +8,9 @@ run_experiment.sh     run one replay client across one or more instances, with a
                       idle-power baselines before and after, and a copy of the KV pool's records
 cleanup.sh            stop every experiment process on this node, clear leftover shared memory, check that
                       the devices you launched on are free again
+plot_results.py       decode throughput over time, call/turn latency CDFs, live sessions (needs matplotlib)
 replay/
-  replay.py           the client: Poisson session arrivals, mock harness, routing, per-call logging
+  replay.py           the client: Poisson (or --slots) session arrivals, mock harness, routing, per-call logging
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
   profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
 traces/
@@ -22,6 +23,7 @@ tests/
   test_kv_pool_unit.py     unit tests (no GPU): pool, per-site capacity, emulated network, tier, stress
   test_replay_routing.py   routing tests (no GPU, mock servers)
   test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
+  test_slots.py            the --slots start schedule (no GPU)
   test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
   test_kv_pool.sh          end-to-end, one instance (step 1)      + check_kv_pool.py (shared helpers)
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
@@ -76,7 +78,8 @@ wait
   `output_tokens` (from vLLM's usage), `cached_tokens` and `cache_hit_rate`, `ttft_s` (queueing + prefill),
   `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `instance`, `moved`
   (true on the first call of a turn that moved the session), `request_id`.
-- `events.jsonl`, per session: `session_start` (`instance`, `turns_total`, `peak_context_tokens`), `turn_start` (`turn`, `instance`,
+- `events.jsonl`, per session: `session_start` (`instance`, `turns_total`, `peak_context_tokens`, `live_sessions`:
+  sessions running at that moment, this one included; with `--slots` also `slot` and `scheduled_at`), `turn_start` (`turn`, `instance`,
   `context_tokens`, and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
   `turn_end` (`turn`, `instance`, `llm_calls`, `duration_s`; written once the turn's last call
   and its tool time are done), then one of `session_end`, `session_clipped`
@@ -99,6 +102,25 @@ wait
 - `vllm_<PORT>.log`: a copy of each instance's vLLM log, from its launch to the end of the run.
 
 All timestamps are Unix wall-clock seconds, so the files can be joined.
+
+## Bounded load: `--slots N`
+
+Sessions in the trace last much longer than a run (long user think times between turns), so with a plain
+Poisson process the number of live sessions keeps growing during a run and any interarrival eventually
+overloads the instances. `--slots N` bounds it while keeping the arrivals the same for every policy:
+
+- the first N sessions start as a Poisson process (`--mean-interarrival`), one per slot;
+- after that, a new session starts whenever a slot frees up, and a slot frees up when its session *would*
+  end if every LLM call took no time: its start plus its think and tool times from the trace (up to the
+  turn where it would be clipped). A slot freed while the first N are still starting waits until they have.
+
+The whole schedule is computed before the run from the trace and `--seed` alone, so every policy gets
+exactly the same sessions at exactly the same times (`scheduled_at` in `session_start`). Real sessions also
+spend time in LLM calls, so they run past their slot's end and `live_sessions` rises above N: to a steady
+level while the instances keep up, and without bound when they are overloaded. How far above N it goes is a
+direct measure of how much a policy slows sessions down; `plot_results.py` plots it (`live_sessions.png`).
+The end-of-run summary prints the maximum. Compare policies over the same window after the first N have
+started.
 
 ## Modeling decisions
 

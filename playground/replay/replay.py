@@ -3,10 +3,16 @@
 Usage:
     python3 replay/replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
-        [--policy sticky|least_loaded|threshold|adversarial|tput_opt] [--on-move wait|recompute] [--system-prompt FILE]
+        [--slots N] [--policy sticky|least_loaded|threshold|adversarial|tput_opt] [--on-move wait|recompute] [--system-prompt FILE]
 
-Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order. The
-run ends at --duration, or earlier if every session has started and finished; if the trace runs out
+Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order.
+With --slots N, only the first N sessions start that way, one per slot; after that, each new session
+takes the place of an earlier one (see start_times): a slot frees up when its session would have ended
+if every LLM call took no time (its think and tool times from the trace). So the arrivals depend only
+on the trace and the seed, the same for every policy, and about N sessions are live. A session slowed
+down by its LLM calls runs past its slot's end, so the live count rises above N: by a steady amount
+while the instances keep up, and without bound when they are overloaded (session_start records it).
+The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
 Each session replays its turns:
   user prompt -> the original number of LLM calls, each with the recorded prompt/output length
@@ -55,7 +61,9 @@ Outputs in --out-dir:
   calls.jsonl    one line per LLM call: instance, moved (true on the first call of a turn that moved the
                  session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
-  events.jsonl   per session: session_start (instance, peak_context_tokens) / turn_start (instance,
+  events.jsonl   per session: session_start (instance, peak_context_tokens, live_sessions: sessions
+                 running, this one included; with --slots also slot and scheduled_at, seconds after
+                 the run's start) / turn_start (instance,
                  context_tokens; moved_from on a move; tput_opt: tput_plans, the estimated tok/s of
                  every instance under each plan, plan i = the turn runs on instance i, and
                  tput_waiting_tokens, the context waiting at instance i under plan i) /
@@ -71,6 +79,7 @@ migration_end, one per move: `time` is when the session's KV became usable at th
 """
 import argparse
 import asyncio
+import heapq
 import json
 import math
 import os
@@ -277,6 +286,40 @@ def peak_context(trace):
     return max((turn["max_context"] for turn in trace["turns"]), default=0)
 
 
+def idle_time(trace, max_model_len):
+    """How long a session would last if every LLM call took no time: its think and tool times, up to
+    the turn where it gets clipped (a call longer than max_model_len), as the replay does."""
+    total = 0.0
+    for turn in trace["turns"]:
+        total += turn["think_time"]
+        if turn["max_context"] > max_model_len:
+            break
+        total += sum(call["tool_idle"] for call in turn["calls"])
+    return total
+
+
+def start_times(order, mean_interarrival, rng, slots=None, max_model_len=math.inf):
+    """When each session of `order` starts (seconds after the run's start), and the slot it takes.
+    Without slots: a Poisson process (slot None). With slots: the first `slots` sessions start as a
+    Poisson process, one per slot; each later session takes the slot that frees up first, when it frees
+    up (at the earliest when the first `slots` have started). A slot frees up at its session's start
+    plus idle_time, so the schedule depends only on the trace and the seed, never on how fast the
+    instances serve the calls."""
+    times, t, free = [], 0.0, []   # free: heap of (time the slot frees up, slot)
+    for i, trace in enumerate(order):
+        if slots is None or i < slots:
+            if i > 0:
+                t += rng.expovariate(1 / mean_interarrival)
+            start, slot = t, (i if slots else None)
+        else:   # (a slot that frees up before the Poisson start is over waits for its end)
+            free_at, slot = heapq.heappop(free)
+            start = max(free_at, t)
+        if slots:
+            heapq.heappush(free, (start + idle_time(trace, max_model_len), slot))
+        times.append((start, slot))
+    return times
+
+
 def turn_context(turn):
     """The context a turn starts from: the prompt length of its first LLM call (0 if it makes none)."""
     return turn["calls"][0]["prompt_tokens"] if turn["calls"] else 0
@@ -310,15 +353,20 @@ class Replayer:
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
         self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
         self.background = set()            # migration_end lookups still running
+        self.live = self.max_live = 0      # sessions running now / at most
 
-    async def session(self, index, trace, rng):
+    async def session(self, index, trace, rng, slot=None, scheduled_at=None):
         tags = {"session": index, "session_id": trace["session_id"]}
+        self.live += 1
+        self.max_live = max(self.max_live, self.live)
         # where the session's turns run (and its KV is)
         first = turn_context(trace["turns"][0]) if trace["turns"] else 0
         instance = self.router.start_session(index, peak_context(trace), first)
         plans, waiting = self.router.last_plans, self.router.last_waiting   # tput_opt: the decision's estimates
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
-                          peak_context_tokens=peak_context(trace), instance=instance, **tags)
+                          peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live,
+                          **({"slot": slot, "scheduled_at": round(scheduled_at, 3)} if slot is not None else {}),
+                          **tags)
         context, turn = Context(rng, self.shared_prefix), 0
         try:
             for turn, t in enumerate(trace["turns"]):
@@ -353,6 +401,7 @@ class Replayer:
             self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
             raise
         finally:
+            self.live -= 1
             self.router.end_session(index, instance)
 
     async def agent(self, calls, context, rng, instance, moved_from, tags):
@@ -553,16 +602,16 @@ async def main(args):
         rng = random.Random(args.seed)
         order = list(traces)
         rng.shuffle(order)          # each session at most once
+        if args.token_scale != 1:
+            order = [scale_trace(trace, args.token_scale) for trace in order]
+        schedule = start_times(order, args.mean_interarrival, rng, args.slots, max_model_len)
         tasks, exhausted = [], False
         try:
             async with asyncio.timeout(args.duration):
-                for i, trace in enumerate(order):
-                    if args.token_scale != 1:
-                        trace = scale_trace(trace, args.token_scale)
+                for i, (trace, (at, slot)) in enumerate(zip(order, schedule)):
+                    await asyncio.sleep(max(0.0, start + at - time.time()))
                     session_rng = random.Random(f"{args.seed}-{i}")
-                    tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng)))
-                    if i < len(order) - 1:
-                        await asyncio.sleep(rng.expovariate(1 / args.mean_interarrival))
+                    tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng, slot, at)))
                 exhausted = True
                 replayer.events.write(event="sessions_exhausted", time=time.time(), sessions_started=len(tasks))
                 print(f"ran out of sessions: all {len(order)} sessions of the trace have started "
@@ -587,6 +636,8 @@ async def main(args):
                  else f"time limit of {args.duration:.0f}s reached; {cut} sessions still running were cut"))
         print(f"started {len(tasks)} of {len(order)} sessions ({len(errors)} failed)"
               + ("; the trace ran out of sessions before the time limit" if exhausted else ""))
+        print(f"at most {replayer.max_live} sessions were live at once"
+              + (f" ({args.slots} slots)" if args.slots else ""))
 
 
 if __name__ == "__main__":
@@ -596,7 +647,10 @@ if __name__ == "__main__":
     p.add_argument("--trace", required=True, help="traces.jsonl from traces/prepare_trace.py")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mean-interarrival", type=float, required=True,
-                   help="mean seconds between session starts (Poisson process)")
+                   help="mean seconds between session starts (Poisson process; with --slots, only for the first N)")
+    p.add_argument("--slots", type=int, default=None,
+                   help="start N sessions as a Poisson process, then a new session each time one of them would "
+                        "have ended if its LLM calls took no time (see start_times)")
     p.add_argument("--duration", type=float, required=True,
                    help="replay time limit in seconds (the run ends earlier if every session has finished)")
     p.add_argument("--seed", type=int, default=0)
@@ -624,6 +678,8 @@ if __name__ == "__main__":
                    help="the shared KV pool's index, read for migration_end times "
                         "(default: /dev/shm/$KV_POOL_NAME.db, KV_POOL_NAME defaults to kvpool)")
     args = p.parse_args()
+    if args.slots is not None and args.slots < 1:
+        p.error("--slots must be at least 1")
     if args.policy == "adversarial" and len(args.url) != 2:
         p.error("--policy adversarial needs exactly 2 instances (--url twice)")
     if args.policy == "tput_opt" and len(args.decode_profile) not in (1, len(args.url)):

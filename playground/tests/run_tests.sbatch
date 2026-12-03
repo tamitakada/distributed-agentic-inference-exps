@@ -64,7 +64,7 @@ for t in $TESTS; do
     fi
     case $t in
         unit)     run unit apptainer exec "$SIF" python3 tests/test_kv_pool_unit.py ;;
-        routing)  run routing apptainer exec "$SIF" python3 tests/test_replay_routing.py ;;
+        routing)  run routing bash -c 'apptainer exec "$0" python3 tests/test_replay_routing.py && apptainer exec "$0" python3 tests/test_slots.py' "$SIF" ;;
         tput)     run tput bash -c 'apptainer exec "$0" python3 tests/test_tput_opt.py && apptainer exec "$0" python3 tests/test_profile_decode.py' "$SIF" ;;
         pool)     run pool env KV_POOL_BYTES="$POOL_BYTES" ./tests/test_kv_pool.sh "${UUIDS[0]}" "$PORT_A" ;;
         share)    run share env KV_POOL_BYTES="$POOL_BYTES" ./tests/test_kv_share.sh "${TWO[@]}" ;;
