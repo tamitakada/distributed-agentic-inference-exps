@@ -19,7 +19,7 @@ actually received:
     ones on instance 1, never moves them (default threshold: the median peak context over the sessions, so
     half of them are large), and refuses a single instance
   - tput_opt: every turn's instance follows the rule applied to the estimates it recorded (highest total,
-    ties within 1% to the most even plan, then staying put); it refuses to run without a decode profile
+    ties within 1% to the most even plan, then the smaller backlog, then staying put); it refuses to run without a decode profile
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -175,7 +175,8 @@ def check_tput_opt(events):
         plans = e["tput_plans"]
         totals = [sum(p) for p in plans]
         tied = [i for i, t in enumerate(totals) if t >= max(totals) * 0.99]
-        expected = min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), i != home.get(e["session"]), i))
+        waiting = e["tput_waiting_tokens"]
+        expected = min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), waiting[i], i != home.get(e["session"]), i))
         if e["instance"] != expected or len(plans) != 2 or any(len(p) != 2 for p in plans):
             wrong.append(e)
         home[e["session"]] = e["instance"]

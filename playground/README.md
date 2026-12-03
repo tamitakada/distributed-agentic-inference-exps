@@ -240,9 +240,12 @@ prompt plus the tokens generated so far). Each decode step makes one token per r
 `B / T(C)` tokens/s with `B` sequences; sequences beyond the KV cache capacity `c_max` wait (first come, first
 served) and add nothing. For a new turn with context `c`, plan `i` adds a sequence of `c` tokens to instance
 `i`; the plan with the highest total wins, plans within 1% of the best count as tied and then the one whose
-instances' throughputs are most even wins (5 + 5 over 7 + 3), then staying on the session's instance. The
-cost of moving is not considered. Each `turn_start` records `tput_plans`: the estimated tokens/s of every
-instance under each plan (plan `i` = the turn runs on instance `i`).
+instances' throughputs are most even wins (5 + 5 over 7 + 3), then the one whose instance has the least
+context waiting (calls in progress that do not fit in its KV cache, the new turn included), then staying on
+the session's instance. The backlog rule matters once every cache is full: then no plan gains anything, and
+without it all new sessions would go to the same instance. The cost of moving is not considered. Each
+`turn_start` records `tput_plans`, the estimated tokens/s of every instance under each plan (plan `i` = the
+turn runs on instance `i`), and `tput_waiting_tokens`, the context waiting at instance `i` under plan `i`.
 
 `c_max`, `t_min` and `t_max` come from an offline profile of an instance like the ones in the experiment
 (same model, GPU/slice and vLLM settings). Start it with launch_vllm.sh, then:

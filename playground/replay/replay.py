@@ -39,7 +39,8 @@ starts from.
                 throughput if the turn ran there (its calls in progress, plus the turn as a new
                 sequence with its context; see decode_throughput) and pick the plan with the highest
                 total; plans within 1% of the best are tied, and then the one whose instances'
-                throughputs are most even wins, then staying put. A call's context is its prompt plus
+                throughputs are most even wins, then the one whose instance has the least context
+                waiting (calls that do not fit in its KV cache), then staying put. A call's context is its prompt plus
                 the tokens generated so far. Move cost is not considered. Needs --decode-profile
                 (from replay/profile_decode.py, run offline against an instance like the real ones).
 A turn on another instance than the session's previous turn "moves" the session. Its KV is then
@@ -53,7 +54,8 @@ Outputs in --out-dir:
                  latency breakdown, token counts, prefix-cache hits
   events.jsonl   per session: session_start (instance, peak_context_tokens) / turn_start (instance,
                  context_tokens; moved_from on a move; tput_opt: tput_plans, the estimated tok/s of
-                 every instance under each plan, plan i = the turn runs on instance i) /
+                 every instance under each plan, plan i = the turn runs on instance i, and
+                 tput_waiting_tokens, the context waiting at instance i under plan i) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
                  session_clipped / session_cut; per run: sessions_exhausted / run_end
 
@@ -147,6 +149,7 @@ class Router:
         self.active = [{} for _ in range(num_instances)]    # calls in progress: request id -> context tokens
         self.started = 0                                    # sessions started so far (for round robin)
         self.last_plans = None                              # tput_opt: estimated tok/s of each plan
+        self.last_waiting = None                            # tput_opt: waiting context of each plan's target
 
     @property
     def in_flight(self):
@@ -210,16 +213,36 @@ class Router:
     def best_throughput(self, home, context):
         """The instance whose plan "the new turn runs here" gives the highest total estimated decode
         throughput; plans within TIE of the best are tied, then the one whose instances' throughputs
-        are most even wins, then staying on `home`, then the lowest index."""
-        plans = []
+        are most even wins, then the one whose target has the least context waiting (calls in progress
+        that do not fit in its KV cache, the new turn included), then staying on `home`, then the
+        lowest index. (The backlog tie-break matters once caches are full: then no plan gains anything,
+        and without it every new session would go to the same instance.)"""
+        plans, waiting = [], []
         for target in range(len(self.active)):
             plans.append([decode_throughput(self.profiles[i],
                                             list(self.active[i].values()) + ([context] if i == target else []))
                           for i in range(len(self.active))])
+            waiting.append(waiting_context(self.profiles[target], list(self.active[target].values()) + [context]))
         totals = [sum(plan) for plan in plans]
         tied = [i for i, total in enumerate(totals) if total >= max(totals) * (1 - TIE)]
-        self.last_plans = plans
-        return min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), i != home, i))
+        self.last_plans, self.last_waiting = plans, waiting
+        return min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), waiting[i], i != home, i))
+
+
+def running(profile, contexts):
+    """The calls in progress (contexts in tokens, oldest first) that fit in the KV cache, first come,
+    first served: the rest wait. Returns (how many run, their context tokens)."""
+    batch = context_sum = 0
+    for c in contexts:
+        if context_sum + c > profile["c_max"]:
+            break
+        batch, context_sum = batch + 1, context_sum + c
+    return batch, context_sum
+
+
+def waiting_context(profile, contexts):
+    """Context tokens of the calls in progress that wait because they do not fit in the KV cache."""
+    return sum(contexts) - running(profile, contexts)[1]
 
 
 def decode_throughput(profile, contexts):
@@ -227,11 +250,7 @@ def decode_throughput(profile, contexts):
     tokens, oldest first). Each step makes one token per sequence and takes
     T(C) = t_min + (t_max - t_min) * C / c_max for C context tokens in the batch (from
     replay/profile_decode.py). Sequences that do not fit in c_max wait (first come, first served)."""
-    batch = context_sum = 0
-    for c in contexts:
-        if context_sum + c > profile["c_max"]:
-            break
-        batch, context_sum = batch + 1, context_sum + c
+    batch, context_sum = running(profile, contexts)
     if batch == 0:
         return 0.0
     step = profile["t_min_s"] + (profile["t_max_s"] - profile["t_min_s"]) * context_sum / profile["c_max"]
@@ -282,7 +301,7 @@ class Replayer:
         # where the session's turns run (and its KV is)
         first = turn_context(trace["turns"][0]) if trace["turns"] else 0
         instance = self.router.start_session(index, peak_context(trace), first)
-        plans = self.router.last_plans   # tput_opt: the estimates behind the decision (per turn)
+        plans, waiting = self.router.last_plans, self.router.last_waiting   # tput_opt: the decision's estimates
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
                           peak_context_tokens=peak_context(trace), instance=instance, **tags)
         context, turn = Context(rng, self.shared_prefix), 0
@@ -298,12 +317,13 @@ class Replayer:
                     plans = None
                     if t["calls"]:   # (a turn without LLM calls has nothing to place)
                         instance = self.router.next_turn(index, previous, turn_context(t))
-                        plans = self.router.last_plans
+                        plans, waiting = self.router.last_plans, self.router.last_waiting
                 moved_from = previous if instance != previous else None
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
                                   context_tokens=turn_context(t),
-                                  **({"tput_plans": [[round(x, 3) for x in plan] for plan in plans]}
+                                  **({"tput_plans": [[round(x, 3) for x in plan] for plan in plans],
+                                      "tput_waiting_tokens": waiting}
                                      if self.router.policy == "tput_opt" and plans else {}),
                                   **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
                 llm_calls = await self.agent(t["calls"], context, rng, instance, moved_from,
