@@ -15,11 +15,11 @@ FLAT = {"c_max": 100_000, "t_min_s": 0.050, "t_max_s": 0.050}   # context does n
 
 
 def router(*active, profiles=None):
-    """A tput_opt router whose instances have calls in progress with these contexts (oldest first)."""
+    """A tput_opt router whose instances have sessions in a turn with these contexts (oldest first)."""
     r = Router(len(active), "tput_opt", profiles=profiles or [PROFILE] * len(active))
     for i, contexts in enumerate(active):
         for k, c in enumerate(contexts):
-            r.call_started(i, f"r{i}-{k}", c)
+            r.turn_started(f"r{i}-{k}", i, c)
     return r
 
 
@@ -106,19 +106,56 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(len(r.last_plans), 4)
         self.assertTrue(all(len(plan) == 4 for plan in r.last_plans))
 
-    def test_context_grows_as_tokens_stream(self):
-        r = router([95_000], [])
-        r.call_progress(0, "r0-0", 4_000)                                  # 99,000: still fits
-        self.assertEqual(r.active[0], {"r0-0": 99_000})
-        self.assertAlmostEqual(decode_throughput(PROFILE, list(r.active[0].values())), 1 / (0.040 + 0.020 * 0.99))
-        r.call_finished(0, "r0-0")
+    def test_context_follows_the_calls_of_a_turn(self):
+        r = router([], [])
+        r.turn_started("s", 0, 90_000)                                     # the turn's first prompt
+        r.call_started(0, "s", 90_000)
+        r.call_progress(0, "s", 4_000)                                     # tokens stream in
+        self.assertEqual(r.active[0], {"s": 94_000})
+        self.assertAlmostEqual(decode_throughput(PROFILE, list(r.active[0].values())), 1 / (0.040 + 0.020 * 0.94))
+        r.call_finished(0, "s")
+        self.assertEqual(r.in_flight, [0, 0])                              # no call in progress...
+        self.assertEqual(r.active[0], {"s": 94_000})                       # ...but still in its turn (tools)
+        r.call_started(0, "s", 96_000)                                     # next call: prompt includes tool output
+        self.assertEqual(r.active[0], {"s": 96_000})
+        r.call_finished(0, "s")
+        r.turn_ended("s", 0)
+        self.assertEqual(r.active[0], {})
+
+    def test_a_session_waiting_on_tools_still_counts(self):
+        r = Router(2, "tput_opt", profiles=[PROFILE, PROFILE])
+        r.turn_started("busy", 0, 50_000)                                  # in a turn, no call running right now
         self.assertEqual(r.in_flight, [0, 0])
+        self.assertEqual(r.best_throughput(home=0, context=30_000), 1)    # so instance 1 is the idle one
+        self.assertGreater(r.last_plans[1][0], 0)
+
+    def test_order_of_sessions_is_by_turn_start(self):
+        r = router([], [])
+        r.turn_started("old", 0, 60_000)
+        r.turn_started("new", 0, 50_000)
+        r.call_started(0, "old", 61_000)                                   # a later call keeps its place
+        self.assertEqual(list(r.active[0]), ["old", "new"])                # (oldest first: who waits if full)
+
+    def test_a_session_ending_mid_turn_is_forgotten(self):
+        r = router([], [])
+        first = r.start_session(3, peak_context=10_000, context=10_000)
+        r.turn_started(3, first, 10_000)
+        r.end_session(3, first)                                            # cut by the time limit
+        self.assertEqual(r.active, [{}, {}])
+
+    def test_least_loaded_still_counts_calls_not_sessions(self):
+        r = Router(2, "least_loaded")
+        r.turn_started("a", 0, 1_000)                                      # in a turn but waiting on tools
+        r.turn_started("b", 1, 1_000)
+        r.call_started(1, "b", 1_000)                                      # b's call is running
+        self.assertEqual(r.in_flight, [0, 1])
+        self.assertEqual(r.choose(home=1, context=1_000), 0)
 
     def test_sessions_are_tracked_per_instance(self):
         r = router([], [])
         first = r.start_session(7, peak_context=50_000, context=20_000)
         self.assertEqual(r.assigned[first], {7})
-        r.call_started(first, "x", 20_000)
+        r.turn_started("x", first, 20_000)
         moved = r.next_turn(7, first, 20_000)                              # the other instance is idle: move
         self.assertNotEqual(moved, first)
         self.assertEqual((r.assigned[first], r.assigned[moved]), (set(), {7}))

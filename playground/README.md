@@ -27,6 +27,7 @@ tests/
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
   test_kv_capacity.sh/.py  end-to-end, each instance's own room in the pool (static split)
+  test_kv_unlimited.sh/.py end-to-end, the unlimited index-only pool (KV_POOL_BYTES=unlimited)
   run_tests.sbatch         all of the above as one Slurm batch job: sbatch tests/run_tests.sbatch
 data/                 inputs: SWE-chat parquet files, traces.jsonl, openhands_system_prompt.txt
 logs/                 created by launch_vllm.sh: vLLM logs, PID and device files
@@ -144,6 +145,19 @@ an instance restarted on a kept pool must keep its `KV_POOL_BYTES` (or use anoth
 `kv_pool.db` has the per-site `holdings`, every `transfers` and every `evictions` (which site dropped which
 chunk, when).
 
+**Unlimited pool (`KV_POOL_BYTES=unlimited`, every instance).** An index-only pool that emulates
+infinite room: it keeps the full bookkeeping (which site holds which chunk, the emulated transfers and
+their timing, hits, misses, waits) but no KV bytes, so nothing is ever evicted and it needs no host
+memory. A load from the pool fills the GPU blocks with zeros instead of the real KV, at the same moment
+the real copy would have finished. So hit rates, transfers, waits, TTFT and throughput are as with an
+infinitely large pool, but the tokens generated after a pool load are not the real ones (the client
+only uses token counts, so the replay is unaffected; the output text is meaningless). The GPU and CPU
+tiers are untouched: they hold and serve real KV as before, and `KV_CPU_BYTES` must still be set (each
+load is staged through it). Every instance on the pool must be unlimited (mixing is refused), and
+`KV_POOL_VERIFY=1` is refused (there are no bytes to check). Test:
+
+    KV_CPU_BYTES=$((4 * 2**30)) MODEL=Qwen/Qwen3-4B ./tests/test_kv_unlimited.sh <UUID_A> 8100 <UUID_B> 8101
+
 Test of the split (busy A floods its room while quiet B holds a prompt; A must never take B's room, and B's
 prompt must still be served from B's copy). Keep `KV_POOL_BYTES` small here, a few prompts' worth:
 
@@ -234,8 +248,11 @@ length of its first call (`context_tokens` in `turn_start`): the session state t
     --policy tput_opt       every turn (the first too) goes where the estimated total decode throughput of all
                             instances is highest (details below); needs --decode-profile.
 
-tput_opt estimates an instance's decode throughput from its calls in progress (each one's context is its
-prompt plus the tokens generated so far). Each decode step makes one token per running sequence and takes
+tput_opt estimates an instance's decode throughput from its sessions that are in a turn: from the turn's
+start until its last call and tool time are done, so also while they wait on tool calls (they will decode
+again soon); sessions between turns (think time) do not count. A session's context is its prompt plus the
+tokens generated so far while a call runs, and its latest context (last prompt + output) while it waits on
+tools. Each decode step makes one token per running sequence and takes
 `T(C) = t_min + (t_max - t_min) * C / c_max` for `C` context tokens in the batch, so the instance makes
 `B / T(C)` tokens/s with `B` sequences; sequences beyond the KV cache capacity `c_max` wait (first come, first
 served) and add nothing. For a new turn with context `c`, plan `i` adds a sequence of `c` tokens to instance

@@ -18,6 +18,14 @@ sites is kept once in the data file (the copies would be identical) but counts a
 holding it; its slot is freed when the last site drops it. Since every slot in use is held by at
 least one site, the slots never run out before a site's capacity does.
 
+Unlimited, index-only pools. A pool created with "stores_data": False in its layout keeps no chunk
+bytes at all, only this index: sites join with unlimited room (register_site(site, None)), nothing is
+ever evicted, chunks get no slot, and the data file stays empty. Everything else (holdings, the
+emulated network, waits, loads) works as usual, so lookups, hits, transfers and their timing are the
+same as with a pool big enough never to evict; what a load returns is up to the reader (the vLLM tier
+fills it with zeros). Meant for replays whose KV values do not matter (random tokens, fixed output
+lengths) and that should not be limited by host memory.
+
 Chunks. A chunk is reserved when a site starts storing it (`reserved_at`: the moment vLLM hands it
 over) and becomes `ready` once its bytes are fully written (`stored_at`). Only ready chunks can be
 loaded. A site cannot evict a holding it is reading (`pins` > 0) or a chunk it is still writing.
@@ -59,14 +67,15 @@ CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS free_slots (slot INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS chunks (
     key       BLOB PRIMARY KEY,
-    slot      INTEGER NOT NULL UNIQUE,
+    slot      INTEGER UNIQUE,             -- NULL in an index-only pool
     owner     TEXT NOT NULL,              -- site that stored the chunk first
     ready     INTEGER NOT NULL DEFAULT 0, -- 1 once the slot holds the complete chunk
     checksum  INTEGER,                    -- CRC32 of the chunk, if the writer recorded one
     reserved_at REAL NOT NULL,            -- when the owner started storing it (vLLM handed it over)
     stored_at REAL                        -- when it became ready
 );
-CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL, capacity INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL,
+                                  capacity INTEGER,                   -- in chunks (NULL: unlimited)
                                   held INTEGER NOT NULL DEFAULT 0);   -- chunks it holds (= its rows in holdings)
 CREATE TABLE IF NOT EXISTS holdings (    -- which site holds which chunk (counts against that site's capacity)
     key BLOB, site TEXT,
@@ -93,7 +102,7 @@ CREATE TABLE IF NOT EXISTS loads (       -- per load from the pool (vLLM may spl
     copy_started_at REAL, copied_at REAL, -- the copy pool -> CPU tier ran (NULL: nothing to copy)
     reported_at REAL);                   -- the tier told vLLM it was done (vLLM then copies CPU -> GPU)
 """
-POOL_FORMAT = 7   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 8   # bump when SCHEMA changes, so an old pool is rejected instead of misread
 MODES = ("instant", "continuous", "on_demand")
 
 
@@ -171,14 +180,19 @@ class KVPool:
 
         self.layout, self.network = layout, network
         self.slot_bytes = layout["slot_bytes"]
+        self.stores_data = layout.get("stores_data", True)   # False: an unlimited, index-only pool
         self._map()
 
     # ---- sites ----
 
     def register_site(self, site, capacity_bytes):
-        """Join the pool with room for capacity_bytes of chunks at this site (its own host memory).
-        Registering an existing site again is fine with the same capacity. Returns the capacity in chunks."""
-        capacity = int(capacity_bytes) // self.slot_bytes
+        """Join the pool with room for capacity_bytes of chunks at this site (its own host memory), or
+        unlimited room (capacity_bytes None; only in an index-only pool). Registering an existing site
+        again is fine with the same capacity. Returns the capacity in chunks (None: unlimited)."""
+        if (capacity_bytes is None) == self.stores_data:
+            raise ValueError("an index-only pool needs unlimited room (KV_POOL_BYTES=unlimited) and a pool that "
+                             "stores data needs a size; use the same KV_POOL_BYTES kind for every instance")
+        capacity = None if capacity_bytes is None else int(capacity_bytes) // self.slot_bytes
         with self._transaction() as db:
             row = db.execute("SELECT capacity FROM sites WHERE site = ?", (site,)).fetchone()
             if row is not None:
@@ -186,6 +200,9 @@ class KVPool:
                     raise ValueError(f"site {site!r} is already in the pool with {row[0]} chunks of room, not "
                                      f"{capacity}; use the same size, another site name, or a new pool")
                 return capacity
+            if capacity is None:
+                db.execute("INSERT INTO sites (site, joined_at) VALUES (?, ?)", (site, self.clock()))
+                return None
             if capacity < 1:
                 raise ValueError(f"capacity of {capacity_bytes} B for site {site!r} is smaller than one chunk "
                                  f"({self.slot_bytes} B)")
@@ -206,7 +223,8 @@ class KVPool:
     # ---- chunks (each operation is one transaction; safe across threads and processes) ----
 
     def reserve(self, keys, owner):
-        """Start storing chunks at site `owner`: allocates slots for the keys not yet in the pool,
+        """Start storing chunks at site `owner`: allocates slots for the keys not yet in the pool (slot
+        None in an index-only pool),
         evicting the owner's least-recently-used holdings if it is out of room. Returns {key: slot}
         for the keys reserved; their data must be written, then mark_ready() or release() called.
         Keys already in the pool are not stored again, but `owner` now holds them too (it has just
@@ -223,14 +241,17 @@ class KVPool:
                     continue
                 if not self._make_room(db, owner, now):
                     continue   # owner's room is full of chunks it cannot evict: not stored
-                slot = db.execute("DELETE FROM free_slots WHERE slot = (SELECT MIN(slot) FROM free_slots) "
-                                  "RETURNING slot").fetchone()
-                if slot is None:   # impossible while every used slot is held by a site within its capacity
-                    raise RuntimeError("KV pool has no free slot although the site has room; see check()")
+                slot = None   # (an index-only pool stores no bytes)
+                if self.stores_data:
+                    row = db.execute("DELETE FROM free_slots WHERE slot = (SELECT MIN(slot) FROM free_slots) "
+                                     "RETURNING slot").fetchone()
+                    if row is None:   # impossible while every used slot is held by a site within its capacity
+                        raise RuntimeError("KV pool has no free slot although the site has room; see check()")
+                    slot = row[0]
                 db.execute("INSERT INTO chunks (key, slot, owner, reserved_at) VALUES (?, ?, ?, ?)",
-                           (key, slot[0], owner, now))
+                           (key, slot, owner, now))
                 self._add_holding(db, key, owner, now, now)
-                reserved[key] = slot[0]
+                reserved[key] = slot
                 if self.network["mode"] == "continuous":
                     for site in sites:
                         self._send(db, key, site, "stream", now)
@@ -313,6 +334,10 @@ class KVPool:
         problems += [f"site {s} counts {held} holdings but has {n}" for s, held, n in q(
             "SELECT s.site, s.held, (SELECT COUNT(*) FROM holdings h WHERE h.site = s.site) FROM sites s "
             "WHERE s.held != (SELECT COUNT(*) FROM holdings h WHERE h.site = s.site)")]
+        if not self.stores_data:
+            if q("SELECT 1 FROM chunks WHERE slot IS NOT NULL") or q("SELECT 1 FROM sites WHERE capacity IS NOT NULL"):
+                problems.append("index-only pool with a slot or a limited site")
+            return problems
         used = [s for (s,) in q("SELECT slot FROM chunks")] + [s for (s,) in q("SELECT slot FROM free_slots")]
         if sorted(used) != list(range(num_slots)):
             problems.append(f"slots in use + free slots != the {num_slots} slots of the pool")
@@ -417,7 +442,7 @@ class KVPool:
         not reading and not still writing itself (a copy it is receiving can go). Returns False if
         there is no such holding."""
         held, capacity = db.execute("SELECT held, capacity FROM sites WHERE site = ?", (site,)).fetchone()
-        if held < capacity:   # (a running count: counting the holdings would get slow as the pool grows)
+        if capacity is None or held < capacity:   # (a running count: counting the holdings would get slow as the pool grows)
             return True
         victim = db.execute("SELECT h.key FROM holdings h JOIN chunks c ON c.key = h.key "
                             "WHERE h.site = ? AND h.pins = 0 AND (c.ready = 1 OR c.owner != h.site) "
@@ -440,7 +465,7 @@ class KVPool:
             db.execute("UPDATE sites SET held = held - 1 WHERE site = ?", (site,))
         if not db.execute("SELECT 1 FROM holdings WHERE key = ?", (key,)).fetchone():
             slot = db.execute("DELETE FROM chunks WHERE key = ? RETURNING slot", (key,)).fetchone()
-            if slot is not None:
+            if slot is not None and slot[0] is not None:
                 db.execute("INSERT INTO free_slots VALUES (?)", slot)
 
     def close(self):
@@ -526,7 +551,7 @@ if __name__ == "__main__":
     stats = pool.stats()
     print(f"pool {sys.argv[2]!r}: {stats['ready_chunks']} chunks, {checked} with checksums, {len(bad)} corrupted")
     for site, s in stats["sites"].items():
-        print(f"  site {site}: holds {s['held_chunks']} of {s['capacity_chunks']} chunks")
+        print(f"  site {site}: holds {s['held_chunks']} of {s['capacity_chunks'] or 'unlimited'} chunks")
     for problem in problems:
         print(f"  INCONSISTENT: {problem}")
     sys.exit(1 if bad or problems else 0)

@@ -38,7 +38,7 @@ def plot_timeline(events: pd.DataFrame):
                          mig_end["time"] - turn["time"],
                          left=turn["time"],
                          height=0.5,
-                         color=colors[i],
+                         color=colors[i % len(colors)],
                          alpha=0.5)
             
             if not turn_end.empty:
@@ -46,7 +46,7 @@ def plot_timeline(events: pd.DataFrame):
                          turn_end["time"] - exec_start,
                          left=exec_start,
                          height=0.5,
-                         color=colors[i])
+                         color=colors[i % len(colors)])
                          
             else:
                 session_end = turn_events[turn_events["event"]=="session_cut"]
@@ -54,7 +54,7 @@ def plot_timeline(events: pd.DataFrame):
                          session_end["time"] - exec_start,
                          left=exec_start,
                          height=0.5,
-                         color=colors[i])
+                         color=colors[i % len(colors)])
                          
             prev_inst = turn["instance"]
         

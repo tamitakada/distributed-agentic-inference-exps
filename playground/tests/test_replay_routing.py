@@ -182,6 +182,23 @@ def check_tput_opt(events):
         home[e["session"]] = e["instance"]
     check(not wrong, f"tput_opt: all {len(starts)} turns (first turns too) went where the rule says, given the recorded "
                      f"estimates" + (f": {wrong[:2]}" if wrong else ""))
+    # each estimate counts exactly the other sessions in a turn (calls or tool time) on that instance
+    spans = collections.defaultdict(list)   # session -> [(start, end, instance)] of its turns
+    ends = {(e["session"], e["turn"]): e["time"] for e in events if e["event"] == "turn_end"}
+    stop = {e["session"]: e["time"] for e in events if e["event"] in ("session_cut", "session_end")}
+    for e in starts:
+        spans[e["session"]].append((e["time"], ends.get((e["session"], e["turn"]), stop.get(e["session"], 1e20)), e["instance"]))
+    mismatched = []
+    for e in starts:
+        for target, plan in enumerate(e["tput_plans"]):
+            for j, x in enumerate(plan):
+                if j == target:
+                    continue
+                busy_j = any(s != e["session"] and a < e["time"] < b and i == j for s, sp in spans.items() for a, b, i in sp)
+                if (x > 0) != busy_j:
+                    mismatched.append((e["session"], e["turn"], target, j))
+    check(not mismatched, "tput_opt counts every session in a turn (also while it waits on tools), and only those"
+                          + (f": {mismatched[:3]}" if mismatched else ""))
     busy = [e for e in starts if sum(x > 0 for x in e["tput_plans"][e["instance"]]) > 1]
     check(len(busy) > 0, f"some decisions were made while the other instance was busy ({len(busy)})")
     used = {e["instance"] for e in starts}

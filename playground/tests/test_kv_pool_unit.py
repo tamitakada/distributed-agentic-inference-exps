@@ -6,6 +6,7 @@ Time-dependent behavior (link transfers) uses a fake clock, so the expected time
   ChunkTests        storing, writing, pinning, eviction within one site, pool files, checksums
   CapacityTests     the static split between sites: each site's own room, LRU and pins; copies count at
                     every holder; a slot is freed by the last holder; growing the pool as sites join
+  UnlimitedTests    an index-only pool: unlimited room, no evictions, no bytes, same network timing
   ScaleTests        operations stay fast in a large pool (they run on vLLM's scheduler thread)
   NetworkTests      link timing and queueing, the three modes, who sends a chunk
   StressTests       random operations on several sites (and several processes), checking after every
@@ -26,7 +27,7 @@ import uuid
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kvshare"))
-from kv_pool import KVPool, checksum, network_config  # noqa: E402  (needs the path above)
+from kv_pool import SCHEMA, KVPool, checksum, network_config  # noqa: E402  (needs the path above)
 
 SLOT = 1000   # bytes per chunk in these tests
 
@@ -526,6 +527,79 @@ class ScaleTests(PoolTestCase):
         self.assertConsistent(a)
 
 
+class SchemaTests(unittest.TestCase):
+    def test_no_semicolon_inside_schema_comments(self):
+        # the schema is split on ";" to run it in one transaction, so a ";" in a comment breaks it
+        for line in SCHEMA.splitlines():
+            self.assertNotIn(";", line.partition("--")[2], line)
+
+
+class UnlimitedTests(PoolTestCase):
+    """An index-only pool: unlimited room, nothing evicted, no bytes kept; the rest works as usual."""
+
+    def unlimited(self, sites=("A", "B"), network=None, clock=None):
+        pool = KVPool(self.name, {"slot_bytes": SLOT, "model": "m", "stores_data": False}, network)
+        self.handles.append(pool)
+        pool.clock = clock or FakeClock()
+        for site in sites:
+            self.assertIsNone(pool.register_site(site, None))
+        return pool
+
+    def test_chunks_have_no_slot_and_nothing_is_evicted(self):
+        a = self.unlimited(network=network_config("continuous", 1e12, 0.0))
+        for start in range(0, 6_000, 1_000):                         # far beyond any limited pool here
+            for site in "AB":
+                keys = [f"{site}{i}".encode() for i in range(start, start + 1_000)]
+                slots = a.reserve(keys, site)
+                self.assertEqual(set(slots.values()), {None})
+                a.mark_ready(slots)
+        sites = a.stats()["sites"]
+        self.assertEqual({s: (v["held_chunks"], v["capacity_chunks"]) for s, v in sites.items()},
+                         {"A": (12_000, None), "B": (12_000, None)})   # own chunks + the other's replicas
+        self.assertEqual(a._db().execute("SELECT COUNT(*) FROM evictions").fetchone()[0], 0)
+        self.assertEqual(os.path.getsize(a.data_path), 0)
+        self.assertConsistent(a)
+
+    def test_pin_and_release_work_without_slots(self):
+        a = self.unlimited()
+        a.mark_ready(a.reserve([b"k"], "A"))
+        self.assertEqual(a.pin([b"k"], "A"), {b"k": None})
+        a.unpin([b"k"], "A")
+        a.reserve([b"x"], "A")
+        a.release([b"x"])
+        self.assertIsNone(a.availability(b"x", "A"))
+        self.assertConsistent(a)
+
+    def test_network_timing_is_the_same_as_with_a_real_pool(self):
+        def run(pool):
+            pool.mark_ready(pool.reserve([b"k1", b"k2", b"k3"], "A"))
+            return [pool.request_transfer(k, "B", "r") for k in [b"k1", b"k2", b"k3"]]
+        net = network_config("on_demand", 1000, 0.5)
+        index_only = run(self.unlimited(network=net))
+        self.tearDown(); self.setUp()
+        self.assertEqual(index_only, run(self.pool(sites={"A": 10, "B": 10}, network=net)))
+        self.assertEqual(index_only, [1.5, 2.5, 3.5])
+
+    def test_kinds_of_room_cannot_be_mixed(self):
+        a = self.unlimited(sites=["A"])
+        with self.assertRaisesRegex(ValueError, "unlimited"):
+            a.register_site("B", 10 * SLOT)                          # a size on an index-only pool
+        with self.assertRaisesRegex(ValueError, "chunk layout"):
+            self.pool(sites={})                                      # a data pool on the same name
+        self.tearDown(); self.setUp()
+        with self.assertRaisesRegex(ValueError, "unlimited"):
+            self.pool(sites={}).register_site("A", None)             # unlimited room on a data pool
+
+    def test_verify_cli_reports_unlimited_sites(self):
+        import subprocess
+        a = self.unlimited()
+        a.mark_ready(a.reserve([b"k"], "A"))
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kvshare", "kv_pool.py")
+        out = subprocess.run([sys.executable, script, "verify", self.name], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("site A: holds 1 of unlimited chunks", out.stdout)
+
+
 class NetworkTests(PoolTestCase):
     def net(self, mode="on_demand", bandwidth=1000.0, latency=0.5, links=None):
         return network_config(mode, bandwidth, latency, links)
@@ -806,11 +880,13 @@ class TierTests(PoolTestCase):
             tier.shutdown()
         super().tearDown()
 
-    def tier(self, site, mode="on_demand", bandwidth=SLOT, latency=0.5, chunks=8, pool_chunks=20, **kwargs):
+    def tier(self, site, mode="on_demand", bandwidth=SLOT, latency=0.5, chunks=8, pool_chunks=20, pool_bytes=None,
+             **kwargs):
         """A tier for `site` whose CPU tier holds `chunks` random chunks and whose room in the pool is
-        `pool_chunks` (1 s per chunk on the link)."""
+        `pool_chunks` (1 s per chunk on the link), or pool_bytes ("unlimited": an index-only pool)."""
         primary = np.random.default_rng(len(self.tiers)).integers(-128, 127, (chunks, SLOT), dtype=np.int8)
-        tier = self.Tier(fake_spec(site), memoryview(primary), "SharedPoolTier", pool_bytes=pool_chunks * SLOT,
+        tier = self.Tier(fake_spec(site), memoryview(primary), "SharedPoolTier",
+                         pool_bytes=pool_bytes or pool_chunks * SLOT,
                          pool_name=self.name, site=site, transfer_mode=mode, link_bandwidth=bandwidth,
                          link_latency=latency, **kwargs)
         tier.pool.clock = self.clock
@@ -1092,6 +1168,41 @@ class TierTests(PoolTestCase):
         b.on_request_finished(self.ReqContext(req_id="m"))
         until, chunks = a.pool._db().execute("SELECT wait_until, chunks FROM waits").fetchone()
         self.assertEqual((until, chunks), (104.0, 2))                   # k2 was written at 104, after arriving
+
+    # ---- unlimited, index-only pool ----
+
+    def test_unlimited_pool_loads_zeros_with_the_same_timing(self):
+        a = self.tier("A", pool_bytes="unlimited")
+        b = self.tier("B", pool_bytes="unlimited")
+        self.store(a, [b"k1", b"k2"], [1, 2])                      # nothing copied: index only
+        self.assertEqual([self.lookup(b, k, req="m") for k in [b"k1", b"k2"]], [self.R.RETRY] * 2)
+        self.assertEqual([r[6] for r in self.transfers(a.pool)], [101.5, 102.5])   # as with a real pool
+        self.clock.t = 102.5
+        self.assertEqual([self.lookup(b, k, req="m") for k in [b"k1", b"k2"]], [self.R.HIT] * 2)
+        self.assertTrue((b.cpu[3:5] != 0).any())                     # (random before the load)
+        self.assertTrue(self.load(b, [b"k1", b"k2"], [3, 4])[0].success)
+        self.assertTrue((b.cpu[3:5] == 0).all())                     # the loaded chunks are zeros
+        self.assertEqual(os.path.getsize(a.pool.data_path), 0)
+        self.assertEqual(a.pool.check(), [])
+
+    def test_unlimited_pool_never_evicts(self):
+        a = self.tier("A", mode="continuous", chunks=40, pool_bytes="unlimited")
+        b = self.tier("B", mode="continuous", pool_bytes="unlimited")
+        for start in range(0, 40, 10):                               # every chunk is also replicated to B
+            self.store(a, [f"k{i}".encode() for i in range(start, start + 10)], list(range(start, start + 10)))
+        self.assertEqual({s: v["held_chunks"] for s, v in a.pool.stats()["sites"].items()}, {"A": 40, "B": 40})
+        self.assertEqual(a.pool._db().execute("SELECT COUNT(*) FROM evictions").fetchone()[0], 0)
+        self.clock.t = 200.0
+        self.assertEqual(self.lookup(b, b"k0"), self.R.HIT)          # the oldest replica is still there
+
+    def test_unlimited_pool_has_no_checksums(self):
+        with self.assertRaisesRegex(ValueError, "verify_checksums"):
+            self.tier("A", pool_bytes="unlimited", verify_checksums=True)
+
+    def test_unlimited_and_limited_instances_cannot_share_a_pool(self):
+        self.tier("A", pool_bytes="unlimited")
+        with self.assertRaisesRegex(ValueError, "chunk layout"):
+            self.tier("B")                                           # a limited instance on an index-only pool
 
     def test_instances_with_different_network_settings_are_rejected(self):
         self.tier("A", bandwidth=SLOT)

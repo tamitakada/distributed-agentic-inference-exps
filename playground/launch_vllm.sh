@@ -13,9 +13,12 @@
 #   VLLM_ARGS      extra flags passed to `vllm serve`, e.g. "--max-num-seqs 16 --enforce-eager"
 #
 # Shared KV pool (optional; enabled when KV_POOL_BYTES is set). See kvshare/kv_pool.py and kvshare/shared_pool_tier.py.
-#   KV_POOL_BYTES  this instance's room in the shared pool, in bytes: its own share, which no other instance
+#   KV_POOL_BYTES  this instance's room in the shared pool, in bytes (or "unlimited", see below): its own share, which no other instance
 #                  can use (as if each site had its own host memory). May differ per instance; the pool
 #                  file in /dev/shm grows to the sum of the instances' values.
+#                  "unlimited" (all instances alike): an index-only pool that never evicts and keeps no
+#                  KV bytes; loads from it return zeros. Hit rates, transfers and timing stay real; for
+#                  replays, whose KV values are never read. Uses no /dev/shm space for data.
 #   KV_CPU_BYTES   size of this instance's own CPU tier in bytes (required with KV_POOL_BYTES)
 #   KV_POOL_NAME   pool name; instances with the same name share the pool   (default: kvpool)
 #   KV_SITE        this instance's name in the pool                         (default: instance-<PORT>)
@@ -46,6 +49,8 @@ fi
 
 if [ -n "${KV_POOL_BYTES:-}" ]; then
     LINKS_JSON=${KV_LINKS:-"{}"}
+    POOL_BYTES_JSON=$KV_POOL_BYTES
+    [ "$KV_POOL_BYTES" = unlimited ] && POOL_BYTES_JSON='"unlimited"'   # index-only pool: no room limit, no bytes kept
     : "${KV_CPU_BYTES:?set KV_CPU_BYTES (bytes for the own CPU tier of this instance) when using KV_POOL_BYTES}"
     EXTRA_ARGS+=(--kv-transfer-config "$(cat << JSON
 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both",
@@ -54,7 +59,7 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
    "cpu_bytes_to_use": $KV_CPU_BYTES,
    "offload_prompt_only": false,
    "secondary_tiers": [{"type": "SharedPoolTier", "module_path": "shared_pool_tier",
-                        "pool_name": "${KV_POOL_NAME:-kvpool}", "pool_bytes": $KV_POOL_BYTES,
+                        "pool_name": "${KV_POOL_NAME:-kvpool}", "pool_bytes": $POOL_BYTES_JSON,
                         "site": "${KV_SITE:-instance-$PORT}",
                         "verify_checksums": $([ "${KV_POOL_VERIFY:-0}" = 1 ] && echo true || echo false),
                         "transfer_mode": "${KV_TRANSFER_MODE:-instant}",

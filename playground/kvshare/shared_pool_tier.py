@@ -34,7 +34,11 @@ Config (one entry of "secondary_tiers" in kv_connector_extra_config):
      "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...},
      "store_timeout": 30}
 pool_bytes is this site's room in the pool (required); sites may have different sizes, and the pool
-holds their sum. site defaults to vLLM's engine id.
+holds their sum. pool_bytes "unlimited" (on every instance) makes an index-only pool instead: unlimited
+room, nothing evicted, no KV bytes kept. Stores then copy nothing, and loads fill the chunks with zeros:
+the KV values are fake, but which chunks hit, when they arrive and every transfer are as with a pool
+that never evicts (meant for replays, which never read the values; no checksums). site defaults to
+vLLM's engine id.
 All instances sharing a pool must use the same network settings.
 verify_checksums records a CRC32 of every stored chunk and checks it on every load; a chunk that
 fails is logged as an error and not loaded (vLLM recomputes it). Costs CPU time; meant for testing.
@@ -85,8 +89,12 @@ class SharedPoolTier(SecondaryTierManager):
         network = network_config(transfer_mode, link_bandwidth, link_latency, links)
         if pool_bytes is None:
             raise ValueError("SharedPoolTier needs pool_bytes: this site's room in the shared pool")
-        self.pool = KVPool(pool_name, chunk_layout(offloading_spec, self.block_size_bytes), network)
-        self.pool.register_site(self.site, pool_bytes)
+        unlimited = pool_bytes == "unlimited"
+        if unlimited and verify_checksums:
+            raise ValueError("an unlimited (index-only) pool keeps no bytes to checksum; turn off verify_checksums")
+        layout = {**chunk_layout(offloading_spec, self.block_size_bytes), "stores_data": not unlimited}
+        self.pool = KVPool(pool_name, layout, network)
+        self.pool.register_site(self.site, None if unlimited else pool_bytes)
         self.mode = network["mode"]
         self.verify_checksums = bool(verify_checksums)
         self.store_timeout = float(store_timeout)
@@ -206,6 +214,8 @@ class SharedPoolTier(SecondaryTierManager):
         try:
             checksums = {}
             for key, slot in slot_of.items():
+                if slot is None:   # index-only pool: nothing to copy
+                    continue
                 source = self.primary[chunk_of[key]]
                 self.pool.slot(slot)[:] = source
                 if self.verify_checksums:
@@ -229,7 +239,7 @@ class SharedPoolTier(SecondaryTierManager):
                     logger.error("KV pool checksum mismatch for chunk %s in slot %d; not loading it",
                                  key.hex(), slot)
                     continue
-                self.primary[chunk_of[key]] = self.pool.slot(slot)
+                self.primary[chunk_of[key]] = 0 if slot is None else self.pool.slot(slot)   # index-only: zeros
                 loaded.append(key)
             complete = len(loaded) == num_requested
             timing.update(loaded=len(loaded), copied_at=self.pool.clock())

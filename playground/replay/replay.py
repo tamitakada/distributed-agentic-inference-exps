@@ -36,13 +36,16 @@ starts from.
                 median peak context over the sessions that can be sampled (after --token-scale and
                 --max-context), so about half the sessions count as large.
   tput_opt      every turn (the first too): for each instance, estimate every instance's decode
-                throughput if the turn ran there (its calls in progress, plus the turn as a new
+                throughput if the turn ran there (its sessions in a turn, plus the turn as a new
                 sequence with its context; see decode_throughput) and pick the plan with the highest
                 total; plans within 1% of the best are tied, and then the one whose instances'
                 throughputs are most even wins, then the one whose instance has the least context
-                waiting (calls that do not fit in its KV cache), then staying put. A call's context is its prompt plus
-                the tokens generated so far. Move cost is not considered. Needs --decode-profile
-                (from replay/profile_decode.py, run offline against an instance like the real ones).
+                waiting (sequences that do not fit in its KV cache), then staying put. Every session in
+                a turn counts as a sequence, also while it waits on tool calls; sessions between turns
+                (think time) do not. Its context: prompt plus tokens generated so far while a call runs,
+                its latest context (last prompt + output) while it waits on tools. Move cost is not
+                considered. Needs --decode-profile (from replay/profile_decode.py, run offline against
+                an instance like the real ones).
 A turn on another instance than the session's previous turn "moves" the session. Its KV is then
 loaded from the shared pool (--on-move wait; this may wait for the emulated network) or recomputed
 (--on-move recompute) by the turn's first call; the turn's later calls find it on their instance.
@@ -146,14 +149,16 @@ class Router:
         self.policy, self.move_threshold, self.state_threshold = policy, move_threshold, state_threshold
         self.profiles = profiles                            # tput_opt: decode profile per instance
         self.assigned = [set() for _ in range(num_instances)]   # active sessions, per instance they are on
-        self.active = [{} for _ in range(num_instances)]    # calls in progress: request id -> context tokens
+        self.active = [{} for _ in range(num_instances)]    # sessions in a turn (calls or tool time): session ->
+                                                            #   context tokens, oldest turn first (tput_opt)
+        self.calls = [0] * num_instances                    # LLM calls in progress (least_loaded, threshold)
         self.started = 0                                    # sessions started so far (for round robin)
         self.last_plans = None                              # tput_opt: estimated tok/s of each plan
         self.last_waiting = None                            # tput_opt: waiting context of each plan's target
 
     @property
     def in_flight(self):
-        return [len(calls) for calls in self.active]
+        return self.calls
 
     @staticmethod
     def least(counts):
@@ -186,6 +191,7 @@ class Router:
 
     def end_session(self, session, instance):
         self.assigned[instance].discard(session)
+        self.active[instance].pop(session, None)   # (if it ended mid-turn: cut or failed)
 
     def choose(self, home, context):
         if self.policy in ("sticky", "adversarial"):
@@ -197,22 +203,31 @@ class Router:
             return best
         return best if self.in_flight[home] - self.in_flight[best] >= self.move_threshold else home
 
-    # ---- calls in progress ----
+    # ---- turns and calls in progress ----
+    # A session is in a turn from its first call until its last call and tool time are done; while
+    # waiting on tools it keeps its latest context (last prompt + output), as it will decode again soon.
 
-    def call_started(self, instance, request_id, prompt_tokens):
-        self.active[instance][request_id] = prompt_tokens
+    def turn_started(self, session, instance, context):
+        self.active[instance][session] = context
 
-    def call_progress(self, instance, request_id, new_tokens):
-        self.active[instance][request_id] += new_tokens
+    def turn_ended(self, session, instance):
+        self.active[instance].pop(session, None)
 
-    def call_finished(self, instance, request_id):
-        del self.active[instance][request_id]
+    def call_started(self, instance, session, prompt_tokens):
+        self.calls[instance] += 1
+        self.active[instance][session] = prompt_tokens   # (keeps the session's place: oldest turn first)
+
+    def call_progress(self, instance, session, new_tokens):
+        self.active[instance][session] += new_tokens
+
+    def call_finished(self, instance, session):
+        self.calls[instance] -= 1   # the session stays in the estimate until its turn ends
 
     # ---- tput_opt ----
 
     def best_throughput(self, home, context):
         """The instance whose plan "the new turn runs here" gives the highest total estimated decode
-        throughput; plans within TIE of the best are tied, then the one whose instances' throughputs
+        throughput (every session in a turn counts as one sequence with its latest context); plans within TIE of the best are tied, then the one whose instances' throughputs
         are most even wins, then the one whose target has the least context waiting (calls in progress
         that do not fit in its KV cache, the new turn included), then staying on `home`, then the
         lowest index. (The backlog tie-break matters once caches are full: then no plan gains anything,
@@ -230,8 +245,8 @@ class Router:
 
 
 def running(profile, contexts):
-    """The calls in progress (contexts in tokens, oldest first) that fit in the KV cache, first come,
-    first served: the rest wait. Returns (how many run, their context tokens)."""
+    """The sequences (contexts in tokens, oldest first) that fit in the KV cache, first come, first
+    served: the rest wait. Returns (how many run, their context tokens)."""
     batch = context_sum = 0
     for c in contexts:
         if context_sum + c > profile["c_max"]:
@@ -241,12 +256,12 @@ def running(profile, contexts):
 
 
 def waiting_context(profile, contexts):
-    """Context tokens of the calls in progress that wait because they do not fit in the KV cache."""
+    """Context tokens of the sequences that wait because they do not fit in the KV cache."""
     return sum(contexts) - running(profile, contexts)[1]
 
 
 def decode_throughput(profile, contexts):
-    """Estimated decode tokens/s of one instance whose calls in progress have these contexts (in
+    """Estimated decode tokens/s of one instance whose sessions in a turn have these contexts (in
     tokens, oldest first). Each step makes one token per sequence and takes
     T(C) = t_min + (t_max - t_min) * C / c_max for C context tokens in the batch (from
     replay/profile_decode.py). Sequences that do not fit in c_max wait (first come, first served)."""
@@ -319,6 +334,8 @@ class Replayer:
                         instance = self.router.next_turn(index, previous, turn_context(t))
                         plans, waiting = self.router.last_plans, self.router.last_waiting
                 moved_from = previous if instance != previous else None
+                if t["calls"]:
+                    self.router.turn_started(index, instance, turn_context(t))
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
                                   context_tokens=turn_context(t),
@@ -328,6 +345,7 @@ class Replayer:
                                   **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
                 llm_calls = await self.agent(t["calls"], context, rng, instance, moved_from,
                                              {**tags, "turn": turn, "agent": "main"})
+                self.router.turn_ended(index, instance)
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
             self.events.write(event="session_end", time=time.time(), **tags)
@@ -390,7 +408,7 @@ class Replayer:
                   "start_time": time.time(), "prompt_tokens_target": len(prompt),
                   "output_tokens_target": n_out, "status": "ok"}
         t_send, token_times, output_ids, usage = time.monotonic(), [], [], {}
-        self.router.call_started(instance, request_id, len(prompt))
+        self.router.call_started(instance, tags["session"], len(prompt))
         try:
             async with self.http.post(f"{self.urls[instance]}/v1/completions", json=body,
                                       headers={"X-Request-Id": request_id}) as resp:
@@ -405,7 +423,7 @@ class Replayer:
                         if choice.get("text") or choice.get("token_ids"):
                             token_times.append(time.monotonic())
                             output_ids += choice.get("token_ids") or []
-                            self.router.call_progress(instance, request_id, len(choice.get("token_ids") or [0]))
+                            self.router.call_progress(instance, tags["session"], len(choice.get("token_ids") or [0]))
         except asyncio.CancelledError:
             record["status"] = "aborted"
             raise
@@ -413,7 +431,7 @@ class Replayer:
             record["status"] = "error"
             record["error"] = str(e)[:500]
         finally:
-            self.router.call_finished(instance, request_id)
+            self.router.call_finished(instance, tags["session"])
             record.update(timing_metrics(t_send, token_times, usage))
             if self.cache_reported and usage and record["cached_tokens"] is None:   # vLLM omits zero hits
                 record["cached_tokens"], record["cache_hit_rate"] = 0, 0.0
