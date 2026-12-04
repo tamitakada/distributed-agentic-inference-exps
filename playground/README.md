@@ -86,7 +86,7 @@ wait
   sessions running at that moment, this one included; with `--slots` also `slot` and `scheduled_at`; with
   `--warm-start` also `first_turn`), `turn_start` (`turn`, `instance`, `context_tokens`, and `moved_from` when
   the session moved for this turn; both record `calls_in_flight` and `active_context_tokens`, what the router
-  saw per instance just before placing the turn), `migration_end` (one per move, see Routing),
+  saw per instance just before placing the turn), `migration_end` (one per moved call, see Routing),
   `turn_end` (`turn`, `instance`, `llm_calls`, `duration_s`; written once the turn's last call
   and its tool time are done), then one of `session_end`, `session_clipped`
   (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).
@@ -335,6 +335,18 @@ last call and tool time are done: while its calls run, wait in vLLM's queue, wai
 tool calls (it will decode again soon). Sessions between turns (think time) are not active. Each
 `session_start` and `turn_start` records what the router saw just before placing the turn, per instance:
 `calls_in_flight` and `active_context_tokens` (the sum of its active sessions' contexts).
+
+`--route-every call` makes every LLM call a routing point, not only the start of each turn: before each
+later call of a turn, the policy picks the instance again (from the same measures, with the session itself
+taken out while it decides, as between turns), so a session can move between any two calls. Each moved call
+is marked `moved`, gets its own `migration_end` (with `turn` and `call`), and with `--on-move recompute`
+opts out of loading. `turn_end`'s instance is then the instance of the turn's last call. With sticky,
+adversarial or `--placement-only`, nothing moves either way.
+
+`--placement-only` (with least_loaded, least_context, threshold or tput_opt) keeps the policy's placement of
+each session's first turn and turns migration off: every later turn stays on that instance. It separates
+the effect of placing sessions well from the effect of moving them. (least_loaded places new sessions by
+their number on each instance; least_context and tput_opt use the same rule as for any turn.)
 
 tput_opt estimates an instance's decode throughput from its active sessions. A session's context is its prompt plus the
 tokens generated so far while a call runs, and its latest context (last prompt + output) while it waits on

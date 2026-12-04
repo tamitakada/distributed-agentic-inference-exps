@@ -213,5 +213,56 @@ class LeastPolicyTests(unittest.TestCase):
         self.assertEqual(r.assigned, [set(), {1}])
 
 
+class RouteEveryCallTests(unittest.TestCase):
+    def test_the_session_does_not_count_against_its_own_instance(self):
+        r = Router(2, "least_context")
+        r.turn_started("s", 0, 100_000)                                    # s is mid-turn on instance 0
+        r.turn_started("other", 1, 50_000)
+        self.assertEqual(r.next_call("s", 0, 100_000), 0)                  # without s, 0 is the lighter one
+        self.assertEqual(r.active, [{"s": 100_000}, {"other": 50_000}])
+
+    def test_a_call_moves_to_the_lighter_instance_with_the_session(self):
+        r = Router(2, "least_context")
+        r.assigned = [{"s"}, set()]
+        for k, c in [("a", 60_000), ("s", 30_000), ("b", 40_000)]:
+            r.turn_started(k, 0, c)
+        self.assertEqual(r.next_call("s", 0, 30_000), 1)
+        self.assertEqual(r.active, [{"a": 60_000, "b": 40_000}, {"s": 30_000}])
+        self.assertEqual(r.assigned, [set(), {"s"}])
+
+    def test_staying_keeps_the_session_s_place_in_line(self):
+        r = Router(2, "tput_opt", profiles=[PROFILE, PROFILE])
+        for k in ["first", "s", "last"]:
+            r.turn_started(k, 0, 10_000)
+        r.turn_started("x", 1, 200_000)
+        self.assertEqual(r.next_call("s", 0, 10_000), 0)
+        self.assertEqual(list(r.active[0]), ["first", "s", "last"])     # (oldest first: who waits if full)
+
+    def test_sticky_and_placement_only_never_move_a_call(self):
+        for r in [Router(2, "sticky"), Router(2, "least_context", placement_only=True)]:
+            r.turn_started("s", 0, 400_000)
+            self.assertEqual(r.next_call("s", 0, 400_000), 0)
+
+
+class PlacementOnlyTests(unittest.TestCase):
+    def test_later_turns_stay_where_the_session_was_placed(self):
+        for policy, profiles in [("least_loaded", None), ("least_context", None), ("threshold", None),
+                                 ("tput_opt", [PROFILE, PROFILE])]:
+            r = Router(2, policy, move_threshold=1, profiles=profiles, placement_only=True)
+            first = r.start_session("s", 10_000, 10_000)
+            for k in range(5):                                             # pile everything onto its instance
+                r.turn_started(f"busy{k}", first, 80_000)
+                r.call_started(first, f"busy{k}", 80_000)
+            self.assertEqual(r.next_turn("s", first, 10_000), first, policy)
+            moving = Router(2, policy, move_threshold=1, profiles=profiles)   # (without it, the same state moves)
+            moving.active, moving.calls = r.active, r.calls
+            self.assertNotEqual(moving.choose(first, 10_000), first, policy)
+
+    def test_new_sessions_are_still_placed_by_the_policy(self):
+        r = Router(2, "least_context", placement_only=True)
+        r.turn_started("big", 0, 150_000)
+        self.assertEqual(r.start_session("new", 5_000, 5_000), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,11 @@ e.g. to fit long sessions into a small GPU; timing and session structure are unc
 --max-context N samples only sessions that fit entirely within N tokens, so none get clipped.
 
 Routing (with several --url) happens at turn boundaries: the policy picks the instance for a session's
-first turn, and again at the start of every later turn, for the whole turn (all its LLM calls).
+first turn, and again at the start of every later turn, for the whole turn (all its LLM calls). With
+--placement-only, the policy only picks the first turn's instance, and every later turn stays there
+(no moves): the same placement rule, without migration. With --route-every call, the policy also picks
+the instance for every later call within a turn (the session may move between any two calls), from the
+same measures; the session is taken out of them while it decides, as between turns.
 A turn's "context" is the prompt length of its first LLM call: the session's state (KV) the turn
 starts from.
   sticky        first turn: round robin over the instances; then stay on the session's instance
@@ -69,10 +73,12 @@ loaded from the shared pool (--on-move wait; this may wait for the emulated netw
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, ...
   calls.jsonl    one line per LLM call: instance, warmup (true for the calls of a --warm-start session's
-                 first turn), partial (true for a call that did not finish, e.g. aborted at the end of
+                 first turn), moved (true on a call that runs on another instance than the session's
+                 call before it: the first call of a moved turn; with --route-every call also any later
+                 call that moved),
+                 partial (true for a call that did not finish, e.g. aborted at the end of
                  the run: its output_tokens are the tokens it generated until then, counted as they
-                 streamed in; null if none came), moved (true on the first call of a turn that moved the
-                 session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
+                 streamed in; null if none came), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
   events.jsonl   per session: session_start (instance, peak_context_tokens, live_sessions: sessions
                  running, this one included; with --slots also slot and scheduled_at, seconds after
@@ -86,7 +92,8 @@ Outputs in --out-dir:
                  session_clipped / session_cut; per run: measurement_start (--warm-start) /
                  sessions_exhausted / run_end
 
-migration_end, one per move: `time` is when the session's KV became usable at the new instance.
+migration_end, one per move (per moved call: turn and call say which): `time` is when the session's KV
+became usable at the new instance.
   kv "loaded" (--on-move wait with a shared pool): the end of the moved call's wait for the pool/network
       (the pool's `waits` record for that call, read from --kv-pool-db), or the call's send time if it
       did not have to wait. kv_wait_s / chunks_waited: how long and for how many chunks it waited.
@@ -170,8 +177,10 @@ TIE = 0.01   # tput_opt: plans whose total throughput is within 1% of the best c
 class Router:
     """Chooses the instance (index into the --url list) for each session turn."""
 
-    def __init__(self, num_instances, policy, move_threshold=2, state_threshold=0, profiles=None):
+    def __init__(self, num_instances, policy, move_threshold=2, state_threshold=0, profiles=None,
+                 placement_only=False):
         self.policy, self.move_threshold, self.state_threshold = policy, move_threshold, state_threshold
+        self.placement_only = placement_only                # the policy places new sessions; they never move
         self.profiles = profiles                            # tput_opt: decode profile per instance
         self.assigned = [set() for _ in range(num_instances)]   # active sessions, per instance they are on
         self.active = [{} for _ in range(num_instances)]    # active sessions (see turn_started): session ->
@@ -222,12 +231,28 @@ class Router:
         self.assigned[instance].add(session)
         return instance
 
+    def next_call(self, session, home, context):
+        """--route-every call: the instance for a call within a turn (not its first). home: where the
+        session's call before ran; context: the call's prompt length. The session is active on `home`:
+        it is taken out while the policy decides (as between turns), then put back where the call goes
+        (in its place if it stays)."""
+        entries = self.active[home]
+        order, state = list(entries), entries.pop(session, context)
+        instance = self.choose(home, context)
+        if instance == home:
+            self.active[home] = {s: (state if s == session else entries[s]) for s in order}
+        else:
+            self.active[instance][session] = state
+            self.assigned[home].discard(session)
+            self.assigned[instance].add(session)
+        return instance
+
     def end_session(self, session, instance):
         self.assigned[instance].discard(session)
         self.active[instance].pop(session, None)   # (if it ended mid-turn: cut or failed)
 
     def choose(self, home, context):
-        if self.policy in ("sticky", "adversarial"):
+        if self.policy in ("sticky", "adversarial") or self.placement_only:
             return home
         if self.policy == "tput_opt":
             return self.best_throughput(home, context)
@@ -408,6 +433,7 @@ class Replayer:
         self.calls = JsonlLog(f"{out_dir}/calls.jsonl")
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
         self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
+        self.route_every = "turn"          # or "call": route every call within a turn too
         self.background = set()            # migration_end lookups still running
         self.live = self.max_live = 0      # sessions running now / at most
         self.warming = set()               # --warm-start: sessions whose first call has not finished yet
@@ -464,9 +490,9 @@ class Replayer:
                                       "tput_waiting_tokens": waiting}
                                      if self.router.policy == "tput_opt" and plans else {}),
                                   **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
-                llm_calls = await self.agent(t["calls"], context, rng, instance, moved_from,
-                                             {**tags, "turn": turn, "agent": "main",
-                                              "warmup": warm and turn == first_turn})
+                llm_calls, instance = await self.agent(t["calls"], context, rng, instance, moved_from,
+                                                       {**tags, "turn": turn, "agent": "main",
+                                                        "warmup": warm and turn == first_turn})
                 self.router.turn_ended(index, instance)
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
@@ -481,10 +507,17 @@ class Replayer:
 
     async def agent(self, calls, context, rng, instance, moved_from, tags):
         """Replay one agent loop on `instance`: LLM call, then its tool time (idle), repeat.
-        moved_from: the instance the session just moved from (its KV is there) or None.
-        Returns the number of LLM calls made."""
+        moved_from: the instance the session just moved from (its KV is there) or None. With
+        --route-every call, each later call is routed too. Returns the number of LLM calls made and
+        the instance of the last one."""
         for i, call in enumerate(calls):
-            moved = moved_from is not None and i == 0
+            if i > 0:
+                moved_from = None
+                if self.route_every == "call":
+                    previous = instance
+                    instance = self.router.next_call(tags["session"], previous, call["prompt_tokens"])
+                    moved_from = previous if instance != previous else None
+            moved = moved_from is not None
             record = await self.llm_call(call, context, instance, moved, {**tags, "call": i})
             self.first_call_over(tags["session"])
             if moved:   # find out in the background when the KV was ready here; don't delay the session
@@ -492,12 +525,13 @@ class Replayer:
                 self.background.add(task)
                 task.add_done_callback(self.background.discard)
             await asyncio.sleep(call["tool_idle"])
-        return len(calls)
+        return len(calls), instance
 
     async def migration_end(self, record, moved_from, tags):
-        """Write the migration_end event of a moved turn, given the record of its first call."""
+        """Write the migration_end event of a move, given the record of the moved call."""
         loaded = self.on_move == "wait" and self.kv_pool_db is not None
-        event = {"event": "migration_end", "time": None, "turn": tags["turn"], "from_instance": moved_from,
+        event = {"event": "migration_end", "time": None, "turn": tags["turn"], "call": record["call"],
+                 "from_instance": moved_from,
                  "to_instance": record["instance"], "kv": "loaded" if loaded else "recomputed",
                  "request_id": record["request_id"], "kv_wait_s": None, "chunks_waited": None,
                  "session": tags["session"], "session_id": tags["session_id"]}
@@ -671,12 +705,14 @@ async def main(args):
                        "cached_tokens_reported": cache_reported, "system_prompt_tokens": len(shared_prefix),
                        "sessions_available": len(traces), "start_time": start}, f, indent=2)
 
-        router = Router(len(args.url), args.policy, args.move_threshold, args.state_threshold, profiles)
+        router = Router(len(args.url), args.policy, args.move_threshold, args.state_threshold, profiles,
+                        args.placement_only)
         kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
         if len(args.url) > 1 and kv_pool_db is None:
             print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
         replayer = Replayer(http, args.url, model, max_model_len, cache_reported, router, args.on_move,
                             shared_prefix, args.out_dir, kv_pool_db)
+        replayer.route_every = args.route_every
         rng = random.Random(args.seed)
         order = list(traces)
         rng.shuffle(order)          # each session at most once
@@ -751,6 +787,12 @@ if __name__ == "__main__":
                                            "(e.g. from traces/fetch_openhands_prompt.py)")
     p.add_argument("--policy", choices=["sticky", "least_loaded", "least_context", "threshold", "adversarial", "tput_opt"],
                    default="sticky")
+    p.add_argument("--route-every", choices=["turn", "call"], default="turn",
+                   help="routing points: the start of every turn (default), or every LLM call (a session may "
+                        "move between any two calls of a turn)")
+    p.add_argument("--placement-only", action="store_true",
+                   help="the policy only places each session's first turn; its later turns stay on that instance "
+                        "(no moves). For least_loaded, least_context, threshold and tput_opt")
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")
     p.add_argument("--state-threshold", type=int, default=None,

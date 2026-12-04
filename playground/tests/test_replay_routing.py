@@ -22,6 +22,9 @@ actually received:
     ties within 1% to the most even plan, then the smaller backlog, then staying put); it refuses to run without a decode profile
   - --slots: the first N sessions start Poisson, each later one when a slot frees up by the trace's idle times
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
+  - --route-every call: calls move within turns too; every moved call is marked, has its migration_end (from the
+    session's call before it) and, with --on-move recompute, opts out of loading
+  - --placement-only: the policy places new sessions (least_context: by its rule) and nothing ever moves
   - least_loaded and least_context: every placement follows the rule, from what the router saw then
     (calls in flight / active context, recorded with each decision); ties stay put
   - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
@@ -166,7 +169,7 @@ def check_output_counts(calls, ports):
     partials["multi-token chunks among them"] += sum(1 for c in stopped if c["output_tokens"] >= 2)
 
 
-def common(calls, events, received, proc, ports):
+def common(calls, events, received, proc, ports, per_call=False):
     ok_calls = [c for c in calls if c["status"] == "ok"]
     check("(0 failed)" in proc.stdout, "no session failed")
     check(all(c["status"] in ("ok", "aborted") for c in calls), "no call errors")
@@ -180,7 +183,7 @@ def common(calls, events, received, proc, ports):
     check(len(ids) == len(set(ids)), f"no session replayed twice ({len(ids)} sessions)")
     ends = [e for e in events if e["event"] == "run_end"]
     check(len(ends) == 1 and events[-1]["event"] == "run_end", "exactly one run_end event, the last one")
-    check_turns(ok_calls, events)
+    check_turns(calls, events, per_call)
     check_turn_ends(calls, events)
     check_output_counts(calls, ports)
     first_calls = {(c["session"], c["turn"]): c for c in calls if c["agent"] == "main" and c["call"] == 0}
@@ -263,20 +266,22 @@ def check_turn_ends(calls, events):
                 problems.append(f"turn {key} has no turn_end")
             continue
         last = max(c["start_time"] + c["e2e_s"] for c in per_turn[key])
-        if end["instance"] != start["instance"] or end["llm_calls"] != len(per_turn[key]) \
+        last_instance = max(per_turn[key], key=lambda c: c["start_time"])["instance"] if per_turn[key] else start["instance"]
+        if end["instance"] != last_instance or end["llm_calls"] != len(per_turn[key]) \
                 or not start["time"] <= last <= end["time"] or abs(end["duration_s"] - (end["time"] - start["time"])) > 0.01:
             problems.append(f"turn {key}: turn_end {end} does not match its calls")
     check(not problems and len(ends) > 0, f"every finished turn has a matching turn_end ({len(ends)})"
                                           + (f": {problems[:3]}" if problems else ""))
 
 
-def check_migrations(ok_calls, events, received, kv):
-    """One migration_end per moved turn (first call completed), at the time the KV was ready."""
-    migrations = {(e["session"], e["turn"]): e for e in events if e["event"] == "migration_end"}
-    moved_calls = {(c["session"], c["turn"]): c for c in ok_calls if c["moved"]}
-    starts = {(e["session"], e["turn"]): e for e in events if e["event"] == "turn_start"}
+def check_migrations(ok_calls, events, received, kv, calls=None):
+    """One migration_end per moved call (completed), at the time the KV was ready, from the instance of
+    the session's call before it."""
+    migrations = {(e["session"], e["turn"], e["call"]): e for e in events if e["event"] == "migration_end"}
+    moved_calls = {(c["session"], c["turn"], c["call"]): c for c in ok_calls if c["moved"]}
+    before = previous_instances(calls if calls is not None else ok_calls, events)
     check(len(migrations) == sum(e["event"] == "migration_end" for e in events) and migrations.keys() == moved_calls.keys(),
-          f"one migration_end per moved turn ({len(migrations)} vs {len(moved_calls)})")
+          f"one migration_end per moved call ({len(migrations)} vs {len(moved_calls)})")
     problems, waited = [], 0
     for key, m in migrations.items():
         c = moved_calls.get(key)
@@ -289,7 +294,7 @@ def check_migrations(ok_calls, events, received, kv):
             expect = c["start_time"]
         else:
             expect = c["start_time"] + c["ttft_s"]
-        if m["kv"] != kv or m["from_instance"] != starts[key]["moved_from"] or m["to_instance"] != c["instance"] \
+        if m["kv"] != kv or m["from_instance"] != before[c["request_id"]] or m["to_instance"] != c["instance"] \
                 or m["request_id"] != c["request_id"] or abs(m["time"] - expect) > 1e-6 \
                 or (kv == "loaded" and m["chunks_waited"] != (3 if wait else 0)):
             problems.append(f"{key}: {m}")
@@ -301,35 +306,41 @@ def check_migrations(ok_calls, events, received, kv):
         loaded_moves["ready"] += len(migrations) - waited
 
 
-def check_turns(ok_calls, events):
-    """Turn-level routing: instances per turn, moved_from, and which calls are marked moved."""
-    turn_instance, problems = {}, []
-    by_session = collections.defaultdict(list)
-    for e in events:
-        if "session" in e:
-            by_session[e["session"]].append(e)
-    for session, evs in by_session.items():
-        start = next(e for e in evs if e["event"] == "session_start")
-        previous = start["instance"]
-        for e in (e for e in evs if e["event"] == "turn_start"):
-            turn_instance[(session, e["turn"])] = e["instance"]
-            if e["turn"] == 0 and e["instance"] != start["instance"]:
-                problems.append(f"session {session}: first turn not on its start instance")
-            if ("moved_from" in e) != (e["instance"] != previous) or e.get("moved_from", previous) != previous:
-                problems.append(f"session {session} turn {e['turn']}: moved_from does not match the previous turn")
-            previous = e["instance"]
-    for c in ok_calls:
-        if c["instance"] != turn_instance[(c["session"], c["turn"])]:
-            problems.append(f"call {c['request_id']} not on its turn's instance")
-    moved_turns = {(e["session"], e["turn"]) for e in events if "moved_from" in e}
-    marked = {c["request_id"] for c in ok_calls if c["moved"]}
-    expected = {c["request_id"] for c in ok_calls
-                if (c["session"], c["turn"]) in moved_turns and c["agent"] == "main" and c["call"] == 0}
-    if marked != expected:
-        problems.append(f"'moved' calls differ from the first calls of moved turns ({len(marked)} vs {len(expected)})")
-    check(not problems, "every call ran on its turn's instance; moved_from and 'moved' match "
-                        "the turn-level moves" + (f": {problems[:3]}" if problems else ""))
-    return moved_turns
+def previous_instances(calls, events):
+    """For each call (by request id): the instance of the session's call before it (any status), or the
+    session's start instance for its first call."""
+    start = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
+    by_session, before = collections.defaultdict(list), {}
+    for c in calls:
+        by_session[c["session"]].append(c)
+    for session, cs in by_session.items():
+        previous = start[session]
+        for c in sorted(cs, key=lambda c: c["start_time"]):
+            before[c["request_id"]] = previous
+            previous = c["instance"]
+    return before
+
+
+def check_turns(calls, events, per_call=False):
+    """Routing: each turn's first call runs on its turn_start's instance, moved_from matches the session's
+    call before it, and a call is marked 'moved' exactly when it runs elsewhere than that call; only first
+    calls of turns move, unless per_call (--route-every call)."""
+    problems, before = [], previous_instances(calls, events)
+    starts = {(e["session"], e["turn"]): e for e in events if e["event"] == "turn_start"}
+    for c in calls:
+        moved = c["instance"] != before[c["request_id"]]
+        if c["moved"] != moved:
+            problems.append(f"call {c['request_id']}: moved {c['moved']}, but it ran on {c['instance']} after {before[c['request_id']]}")
+        if c["call"] == 0:
+            e = starts[(c["session"], c["turn"])]
+            if c["instance"] != e["instance"] or e.get("moved_from") != (before[c["request_id"]] if moved else None):
+                problems.append(f"call {c['request_id']}: not on its turn's instance, or moved_from does not match")
+        elif moved and not per_call:
+            problems.append(f"call {c['request_id']}: a later call of a turn moved")
+    check(not problems, f"every turn starts on its instance; 'moved' and moved_from match the session's calls "
+                        f"({sum(c['moved'] for c in calls)} moved calls{', any call may move' if per_call else ''})"
+                        + (f": {problems[:3]}" if problems else ""))
+    return {(e["session"], e["turn"]) for e in events if "moved_from" in e}
 
 
 def check_slots(events, config, proc, slots):
@@ -457,20 +468,47 @@ try:
         expected = {c["request_id"] for c in moved} if on_move == "recompute" else set()
         check(opted == expected, f"on-move {on_move}: {'only the first calls of moved turns' if expected else 'no call'} "
                                  f"opted out of loading")
-        check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed")
+        check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed", calls)
         check_least(events, "least_loaded")
+
+    print("-- --placement-only")
+    for policy in ["least_loaded", "least_context"]:
+        calls, events, received, proc, _ = run(f"place_{policy}", PORTS, "--policy", policy, "--placement-only", interarrival=0.15)
+        ok = common(calls, events, received, proc, PORTS)
+        home = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
+        check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events)
+              and all(c["instance"] == home[c["session"]] for c in ok),
+              f"{policy} --placement-only: nothing moves, every call runs where its session was placed")
+        if policy == "least_context":   # (least_loaded places by number of sessions, not recorded)
+            check_least([e for e in events if e["event"] == "session_start"], policy)
+
+    print("-- --route-every call")
+    for on_move in ["wait", "recompute"]:
+        calls, events, received, proc, _ = run(f"per_call_{on_move}", PORTS, "--policy", "least_context",
+                                               "--route-every", "call", "--on-move", on_move, interarrival=0.15)
+        ok = common(calls, events, received, proc, PORTS, per_call=True)
+        within = [c for c in ok if c["moved"] and c["call"] > 0]
+        check(len(within) > 0, f"calls moved within turns, not only at turn starts ({len(within)})")
+        opted = {c["request_id"] for c in ok if received[c["request_id"]]["kv"] == {"max_load_tokens": 0}}
+        expected = {c["request_id"] for c in ok if c["moved"]} if on_move == "recompute" else set()
+        check(opted == expected, f"on-move {on_move}: {'exactly the moved calls' if expected else 'no call'} opted out of loading")
+        check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed", calls)
+    calls, events, received, proc, _ = run("per_call_placement", PORTS, "--policy", "least_context", "--route-every", "call",
+                                           "--placement-only", interarrival=0.15)
+    ok = common(calls, events, received, proc, PORTS)
+    check(not any(c["moved"] for c in ok), "--route-every call with --placement-only: nothing moves")
 
     print("-- least_context")
     calls, events, received, proc, _ = run("least_context", PORTS, "--policy", "least_context", interarrival=0.15)
     ok = common(calls, events, received, proc, PORTS)
     check_least(events, "least_context")
     check(any(c["moved"] for c in ok), f"sessions moved at turn boundaries ({sum(c['moved'] for c in ok)} moved turns)")
-    check_migrations(ok, events, received, "loaded")
+    check_migrations(ok, events, received, "loaded", calls)
 
     calls, events, received, proc, _ = run("least_no_pool", PORTS, "--policy", "least_loaded", interarrival=0.15,
                                            kv_pool_db="no_such_pool.db")
     ok = common(calls, events, received, proc, PORTS)
-    check_migrations(ok, events, received, "recomputed")
+    check_migrations(ok, events, received, "recomputed", calls)
 
     calls, events, received, proc, _ = run("threshold_high", PORTS, "--policy", "threshold", "--move-threshold", "1000",
                                            interarrival=0.15)
@@ -513,7 +551,7 @@ try:
     ok = common(calls, events, received, proc, PORTS)
     check_tput_opt(events)
     if any(c["moved"] for c in ok):
-        check_migrations(ok, events, received, "loaded")
+        check_migrations(ok, events, received, "loaded", calls)
     config = json.load(open("out_tput_opt/config.json"))
     check(config["decode_profiles"] == [json.load(open("profile.json"))] * 2, "config.json records the profile of each instance")
     for extra, message in [([], "tput_opt without --decode-profile is refused"),
