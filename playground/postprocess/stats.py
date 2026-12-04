@@ -27,11 +27,11 @@ def get_migration_stats(df):
         if mig_time > 0:
             print(f"[{sid}] mean_migration_time={mig_time / len(migrations)}")
 
-
 def load(folder):
     calls = [json.loads(line) for line in open(os.path.join(folder, "calls.jsonl"))]
-    start = json.load(open(os.path.join(folder, "config.json")))["start_time"]
-    return [c for c in calls if c["status"] == "ok"], calls, start
+    events = [json.loads(line) for line in open(os.path.join(folder, "events.jsonl"))]
+    config = json.load(open(os.path.join(folder, "config.json")))
+    return [c for c in calls if c["status"] == "ok"], calls, config["start_time"], events, config.get("slots")
 
 
 def throughput(calls, start, width):
@@ -50,6 +50,27 @@ def throughput(calls, start, width):
     return bins
 
 
+def total(bins):
+    summed = collections.defaultdict(float)
+    for per_instance in bins.values():
+        for b, tokens in per_instance.items():
+            summed[b] += tokens
+    return summed
+
+
+def plot_lines(path, title, lines, width):
+    """One throughput figure; lines: (label, {bin: tokens}, style)."""
+    xs = sorted({b for _, ys, _ in lines for b in ys})
+    fig, ax = plt.subplots(figsize=(9, 4))
+    for label, ys, style in lines:
+        ax.plot([b * width for b in xs], [ys.get(b, 0) / width for b in xs], style, label=label)
+    ax.set(xlabel="time since start (s)", ylabel="decode tokens/s", title=title)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def cdf(ax, values, label):
     values = sorted(values)
     if values:
@@ -63,63 +84,53 @@ def main():
     p.add_argument("--bin", type=float, default=10.0, help="throughput bin width in seconds (default 10)")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    runs = {os.path.basename(os.path.normpath(f)): load(f) for f in args.folders}
+    runs = {}
+    for f in args.folders:   # named after the folder (with a number if two folders have the same name)
+        name = os.path.basename(os.path.normpath(f))
+        runs[name if name not in runs else f"{name}_{len(runs)}"] = load(f)
 
-    fig, ax = plt.subplots(figsize=(9, 4))
-    for name, (ok, _, start) in runs.items():
+    totals = []
+    for name, (ok, _, start, _, _) in runs.items():
         bins = throughput(ok, start, args.bin)
-        total = collections.defaultdict(float)
-        for per_instance in bins.values():
-            for b, tokens in per_instance.items():
-                total[b] += tokens
-        xs = sorted(total)
-        ax.plot([b * args.bin for b in xs], [total[b] / args.bin for b in xs], label=f"{name} total")
-        if len(runs) == 1:
-            for instance in sorted(bins):
-                ys = bins[instance]
-                ax.plot([b * args.bin for b in xs], [ys.get(b, 0) / args.bin for b in xs], "--",
-                        label=f"instance {instance}")
-    ax.set(xlabel="time since start (s)", ylabel="decode tokens/s", title="Decode throughput")
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(os.path.join(args.out, "throughput.png"), dpi=150)
+        totals.append((name, total(bins), "-"))
+        plot_lines(os.path.join(args.out, f"throughput_{name}.png"), f"Decode throughput: {name}",
+                   [("total", total(bins), "-")] + [(f"instance {i}", bins[i], "--") for i in sorted(bins)], args.bin)
+    plot_lines(os.path.join(args.out, "throughput.png"), "Decode throughput (total)", totals, args.bin)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
-    for name, (ok, _, _) in runs.items():
+    for name, (ok, _, _, _, _) in runs.items():
         cdf(ax1, [c["ttft_s"] for c in ok], name)
-        cdf(ax2, [c["e2e_s"] for c in ok], name)
-    ax1.set(xlabel="TTFT (s)", ylabel="fraction of calls", title="Per-call TTFT", xscale="log")
-    ax2.set(xlabel="end-to-end latency (s)", ylabel="fraction of calls", title="Per-call latency", xscale="log")
+        cdf(ax2, [c["tpot_s"] for c in ok if c["tpot_s"] is not None], name)   # (none for 1-token outputs)
+    ax1.set(xlabel="TTFT (s)", ylabel="fraction of calls", title="Per-call TTFT")
+    ax2.set(xlabel="TPOT (s per output token)", ylabel="fraction of calls", title="Per-call TPOT")
     ax1.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "call_cdf.png"), dpi=150)
 
     fig, ax = plt.subplots(figsize=(6, 4))
-    for name, (_, every, _) in runs.items():
+    for name, (_, every, _, _, _) in runs.items():
         turns = collections.defaultdict(list)
         for c in every:
             turns[(c["session"], c["turn"])].append(c)
         cdf(ax, [sum(c["e2e_s"] for c in cs) for cs in turns.values() if all(c["status"] == "ok" for c in cs)], name)
-    ax.set(xlabel="LLM latency per turn (s)", ylabel="fraction of turns", title="Per-turn LLM latency", xscale="log")
+    ax.set(xlabel="LLM latency per turn (s)", ylabel="fraction of turns", title="Per-turn LLM latency")
     ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "turn_cdf.png"), dpi=150)
-    print(f"wrote throughput.png, call_cdf.png, turn_cdf.png to {args.out}/")
+
+    fig, ax = plt.subplots(figsize=(9, 4))
+    for name, (_, _, start, events, slots) in runs.items():
+        starts = [e for e in events if e["event"] == "session_start" and "live_sessions" in e]
+        line, = ax.step([e["time"] - start for e in starts], [e["live_sessions"] for e in starts], where="post", label=name)
+        if slots:
+            ax.axhline(slots, color=line.get_color(), linestyle=":", linewidth=1)
+    ax.set(xlabel="time since start (s)", ylabel="live sessions", title="Live sessions (dotted: --slots)")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(os.path.join(args.out, "live_sessions.png"), dpi=150)
+    print(f"wrote throughput.png, {', '.join(f'throughput_{n}.png' for n in runs)}, call_cdf.png, turn_cdf.png, "
+          f"live_sessions.png to {args.out}/")
 
 
 if __name__ == "__main__":
     main()
-
-
-#if __name__ == "__main__":
-#    ap = argparse.ArgumentParser()
-#    
-#    ap.add_argument("--path", "-p", nargs="+", required=True)
-#    
-#    args = ap.parse_args()
-#    
-#    df = pd.read_json(os.path.join(args.path[0], "events.jsonl"), lines=True)
-#    df = df.sort_values("time")
-#    df["time"] -= df["time"].min()
-#
-#    get_migration_stats(df)

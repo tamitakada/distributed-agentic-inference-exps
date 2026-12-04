@@ -22,6 +22,8 @@ actually received:
     ties within 1% to the most even plan, then the smaller backlog, then staying put); it refuses to run without a decode profile
   - --slots: the first N sessions start Poisson, each later one when a slot frees up by the trace's idle times
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
+  - least_loaded and least_context: every placement follows the rule, from what the router saw then
+    (calls in flight / active context, recorded with each decision); ties stay put
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -323,6 +325,31 @@ def check_slots(events, config, proc, slots):
     check(f"at most {most} sessions were live at once ({slots} slots)" in proc.stdout, "the end-of-run summary reports it")
 
 
+def check_least(events, policy):
+    """least_loaded / least_context: every placement follows the rule, from what the router saw then
+    (recorded in session_start / turn_start): the smallest count, ties staying put (a new session: the
+    lowest index; least_loaded places new sessions by their number, not recorded, so those are skipped)."""
+    key = "calls_in_flight" if policy == "least_loaded" else "active_context_tokens"
+    no_calls = {(e["session"], e["turn"]) for e in events if e["event"] == "turn_end" and e["llm_calls"] == 0}
+    home, wrong, checked = {}, [], 0
+    for e in sorted((e for e in events if e["event"] in ("session_start", "turn_start")), key=lambda e: e["time"]):
+        seen, here = e[key], home.get(e["session"])
+        if e["event"] == "session_start":
+            if policy == "least_context":
+                checked += 1
+                if e["instance"] != min(range(len(seen)), key=lambda i: (seen[i], i)):
+                    wrong.append(e)
+        elif e["turn"] > 0 and (e["session"], e["turn"]) not in no_calls:
+            checked += 1
+            if e["instance"] != min(range(len(seen)), key=lambda i: (seen[i], i != here, i)):
+                wrong.append(e)
+        home[e["session"]] = e["instance"]
+    check(checked > 0 and not wrong, f"{policy}: all {checked} placements follow the rule (ties stay put)"
+                                     + (f"; first wrong: {wrong[0]}" if wrong else ""))
+    ties = sum(1 for e in events if e["event"] == "turn_start" and e["turn"] > 0 and len(set(e[key])) == 1)
+    print(f"   ({ties} placements were ties)")
+
+
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
 make_inputs()
 procs = [subprocess.Popen([sys.executable, "mock_vllm.py", str(p), "4096"], stderr=subprocess.DEVNULL) for p in PORTS]
@@ -352,6 +379,14 @@ try:
         check(opted == expected, f"on-move {on_move}: {'only the first calls of moved turns' if expected else 'no call'} "
                                  f"opted out of loading")
         check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed")
+        check_least(events, "least_loaded")
+
+    print("-- least_context")
+    calls, events, received, proc, _ = run("least_context", PORTS, "--policy", "least_context", interarrival=0.15)
+    ok = common(calls, events, received, proc, PORTS)
+    check_least(events, "least_context")
+    check(any(c["moved"] for c in ok), f"sessions moved at turn boundaries ({sum(c['moved'] for c in ok)} moved turns)")
+    check_migrations(ok, events, received, "loaded")
 
     calls, events, received, proc, _ = run("least_no_pool", PORTS, "--policy", "least_loaded", interarrival=0.15,
                                            kv_pool_db="no_such_pool.db")

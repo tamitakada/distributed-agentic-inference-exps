@@ -3,8 +3,9 @@
 Usage: python3 plot_results.py RESULTS_DIR [RESULTS_DIR ...] [--out plots] [--bin 10]
 
 Writes to --out:
-  throughput.png   decode tokens/s over time (total; per instance too when given one folder)
-  call_cdf.png     CDF of per-call latency (TTFT and end-to-end)
+  throughput.png         decode tokens/s over time, the total of each folder (one line per folder)
+  throughput_<name>.png  for each folder: its total and each instance's decode tokens/s over time
+  call_cdf.png     CDF of per-call TTFT and TPOT (time per output token after the first)
   turn_cdf.png     CDF of per-turn LLM latency: the sum of the end-to-end latencies of a turn's calls
                    (tool and think time come from the trace, so they are left out)
   live_sessions.png  sessions running at each session start (with --slots: how far above the slots)
@@ -43,6 +44,27 @@ def throughput(calls, start, width):
     return bins
 
 
+def total(bins):
+    summed = collections.defaultdict(float)
+    for per_instance in bins.values():
+        for b, tokens in per_instance.items():
+            summed[b] += tokens
+    return summed
+
+
+def plot_lines(path, title, lines, width):
+    """One throughput figure; lines: (label, {bin: tokens}, style)."""
+    xs = sorted({b for _, ys, _ in lines for b in ys})
+    fig, ax = plt.subplots(figsize=(9, 4))
+    for label, ys, style in lines:
+        ax.plot([b * width for b in xs], [ys.get(b, 0) / width for b in xs], style, label=label)
+    ax.set(xlabel="time since start (s)", ylabel="decode tokens/s", title=title)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def cdf(ax, values, label):
     values = sorted(values)
     if values:
@@ -56,33 +78,25 @@ def main():
     p.add_argument("--bin", type=float, default=10.0, help="throughput bin width in seconds (default 10)")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    runs = {os.path.basename(os.path.normpath(f)): load(f) for f in args.folders}
+    runs = {}
+    for f in args.folders:   # named after the folder (with a number if two folders have the same name)
+        name = os.path.basename(os.path.normpath(f))
+        runs[name if name not in runs else f"{name}_{len(runs)}"] = load(f)
 
-    fig, ax = plt.subplots(figsize=(9, 4))
+    totals = []
     for name, (ok, _, start, _, _) in runs.items():
         bins = throughput(ok, start, args.bin)
-        total = collections.defaultdict(float)
-        for per_instance in bins.values():
-            for b, tokens in per_instance.items():
-                total[b] += tokens
-        xs = sorted(total)
-        ax.plot([b * args.bin for b in xs], [total[b] / args.bin for b in xs], label=f"{name} total")
-        if len(runs) == 1:
-            for instance in sorted(bins):
-                ys = bins[instance]
-                ax.plot([b * args.bin for b in xs], [ys.get(b, 0) / args.bin for b in xs], "--",
-                        label=f"instance {instance}")
-    ax.set(xlabel="time since start (s)", ylabel="decode tokens/s", title="Decode throughput")
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(os.path.join(args.out, "throughput.png"), dpi=150)
+        totals.append((name, total(bins), "-"))
+        plot_lines(os.path.join(args.out, f"throughput_{name}.png"), f"Decode throughput: {name}",
+                   [("total", total(bins), "-")] + [(f"instance {i}", bins[i], "--") for i in sorted(bins)], args.bin)
+    plot_lines(os.path.join(args.out, "throughput.png"), "Decode throughput (total)", totals, args.bin)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
     for name, (ok, _, _, _, _) in runs.items():
         cdf(ax1, [c["ttft_s"] for c in ok], name)
-        cdf(ax2, [c["e2e_s"] for c in ok], name)
-    ax1.set(xlabel="TTFT (s)", ylabel="fraction of calls", title="Per-call TTFT", xscale="log")
-    ax2.set(xlabel="end-to-end latency (s)", ylabel="fraction of calls", title="Per-call latency", xscale="log")
+        cdf(ax2, [c["tpot_s"] for c in ok if c["tpot_s"] is not None], name)   # (none for 1-token outputs)
+    ax1.set(xlabel="TTFT (s)", ylabel="fraction of calls", title="Per-call TTFT")
+    ax2.set(xlabel="TPOT (s per output token)", ylabel="fraction of calls", title="Per-call TPOT")
     ax1.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "call_cdf.png"), dpi=150)
@@ -93,7 +107,7 @@ def main():
         for c in every:
             turns[(c["session"], c["turn"])].append(c)
         cdf(ax, [sum(c["e2e_s"] for c in cs) for cs in turns.values() if all(c["status"] == "ok" for c in cs)], name)
-    ax.set(xlabel="LLM latency per turn (s)", ylabel="fraction of turns", title="Per-turn LLM latency", xscale="log")
+    ax.set(xlabel="LLM latency per turn (s)", ylabel="fraction of turns", title="Per-turn LLM latency")
     ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "turn_cdf.png"), dpi=150)
@@ -108,7 +122,8 @@ def main():
     ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "live_sessions.png"), dpi=150)
-    print(f"wrote throughput.png, call_cdf.png, turn_cdf.png, live_sessions.png to {args.out}/")
+    print(f"wrote throughput.png, {', '.join(f'throughput_{n}.png' for n in runs)}, call_cdf.png, turn_cdf.png, "
+          f"live_sessions.png to {args.out}/")
 
 
 if __name__ == "__main__":

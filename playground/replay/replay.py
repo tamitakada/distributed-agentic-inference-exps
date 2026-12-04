@@ -31,8 +31,11 @@ first turn, and again at the start of every later turn, for the whole turn (all 
 A turn's "context" is the prompt length of its first LLM call: the session's state (KV) the turn
 starts from.
   sticky        first turn: round robin over the instances; then stay on the session's instance
-  least_loaded  first turn: the instance with the fewest active sessions; then the instance with the
-                fewest calls in progress
+  least_loaded  first turn: the instance with the fewest sessions; then the instance with the fewest
+                calls in progress (ties: stay put)
+  least_context every turn (the first too): the instance with the least active context: the sum of
+                the contexts of its active sessions (ties: stay put; for a first turn, the lowest index).
+                Like least_loaded, but it knows how big each session is, not only how many there are
   threshold     first turn: as least_loaded; then stay, unless another instance has at least
                 --move-threshold fewer calls in progress
   adversarial   (exactly 2 instances) a session whose peak context (the largest context any of its
@@ -64,7 +67,9 @@ Outputs in --out-dir:
   events.jsonl   per session: session_start (instance, peak_context_tokens, live_sessions: sessions
                  running, this one included; with --slots also slot and scheduled_at, seconds after
                  the run's start) / turn_start (instance,
-                 context_tokens; moved_from on a move; tput_opt: tput_plans, the estimated tok/s of
+                 context_tokens; moved_from on a move). Both also record what the router saw just
+                 before placing the turn, per instance: calls_in_flight and active_context_tokens
+                 (the sum of the contexts of its active sessions, see Router.turn_started); tput_opt: tput_plans, the estimated tok/s of
                  every instance under each plan, plan i = the turn runs on instance i, and
                  tput_waiting_tokens, the context waiting at instance i under plan i) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
@@ -158,8 +163,8 @@ class Router:
         self.policy, self.move_threshold, self.state_threshold = policy, move_threshold, state_threshold
         self.profiles = profiles                            # tput_opt: decode profile per instance
         self.assigned = [set() for _ in range(num_instances)]   # active sessions, per instance they are on
-        self.active = [{} for _ in range(num_instances)]    # sessions in a turn (calls or tool time): session ->
-                                                            #   context tokens, oldest turn first (tput_opt)
+        self.active = [{} for _ in range(num_instances)]    # active sessions (see turn_started): session ->
+                                                            #   context tokens, oldest turn first
         self.calls = [0] * num_instances                    # LLM calls in progress (least_loaded, threshold)
         self.started = 0                                    # sessions started so far (for round robin)
         self.last_plans = None                              # tput_opt: estimated tok/s of each plan
@@ -169,9 +174,15 @@ class Router:
     def in_flight(self):
         return self.calls
 
+    @property
+    def active_context(self):
+        """Per instance, the sum of the contexts (tokens) of its active sessions."""
+        return [sum(sessions.values()) for sessions in self.active]
+
     @staticmethod
-    def least(counts):
-        return min(range(len(counts)), key=lambda i: (counts[i], i))
+    def least(counts, home=None):
+        """The instance with the smallest count; ties: `home`, then the lowest index."""
+        return min(range(len(counts)), key=lambda i: (counts[i], i != home, i))
 
     # ---- sessions ----
 
@@ -184,6 +195,8 @@ class Router:
             instance = 0 if peak_context >= self.state_threshold else 1   # large: first --url, small: second
         elif self.policy == "tput_opt":
             instance = self.best_throughput(None, context)
+        elif self.policy == "least_context":
+            instance = self.least(self.active_context)
         else:
             instance = self.least([len(s) for s in self.assigned])
         self.started += 1
@@ -207,14 +220,18 @@ class Router:
             return home
         if self.policy == "tput_opt":
             return self.best_throughput(home, context)
-        best = self.least(self.in_flight)
+        if self.policy == "least_context":
+            return self.least(self.active_context, home)
+        best = self.least(self.in_flight, home)
         if self.policy == "least_loaded":
             return best
         return best if self.in_flight[home] - self.in_flight[best] >= self.move_threshold else home
 
     # ---- turns and calls in progress ----
-    # A session is in a turn from its first call until its last call and tool time are done; while
-    # waiting on tools it keeps its latest context (last prompt + output), as it will decode again soon.
+    # A session is active on an instance from the moment one of its turns is routed there until that
+    # turn's last call and tool time are done: while its calls run, wait in vLLM's queue, wait for KV
+    # to arrive, or wait on tools (it keeps its latest context, last prompt + output, as it will decode
+    # again soon). Between turns (user think time) it is not active.
 
     def turn_started(self, session, instance, context):
         self.active[instance][session] = context
@@ -355,16 +372,21 @@ class Replayer:
         self.background = set()            # migration_end lookups still running
         self.live = self.max_live = 0      # sessions running now / at most
 
+    def router_load(self):
+        """What the router saw when it placed a turn (recorded with the decision), per instance."""
+        return {"calls_in_flight": list(self.router.in_flight), "active_context_tokens": self.router.active_context}
+
     async def session(self, index, trace, rng, slot=None, scheduled_at=None):
         tags = {"session": index, "session_id": trace["session_id"]}
         self.live += 1
         self.max_live = max(self.max_live, self.live)
         # where the session's turns run (and its KV is)
         first = turn_context(trace["turns"][0]) if trace["turns"] else 0
+        seen = self.router_load()
         instance = self.router.start_session(index, peak_context(trace), first)
         plans, waiting = self.router.last_plans, self.router.last_waiting   # tput_opt: the decision's estimates
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
-                          peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live,
+                          peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live, **seen,
                           **({"slot": slot, "scheduled_at": round(scheduled_at, 3)} if slot is not None else {}),
                           **tags)
         context, turn = Context(rng, self.shared_prefix), 0
@@ -377,7 +399,7 @@ class Replayer:
                     return
                 previous = instance
                 if turn > 0:
-                    plans = None
+                    plans, seen = None, self.router_load()
                     if t["calls"]:   # (a turn without LLM calls has nothing to place)
                         instance = self.router.next_turn(index, previous, turn_context(t))
                         plans, waiting = self.router.last_plans, self.router.last_waiting
@@ -386,7 +408,7 @@ class Replayer:
                     self.router.turn_started(index, instance, turn_context(t))
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
-                                  context_tokens=turn_context(t),
+                                  context_tokens=turn_context(t), **seen,
                                   **({"tput_plans": [[round(x, 3) for x in plan] for plan in plans],
                                       "tput_waiting_tokens": waiting}
                                      if self.router.policy == "tput_opt" and plans else {}),
@@ -661,7 +683,7 @@ if __name__ == "__main__":
                         "fits in this many tokens, e.g. the server's max model len")
     p.add_argument("--system-prompt", help="text file whose tokens start every agent's context "
                                            "(e.g. from traces/fetch_openhands_prompt.py)")
-    p.add_argument("--policy", choices=["sticky", "least_loaded", "threshold", "adversarial", "tput_opt"],
+    p.add_argument("--policy", choices=["sticky", "least_loaded", "least_context", "threshold", "adversarial", "tput_opt"],
                    default="sticky")
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")

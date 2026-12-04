@@ -282,8 +282,12 @@ later turn, for that whole turn (all its LLM calls). A turn's context is the pro
 length of its first call (`context_tokens` in `turn_start`): the session state the turn starts from.
 
     --policy sticky         first turn round robin over the instances; then stay (never moves)
-    --policy least_loaded   first turn on the instance with the fewest active sessions;
-                            then the instance with the fewest calls in progress
+    --policy least_loaded   first turn on the instance with the fewest sessions; then the instance
+                            with the fewest calls in progress (ties: stay put)
+    --policy least_context  every turn (the first too) goes to the instance with the least active
+                            context: the sum of the contexts of its active sessions (ties: stay put; a
+                            new session: the lowest index). Like least_loaded, but it knows how big
+                            each session is, not only how many there are
     --policy threshold      first turn as least_loaded; then stay, unless another instance has at
                             least --move-threshold (default 2) fewer calls in progress
     --policy adversarial    exactly 2 instances: a session whose peak context (the largest context any of
@@ -296,9 +300,13 @@ length of its first call (`context_tokens` in `turn_start`): the session state t
     --policy tput_opt       every turn (the first too) goes where the estimated total decode throughput of all
                             instances is highest (details below); needs --decode-profile.
 
-tput_opt estimates an instance's decode throughput from its sessions that are in a turn: from the turn's
-start until its last call and tool time are done, so also while they wait on tool calls (they will decode
-again soon); sessions between turns (think time) do not count. A session's context is its prompt plus the
+A session is *active* on an instance from the moment one of its turns is routed there until that turn's
+last call and tool time are done: while its calls run, wait in vLLM's queue, wait for their KV, or wait on
+tool calls (it will decode again soon). Sessions between turns (think time) are not active. Each
+`session_start` and `turn_start` records what the router saw just before placing the turn, per instance:
+`calls_in_flight` and `active_context_tokens` (the sum of its active sessions' contexts).
+
+tput_opt estimates an instance's decode throughput from its active sessions. A session's context is its prompt plus the
 tokens generated so far while a call runs, and its latest context (last prompt + output) while it waits on
 tools. Each decode step makes one token per running sequence and takes
 `T(C) = t_min + (t_max - t_min) * C / c_max` for `C` context tokens in the batch, so the instance makes

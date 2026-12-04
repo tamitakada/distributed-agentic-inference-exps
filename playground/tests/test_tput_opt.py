@@ -1,4 +1,5 @@
-"""Unit tests of the tput_opt policy's estimate and decision rule (no servers, no GPU).
+"""Unit tests of the routing policies' decision rules: tput_opt's estimate and rule, least_context, and
+least_loaded's tie-break (no servers, no GPU).
 
     python3 tests/test_tput_opt.py -v
 """
@@ -161,6 +162,55 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual((r.assigned[first], r.assigned[moved]), (set(), {7}))
         r.end_session(7, moved)
         self.assertEqual(r.assigned, [set(), set()])
+
+
+class LeastPolicyTests(unittest.TestCase):
+    def test_least_loaded_stays_put_on_a_tie(self):
+        r = Router(2, "least_loaded")
+        r.call_started(0, "a", 1_000)
+        r.call_started(1, "b", 1_000)
+        self.assertEqual(r.choose(home=1, context=1_000), 1)               # 1 call each: stay (was: instance 0)
+        self.assertEqual(r.choose(home=0, context=1_000), 0)
+        r.call_finished(0, "a")
+        self.assertEqual(r.choose(home=1, context=1_000), 0)               # strictly fewer: move
+
+    def test_least_context_goes_by_size_not_count(self):
+        r = Router(2, "least_context")
+        r.turn_started("big", 0, 150_000)                                 # one big session...
+        for k in range(3):
+            r.turn_started(f"small{k}", 1, 10_000)                         # ...against three small ones
+        self.assertEqual(r.active_context, [150_000, 30_000])
+        self.assertEqual(r.choose(home=0, context=5_000), 1)
+        least_loaded = Router(2, "least_loaded")
+        least_loaded.assigned = [{"big"}, {"small0", "small1", "small2"}]
+        self.assertEqual(least_loaded.start_session("new", 5_000, 5_000), 0)   # by count, it picks the big one
+
+    def test_least_context_ties(self):
+        r = Router(2, "least_context")
+        self.assertEqual(r.choose(home=1, context=1_000), 1)               # equal: stay put
+        self.assertEqual(r.start_session("new", 1_000, 1_000), 0)           # a new session: the lowest index
+
+    def test_active_means_routed_and_not_finished(self):
+        r = Router(2, "least_context")
+        r.turn_started("queued", 0, 40_000)                                # routed, its call not sent/started yet
+        self.assertEqual(r.active_context, [40_000, 0])                    # (queued in vLLM, or waiting for KV)
+        r.call_started(0, "queued", 40_000)
+        r.call_progress(0, "queued", 500)                                  # decoding: its context grows
+        self.assertEqual(r.active_context, [40_500, 0])
+        r.call_finished(0, "queued")                                       # waiting on a tool: still active
+        self.assertEqual(r.active_context, [40_500, 0])
+        r.turn_ended("queued", 0)                                          # between turns: not active
+        self.assertEqual(r.active_context, [0, 0])
+
+    def test_least_context_follows_sessions_moving(self):
+        r = Router(2, "least_context")
+        first = r.start_session(1, 50_000, 50_000)
+        r.turn_started(1, first, 50_000)
+        r.turn_ended(1, first)
+        r.turn_started("other", first, 20_000)                             # the session's home is busier now
+        moved = r.next_turn(1, first, 60_000)
+        self.assertEqual((first, moved), (0, 1))
+        self.assertEqual(r.assigned, [set(), {1}])
 
 
 if __name__ == "__main__":
