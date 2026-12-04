@@ -15,9 +15,10 @@ while the instances keep up, and without bound when they are overloaded (session
 With --warm-start, the first N sessions start part-way through their lives instead of at their first
 turn (see warm_turn), as in a system that has been running for long: from the start, the sessions are
 of all ages, so the load is roughly flat instead of growing for hours as every session ages from its
-first turn. Each one prefills its context once (nothing of it is cached yet), so its first turn is a
-warm-up: the run writes a measurement_start event once every one of them has finished its first turn
-(or ended); measure from there.
+first turn. Each one prefills its context once (nothing of it is cached yet) in its first call: the
+run writes a measurement_start event once every one of them has finished its first call (or ended);
+measure from there. The calls of their first turns are marked warmup: true in calls.jsonl (they may
+run on past measurement_start), so they can be left out wherever they happen.
 The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
 Each session replays its turns:
@@ -67,7 +68,8 @@ loaded from the shared pool (--on-move wait; this may wait for the emulated netw
 
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, ...
-  calls.jsonl    one line per LLM call: instance, moved (true on the first call of a turn that moved the
+  calls.jsonl    one line per LLM call: instance, warmup (true for the calls of a --warm-start session's
+                 first turn), moved (true on the first call of a turn that moved the
                  session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
   events.jsonl   per session: session_start (instance, peak_context_tokens, live_sessions: sessions
@@ -402,14 +404,14 @@ class Replayer:
         self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
         self.background = set()            # migration_end lookups still running
         self.live = self.max_live = 0      # sessions running now / at most
-        self.warming = set()               # --warm-start: sessions whose first turn has not finished yet
+        self.warming = set()               # --warm-start: sessions whose first call has not finished yet
 
     def router_load(self):
         """What the router saw when it placed a turn (recorded with the decision), per instance."""
         return {"calls_in_flight": list(self.router.in_flight), "active_context_tokens": self.router.active_context}
 
-    def first_turn_over(self, index):
-        """A warm-start session finished its first turn (or ended): once all have, measuring starts."""
+    def first_call_over(self, index):
+        """A warm-start session finished its first call (or ended): once all have, measuring starts."""
         if index in self.warming:
             self.warming.discard(index)
             if not self.warming:
@@ -417,6 +419,7 @@ class Replayer:
 
     async def session(self, index, trace, rng, slot=None, scheduled_at=None, first_turn=0):
         tags = {"session": index, "session_id": trace["session_id"]}
+        warm = index in self.warming
         self.live += 1
         self.max_live = max(self.max_live, self.live)
         # where the session's turns run (and its KV is)
@@ -427,7 +430,7 @@ class Replayer:
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
                           peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live, **seen,
                           **({"slot": slot, "scheduled_at": round(scheduled_at, 3)} if slot is not None else {}),
-                          **({"first_turn": first_turn} if index in self.warming else {}), **tags)
+                          **({"first_turn": first_turn} if warm else {}), **tags)
         context, turn = Context(rng, self.shared_prefix), 0
         try:
             for turn, t in enumerate(trace["turns"]):
@@ -456,17 +459,17 @@ class Replayer:
                                      if self.router.policy == "tput_opt" and plans else {}),
                                   **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
                 llm_calls = await self.agent(t["calls"], context, rng, instance, moved_from,
-                                             {**tags, "turn": turn, "agent": "main"})
+                                             {**tags, "turn": turn, "agent": "main",
+                                              "warmup": warm and turn == first_turn})
                 self.router.turn_ended(index, instance)
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
-                self.first_turn_over(index)
             self.events.write(event="session_end", time=time.time(), **tags)
         except asyncio.CancelledError:   # replay time limit reached
             self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
             raise
         finally:
-            self.first_turn_over(index)
+            self.first_call_over(index)
             self.live -= 1
             self.router.end_session(index, instance)
 
@@ -477,6 +480,7 @@ class Replayer:
         for i, call in enumerate(calls):
             moved = moved_from is not None and i == 0
             record = await self.llm_call(call, context, instance, moved, {**tags, "call": i})
+            self.first_call_over(tags["session"])
             if moved:   # find out in the background when the KV was ready here; don't delay the session
                 task = asyncio.create_task(self.migration_end(record, moved_from, tags))
                 self.background.add(task)

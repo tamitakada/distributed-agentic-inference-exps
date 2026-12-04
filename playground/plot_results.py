@@ -11,7 +11,8 @@ Writes to --out:
   live_sessions.png  sessions running at each session start (with --slots: how far above the slots)
 Only calls with status "ok" count; turns with any other call are left out. For a run with a
 measurement_start event (replay.py --warm-start), the CDFs only count calls and turns that started at or
-after it, and the plots over time mark it with a dotted vertical line. Needs matplotlib.
+after it and are not warm-up (calls marked warmup: the first turns of warm-started sessions), and the
+plots over time mark it with a dotted vertical line. Needs matplotlib.
 """
 import argparse
 import collections
@@ -29,7 +30,7 @@ def load(folder):
     config = json.load(open(os.path.join(folder, "config.json")))
     marks = [e["time"] for e in events if e["event"] == "measurement_start"]
     measure_from = marks[0] if marks else config["start_time"]
-    measured = [c for c in calls if c["start_time"] >= measure_from]
+    measured = [c for c in calls if c["start_time"] >= measure_from and not c.get("warmup")]
     return ([c for c in measured if c["status"] == "ok"], calls, config["start_time"], events, config.get("slots"),
             measure_from - config["start_time"], measured)
 

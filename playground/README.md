@@ -137,15 +137,16 @@ at once. With `--warm-start`, the first N sessions start part-way through their 
   the slot schedule uses the time left from that turn on; sessions that replace them start at turn 0;
 - `session_start` records the starting turn as `first_turn`.
 
-Nothing of a warm session's earlier context is cached anywhere, so its first turn prefills that whole
+Nothing of a warm session's earlier context is cached anywhere, so its first call prefills that whole
 context: a burst of prefill and cache misses at the start, which is not what the policies should be judged
-on. The run writes a `measurement_start` event once every warm session has finished its first turn (or
-ended): measure from there. `plot_results.py` does: its CDFs only count calls and turns that started at or
-after it, and its plots over time mark it. The first turns can be long (minutes), so measuring may start a
-few minutes in; spreading the first N starts with `--mean-interarrival` (e.g. 2-5 s) keeps the prefill
-burst manageable.
+on. The run writes a `measurement_start` event once every warm session has finished its first call (or
+ended): measure from there. The calls of the warm sessions' first turns are marked `warmup: true` in
+`calls.jsonl` (they can run on past `measurement_start`: turns can last many minutes), so leave them out
+too. `plot_results.py` does both: its CDFs only count calls and turns that started at or after
+`measurement_start` and are not warm-up, and its plots over time mark it. Spreading the first N starts with
+`--mean-interarrival` (e.g. 5 s) keeps the prefill burst manageable.
 
-    ... --slots 17 --warm-start --mean-interarrival 3 --duration 1200 --seed 0
+    ... --slots 10 --warm-start --mean-interarrival 5 --duration 900 --seed 0
 
 ## Modeling decisions
 

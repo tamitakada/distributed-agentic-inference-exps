@@ -25,7 +25,7 @@ actually received:
   - least_loaded and least_context: every placement follows the rule, from what the router saw then
     (calls in flight / active context, recorded with each decision); ties stay put
   - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
-    of them finished its first turn
+    of them finished its first call; the calls of their first turns are marked warmup
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -352,11 +352,12 @@ def check_least(events, policy):
     print(f"   ({ties} placements were ties)")
 
 
-def check_warm_start(events, config, slots):
+def check_warm_start(calls, events, config, slots):
     """--warm-start: the first `slots` sessions start at replay.warm_turn's turn (its own seeded random
     stream), skip the turns before it and start it at once without moving; later sessions start at turn
     0; the schedule uses the time left from each first turn; measurement_start comes once, when the
-    last of the warm sessions finished its first turn (or ended)."""
+    last of the warm sessions finished its first call (or ended); exactly the calls of the warm
+    sessions' first turns are marked warmup."""
     sys.path.insert(0, os.path.dirname(R))
     from replay import start_times, warm_turn
     order = [json.loads(line) for line in open("traces.jsonl")]
@@ -382,13 +383,17 @@ def check_warm_start(events, config, slots):
     check([(starts[i]["slot"], starts[i]["scheduled_at"]) for i in sorted(starts)] ==
           [(slot, round(t, 3)) for t, slot in expected[:len(starts)]], "slots free up by the time left from each first turn")
     over = []
-    for i in range(slots):
-        end = [e["time"] for e in events if e.get("session") == i and (
-            e["event"] == "turn_end" and e["turn"] == firsts[i] or e["event"] in ("session_end", "session_clipped", "session_cut"))]
+    for i in range(slots):   # when session i's first call ended (its record is written then), or the session did
+        end = [c["start_time"] + c["e2e_s"] for c in calls if c["session"] == i and c["turn"] == firsts[i] and c["call"] == 0
+               and c["e2e_s"] is not None]
+        end += [e["time"] for e in events if e.get("session") == i and e["event"] in ("session_end", "session_clipped", "session_cut")]
         over.append(min(end))
     marks = [e["time"] for e in events if e["event"] == "measurement_start"]
     check(len(marks) == 1 and abs(marks[0] - max(over)) < 0.05,
-          f"measurement_start once, when the last warm session's first turn ended ({marks} vs {max(over):.3f})")
+          f"measurement_start once, when the last warm session's first call ended ({marks} vs {max(over):.3f})")
+    expected_warmup = {(c["session"], c["turn"], c["call"]) for c in calls if c["session"] < slots and c["turn"] == firsts[c["session"]]}
+    check({(c["session"], c["turn"], c["call"]) for c in calls if c["warmup"]} == expected_warmup and expected_warmup,
+          f"exactly the {len(expected_warmup)} calls of the warm sessions' first turns are marked warmup")
 
 
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
@@ -509,7 +514,7 @@ try:
     calls, events, received, proc, _ = run("warm", PORTS, "--policy", "least_context", "--slots", "3", "--warm-start",
                                            duration=60, interarrival=0.2)
     common(calls, events, received, proc, PORTS)
-    check_warm_start(events, json.load(open("out_warm/config.json")), slots=3)
+    check_warm_start(calls, events, json.load(open("out_warm/config.json")), slots=3)
     nowarm = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
                              "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--warm-start"], capture_output=True, text=True)
     check(nowarm.returncode != 0 and "--warm-start needs --slots" in nowarm.stderr, "--warm-start without --slots is refused")
