@@ -23,7 +23,7 @@ tests/
   test_kv_pool_unit.py     unit tests (no GPU): pool, per-site capacity, emulated network, tier, stress
   test_replay_routing.py   routing tests (no GPU, mock servers)
   test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
-  test_slots.py            the --slots start schedule (no GPU)
+  test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
   test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
   test_kv_pool.sh          end-to-end, one instance (step 1)      + check_kv_pool.py (shared helpers)
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
@@ -122,6 +122,30 @@ level while the instances keep up, and without bound when they are overloaded. H
 direct measure of how much a policy slows sessions down; `plot_results.py` plots it (`live_sessions.png`).
 The end-of-run summary prints the maximum. Compare policies over the same window after the first N have
 started.
+
+### Warm start: `--warm-start` (with `--slots`)
+
+A plain run starts every session at its first turn, so all sessions are young at once: their contexts are
+still small, and they grow together for about a session's lifetime (hours), so the load keeps rising
+through any run of reasonable length. A system that has been running for long has sessions of every age
+at once. With `--warm-start`, the first N sessions start part-way through their lives instead:
+
+- each one starts at the turn going on at a moment chosen uniformly over its life (its think and tool time,
+  up to any turn that would be clipped), so a session is caught in a long turn more often than in a short
+  one (`replay.warm_turn`); the turns before it are skipped, and it starts at once (no think time);
+- the choice has its own random stream (from `--seed`), so every policy gets the same starting turns, and
+  the slot schedule uses the time left from that turn on; sessions that replace them start at turn 0;
+- `session_start` records the starting turn as `first_turn`.
+
+Nothing of a warm session's earlier context is cached anywhere, so its first turn prefills that whole
+context: a burst of prefill and cache misses at the start, which is not what the policies should be judged
+on. The run writes a `measurement_start` event once every warm session has finished its first turn (or
+ended): measure from there. `plot_results.py` does: its CDFs only count calls and turns that started at or
+after it, and its plots over time mark it. The first turns can be long (minutes), so measuring may start a
+few minutes in; spreading the first N starts with `--mean-interarrival` (e.g. 2-5 s) keeps the prefill
+burst manageable.
+
+    ... --slots 17 --warm-start --mean-interarrival 3 --duration 1200 --seed 0
 
 ## Modeling decisions
 

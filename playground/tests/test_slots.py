@@ -1,4 +1,4 @@
-"""Unit tests of the session start schedule (replay.py --slots; no servers, no GPU).
+"""Unit tests of the session start schedule (replay.py --slots, --warm-start; no servers, no GPU).
 
     python3 tests/test_slots.py -v
 """
@@ -9,7 +9,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "replay"))
-from replay import idle_time, start_times  # noqa: E402  (needs the path above)
+from replay import idle_time, start_times, warm_turn  # noqa: E402  (needs the path above)
 
 
 def session(*turns):
@@ -89,6 +89,41 @@ class StartTimeTests(unittest.TestCase):
         order = [s, s]
         self.assertEqual(start_times(order, 1, random.Random(0), slots=1, max_model_len=100)[1], (25, 0))
         self.assertEqual(start_times(order, 1, random.Random(0), slots=1, max_model_len=1000)[1], (125, 0))
+
+
+class WarmStartTests(unittest.TestCase):
+    def test_idle_time_from_a_later_turn_skips_the_earlier_ones_and_its_think_time(self):
+        s = session((0, 10, [1, 2]), (30, 10, [4]), (5, 10, [6]))
+        self.assertEqual(idle_time(s, 100, first_turn=0), 48)
+        self.assertEqual(idle_time(s, 100, first_turn=1), 4 + 5 + 6)       # starts at once: no think time
+        self.assertEqual(idle_time(s, 100, first_turn=2), 6)
+
+    def test_a_turn_is_picked_in_proportion_to_its_time(self):
+        s = session((0, 10, [10]), (20, 10, [10]), (50, 10, [10]))      # spans of 10, 30 and 60 s
+        rng = random.Random(5)
+        picks = [warm_turn(s, 100, rng) for _ in range(20_000)]
+        for turn, share in [(0, 0.1), (1, 0.3), (2, 0.6)]:
+            self.assertAlmostEqual(picks.count(turn) / len(picks), share, delta=0.015)
+
+    def test_never_picks_a_clipped_turn_or_one_after_it(self):
+        s = session((0, 10, [10]), (20, 500, [10]), (50, 10, [100]))     # turn 1 does not fit
+        rng = random.Random(1)
+        self.assertEqual({warm_turn(s, 100, rng) for _ in range(500)}, {0})
+
+    def test_a_session_without_idle_time_starts_at_its_first_turn(self):
+        self.assertEqual(warm_turn(session((0, 10, [0])), 100, random.Random(0)), 0)
+
+    def test_slots_free_up_by_the_time_left_from_the_first_turn(self):
+        s = session((0, 10, [5]), (20, 10, [100]))
+        order = [s, s]
+        self.assertEqual(start_times(order, 1, random.Random(0), slots=1, first_turns=[1, 0])[1], (100, 0))
+        self.assertEqual(start_times(order, 1, random.Random(0), slots=1)[1], (125, 0))
+
+    def test_the_poisson_start_times_do_not_change(self):
+        order = sessions(30)
+        cold = start_times(order, 10, random.Random(7), slots=8)
+        warm = start_times(order, 10, random.Random(7), slots=8, first_turns=[1] * 8 + [0] * 22)
+        self.assertEqual(cold[:8], warm[:8])
 
 
 if __name__ == "__main__":

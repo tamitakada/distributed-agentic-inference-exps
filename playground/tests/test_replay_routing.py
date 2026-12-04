@@ -24,6 +24,8 @@ actually received:
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
   - least_loaded and least_context: every placement follows the rule, from what the router saw then
     (calls in flight / active context, recorded with each decision); ties stay put
+  - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
+    of them finished its first turn
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -350,6 +352,45 @@ def check_least(events, policy):
     print(f"   ({ties} placements were ties)")
 
 
+def check_warm_start(events, config, slots):
+    """--warm-start: the first `slots` sessions start at replay.warm_turn's turn (its own seeded random
+    stream), skip the turns before it and start it at once without moving; later sessions start at turn
+    0; the schedule uses the time left from each first turn; measurement_start comes once, when the
+    last of the warm sessions finished its first turn (or ended)."""
+    sys.path.insert(0, os.path.dirname(R))
+    from replay import start_times, warm_turn
+    order = [json.loads(line) for line in open("traces.jsonl")]
+    rng = random.Random(config["seed"])
+    rng.shuffle(order)                     # (rng is now where replay.py's schedule starts)
+    warm_rng = random.Random(f"{config['seed']}-warm")
+    firsts = [warm_turn(order[i], config["max_model_len"], warm_rng) for i in range(slots)]
+    starts = {e["session"]: e for e in events if e["event"] == "session_start"}
+    check([starts[i].get("first_turn") for i in range(slots)] == firsts and any(firsts),
+          f"the first {slots} sessions start at their warm_turn: {firsts}")
+    check(all("first_turn" not in e for i, e in starts.items() if i >= slots), "later sessions start at turn 0")
+    turns = collections.defaultdict(list)
+    for e in events:
+        if e["event"] == "turn_start":
+            turns[e["session"]].append(e)
+    check(all(min(t["turn"] for t in turns[i]) == (firsts[i] if i < slots else 0) for i in turns),
+          "no session plays a turn before its first turn")
+    first_events = [min(turns[i], key=lambda t: t["turn"]) for i in range(slots) if turns[i]]
+    check(all("moved_from" not in t and t["time"] - starts[t["session"]]["time"] < 0.05 for t in first_events),
+          "a warm session starts its first turn at once (no think time), where it was placed")
+    expected = start_times(order, config["mean_interarrival"], rng, slots, config["max_model_len"],
+                           firsts + [0] * (len(order) - slots))
+    check([(starts[i]["slot"], starts[i]["scheduled_at"]) for i in sorted(starts)] ==
+          [(slot, round(t, 3)) for t, slot in expected[:len(starts)]], "slots free up by the time left from each first turn")
+    over = []
+    for i in range(slots):
+        end = [e["time"] for e in events if e.get("session") == i and (
+            e["event"] == "turn_end" and e["turn"] == firsts[i] or e["event"] in ("session_end", "session_clipped", "session_cut"))]
+        over.append(min(end))
+    marks = [e["time"] for e in events if e["event"] == "measurement_start"]
+    check(len(marks) == 1 and abs(marks[0] - max(over)) < 0.05,
+          f"measurement_start once, when the last warm session's first turn ended ({marks} vs {max(over):.3f})")
+
+
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
 make_inputs()
 procs = [subprocess.Popen([sys.executable, "mock_vllm.py", str(p), "4096"], stderr=subprocess.DEVNULL) for p in PORTS]
@@ -465,6 +506,13 @@ try:
         check_slots(events, json.load(open(f"out_slots_{policy}/config.json")), proc, slots=3)
         schedules.append([(e["session"], e["slot"], e["scheduled_at"]) for e in events if e["event"] == "session_start"])
     check(sorted(schedules[0]) == sorted(schedules[1]), "both policies got exactly the same arrivals (session, slot, time)")
+    calls, events, received, proc, _ = run("warm", PORTS, "--policy", "least_context", "--slots", "3", "--warm-start",
+                                           duration=60, interarrival=0.2)
+    common(calls, events, received, proc, PORTS)
+    check_warm_start(events, json.load(open("out_warm/config.json")), slots=3)
+    nowarm = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
+                             "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--warm-start"], capture_output=True, text=True)
+    check(nowarm.returncode != 0 and "--warm-start needs --slots" in nowarm.stderr, "--warm-start without --slots is refused")
     nslots = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
                              "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--slots", "0"], capture_output=True, text=True)
     check(nslots.returncode != 0 and "--slots" in nslots.stderr, "--slots 0 is refused")

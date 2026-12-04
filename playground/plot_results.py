@@ -9,7 +9,9 @@ Writes to --out:
   turn_cdf.png     CDF of per-turn LLM latency: the sum of the end-to-end latencies of a turn's calls
                    (tool and think time come from the trace, so they are left out)
   live_sessions.png  sessions running at each session start (with --slots: how far above the slots)
-Only calls with status "ok" count; turns with any other call are left out. Needs matplotlib.
+Only calls with status "ok" count; turns with any other call are left out. For a run with a
+measurement_start event (replay.py --warm-start), the CDFs only count calls and turns that started at or
+after it, and the plots over time mark it with a dotted vertical line. Needs matplotlib.
 """
 import argparse
 import collections
@@ -25,7 +27,11 @@ def load(folder):
     calls = [json.loads(line) for line in open(os.path.join(folder, "calls.jsonl"))]
     events = [json.loads(line) for line in open(os.path.join(folder, "events.jsonl"))]
     config = json.load(open(os.path.join(folder, "config.json")))
-    return [c for c in calls if c["status"] == "ok"], calls, config["start_time"], events, config.get("slots")
+    marks = [e["time"] for e in events if e["event"] == "measurement_start"]
+    measure_from = marks[0] if marks else config["start_time"]
+    measured = [c for c in calls if c["start_time"] >= measure_from]
+    return ([c for c in measured if c["status"] == "ok"], calls, config["start_time"], events, config.get("slots"),
+            measure_from - config["start_time"], measured)
 
 
 def throughput(calls, start, width):
@@ -52,12 +58,14 @@ def total(bins):
     return summed
 
 
-def plot_lines(path, title, lines, width):
-    """One throughput figure; lines: (label, {bin: tokens}, style)."""
+def plot_lines(path, title, lines, width, marks=()):
+    """One throughput figure; lines: (label, {bin: tokens}, style); marks: times for a dotted vertical line."""
     xs = sorted({b for _, ys, _ in lines for b in ys})
     fig, ax = plt.subplots(figsize=(9, 4))
     for label, ys, style in lines:
         ax.plot([b * width for b in xs], [ys.get(b, 0) / width for b in xs], style, label=label)
+    for t in marks:
+        ax.axvline(t, color="gray", linestyle=":", linewidth=1)
     ax.set(xlabel="time since start (s)", ylabel="decode tokens/s", title=title)
     ax.legend()
     fig.tight_layout()
@@ -83,16 +91,18 @@ def main():
         name = os.path.basename(os.path.normpath(f))
         runs[name if name not in runs else f"{name}_{len(runs)}"] = load(f)
 
-    totals = []
-    for name, (ok, _, start, _, _) in runs.items():
-        bins = throughput(ok, start, args.bin)
+    totals, marks = [], {name: [run[5]] if run[5] > 0 else [] for name, run in runs.items()}
+    for name, (_, every, start, _, _, _, _) in runs.items():
+        bins = throughput([c for c in every if c["status"] == "ok"], start, args.bin)   # (the whole run)
         totals.append((name, total(bins), "-"))
         plot_lines(os.path.join(args.out, f"throughput_{name}.png"), f"Decode throughput: {name}",
-                   [("total", total(bins), "-")] + [(f"instance {i}", bins[i], "--") for i in sorted(bins)], args.bin)
-    plot_lines(os.path.join(args.out, "throughput.png"), "Decode throughput (total)", totals, args.bin)
+                   [("total", total(bins), "-")] + [(f"instance {i}", bins[i], "--") for i in sorted(bins)], args.bin,
+                   marks[name])
+    plot_lines(os.path.join(args.out, "throughput.png"), "Decode throughput (total)", totals, args.bin,
+               sorted({t for ts in marks.values() for t in ts}))
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
-    for name, (ok, _, _, _, _) in runs.items():
+    for name, (ok, _, _, _, _, _, _) in runs.items():
         cdf(ax1, [c["ttft_s"] for c in ok], name)
         cdf(ax2, [c["tpot_s"] for c in ok if c["tpot_s"] is not None], name)   # (none for 1-token outputs)
     ax1.set(xlabel="TTFT (s)", ylabel="fraction of calls", title="Per-call TTFT")
@@ -102,23 +112,27 @@ def main():
     fig.savefig(os.path.join(args.out, "call_cdf.png"), dpi=150)
 
     fig, ax = plt.subplots(figsize=(6, 4))
-    for name, (_, every, _, _, _) in runs.items():
+    for name, (_, _, _, _, _, _, measured) in runs.items():
         turns = collections.defaultdict(list)
-        for c in every:
+        for c in measured:
             turns[(c["session"], c["turn"])].append(c)
-        cdf(ax, [sum(c["e2e_s"] for c in cs) for cs in turns.values() if all(c["status"] == "ok" for c in cs)], name)
+        cdf(ax, [sum(c["e2e_s"] for c in cs) for cs in turns.values()
+                 if all(c["status"] == "ok" for c in cs) and min(c["call"] for c in cs if c["agent"] == "main") == 0], name)
     ax.set(xlabel="LLM latency per turn (s)", ylabel="fraction of turns", title="Per-turn LLM latency")
     ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "turn_cdf.png"), dpi=150)
 
     fig, ax = plt.subplots(figsize=(9, 4))
-    for name, (_, _, start, events, slots) in runs.items():
+    for name, (_, _, start, events, slots, measure_from, _) in runs.items():
         starts = [e for e in events if e["event"] == "session_start" and "live_sessions" in e]
         line, = ax.step([e["time"] - start for e in starts], [e["live_sessions"] for e in starts], where="post", label=name)
         if slots:
             ax.axhline(slots, color=line.get_color(), linestyle=":", linewidth=1)
-    ax.set(xlabel="time since start (s)", ylabel="live sessions", title="Live sessions (dotted: --slots)")
+        if measure_from > 0:
+            ax.axvline(measure_from, color=line.get_color(), linestyle=":", linewidth=1)
+    ax.set(xlabel="time since start (s)", ylabel="live sessions",
+           title="Live sessions (dotted: --slots, and the measurement start)")
     ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "live_sessions.png"), dpi=150)

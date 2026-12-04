@@ -3,7 +3,7 @@
 Usage:
     python3 replay/replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
-        [--slots N] [--policy sticky|least_loaded|threshold|adversarial|tput_opt] [--on-move wait|recompute] [--system-prompt FILE]
+        [--slots N [--warm-start]] [--policy sticky|least_loaded|threshold|adversarial|tput_opt] [--on-move wait|recompute] [--system-prompt FILE]
 
 Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order.
 With --slots N, only the first N sessions start that way, one per slot; after that, each new session
@@ -12,6 +12,12 @@ if every LLM call took no time (its think and tool times from the trace). So the
 on the trace and the seed, the same for every policy, and about N sessions are live. A session slowed
 down by its LLM calls runs past its slot's end, so the live count rises above N: by a steady amount
 while the instances keep up, and without bound when they are overloaded (session_start records it).
+With --warm-start, the first N sessions start part-way through their lives instead of at their first
+turn (see warm_turn), as in a system that has been running for long: from the start, the sessions are
+of all ages, so the load is roughly flat instead of growing for hours as every session ages from its
+first turn. Each one prefills its context once (nothing of it is cached yet), so its first turn is a
+warm-up: the run writes a measurement_start event once every one of them has finished its first turn
+(or ended); measure from there.
 The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
 Each session replays its turns:
@@ -66,14 +72,15 @@ Outputs in --out-dir:
                  latency breakdown, token counts, prefix-cache hits
   events.jsonl   per session: session_start (instance, peak_context_tokens, live_sessions: sessions
                  running, this one included; with --slots also slot and scheduled_at, seconds after
-                 the run's start) / turn_start (instance,
+                 the run's start; with --warm-start also first_turn) / turn_start (instance,
                  context_tokens; moved_from on a move). Both also record what the router saw just
                  before placing the turn, per instance: calls_in_flight and active_context_tokens
                  (the sum of the contexts of its active sessions, see Router.turn_started); tput_opt: tput_plans, the estimated tok/s of
                  every instance under each plan, plan i = the turn runs on instance i, and
                  tput_waiting_tokens, the context waiting at instance i under plan i) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
-                 session_clipped / session_cut; per run: sessions_exhausted / run_end
+                 session_clipped / session_cut; per run: measurement_start (--warm-start) /
+                 sessions_exhausted / run_end
 
 migration_end, one per move: `time` is when the session's KV became usable at the new instance.
   kv "loaded" (--on-move wait with a shared pool): the end of the moved call's wait for the pool/network
@@ -303,25 +310,48 @@ def peak_context(trace):
     return max((turn["max_context"] for turn in trace["turns"]), default=0)
 
 
-def idle_time(trace, max_model_len):
-    """How long a session would last if every LLM call took no time: its think and tool times, up to
-    the turn where it gets clipped (a call longer than max_model_len), as the replay does."""
+def idle_time(trace, max_model_len, first_turn=0):
+    """How long a session would last if every LLM call took no time: its think and tool times from
+    `first_turn` on (that turn starts at once: no think time), up to the turn where it gets clipped (a
+    call longer than max_model_len), as the replay does."""
     total = 0.0
-    for turn in trace["turns"]:
-        total += turn["think_time"]
+    for k, turn in enumerate(trace["turns"][first_turn:], first_turn):
+        if k > first_turn:
+            total += turn["think_time"]
         if turn["max_context"] > max_model_len:
             break
         total += sum(call["tool_idle"] for call in turn["calls"])
     return total
 
 
-def start_times(order, mean_interarrival, rng, slots=None, max_model_len=math.inf):
+def warm_turn(trace, max_model_len, rng):
+    """The turn a session starts at with --warm-start: the one going on at a moment chosen uniformly
+    over the session's life (its think and tool time, the turns before any clipped one), so a session
+    is caught in a long turn more often than in a short one, as in a system that has been running for
+    long. A moment in a turn's think time or tool time starts the session at that turn."""
+    spans = []   # (turn, its think + tool time)
+    for k, turn in enumerate(trace["turns"]):
+        if turn["max_context"] > max_model_len:
+            break
+        spans.append((k, turn["think_time"] + sum(call["tool_idle"] for call in turn["calls"])))
+    total = sum(length for _, length in spans)
+    if total <= 0:
+        return 0
+    moment = rng.uniform(0, total)
+    for k, length in spans:
+        if moment < length:
+            return k
+        moment -= length
+    return spans[-1][0]
+
+
+def start_times(order, mean_interarrival, rng, slots=None, max_model_len=math.inf, first_turns=None):
     """When each session of `order` starts (seconds after the run's start), and the slot it takes.
     Without slots: a Poisson process (slot None). With slots: the first `slots` sessions start as a
     Poisson process, one per slot; each later session takes the slot that frees up first, when it frees
     up (at the earliest when the first `slots` have started). A slot frees up at its session's start
-    plus idle_time, so the schedule depends only on the trace and the seed, never on how fast the
-    instances serve the calls."""
+    plus idle_time (from the session's first turn: first_turns[i], default 0), so the schedule depends
+    only on the trace and the seed, never on how fast the instances serve the calls."""
     times, t, free = [], 0.0, []   # free: heap of (time the slot frees up, slot)
     for i, trace in enumerate(order):
         if slots is None or i < slots:
@@ -332,7 +362,8 @@ def start_times(order, mean_interarrival, rng, slots=None, max_model_len=math.in
             free_at, slot = heapq.heappop(free)
             start = max(free_at, t)
         if slots:
-            heapq.heappush(free, (start + idle_time(trace, max_model_len), slot))
+            first = first_turns[i] if first_turns else 0
+            heapq.heappush(free, (start + idle_time(trace, max_model_len, first), slot))
         times.append((start, slot))
     return times
 
@@ -371,34 +402,45 @@ class Replayer:
         self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
         self.background = set()            # migration_end lookups still running
         self.live = self.max_live = 0      # sessions running now / at most
+        self.warming = set()               # --warm-start: sessions whose first turn has not finished yet
 
     def router_load(self):
         """What the router saw when it placed a turn (recorded with the decision), per instance."""
         return {"calls_in_flight": list(self.router.in_flight), "active_context_tokens": self.router.active_context}
 
-    async def session(self, index, trace, rng, slot=None, scheduled_at=None):
+    def first_turn_over(self, index):
+        """A warm-start session finished its first turn (or ended): once all have, measuring starts."""
+        if index in self.warming:
+            self.warming.discard(index)
+            if not self.warming:
+                self.events.write(event="measurement_start", time=time.time())
+
+    async def session(self, index, trace, rng, slot=None, scheduled_at=None, first_turn=0):
         tags = {"session": index, "session_id": trace["session_id"]}
         self.live += 1
         self.max_live = max(self.max_live, self.live)
         # where the session's turns run (and its KV is)
-        first = turn_context(trace["turns"][0]) if trace["turns"] else 0
+        first = turn_context(trace["turns"][first_turn]) if trace["turns"] else 0
         seen = self.router_load()
         instance = self.router.start_session(index, peak_context(trace), first)
         plans, waiting = self.router.last_plans, self.router.last_waiting   # tput_opt: the decision's estimates
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
                           peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live, **seen,
                           **({"slot": slot, "scheduled_at": round(scheduled_at, 3)} if slot is not None else {}),
-                          **tags)
+                          **({"first_turn": first_turn} if index in self.warming else {}), **tags)
         context, turn = Context(rng, self.shared_prefix), 0
         try:
             for turn, t in enumerate(trace["turns"]):
-                await asyncio.sleep(t["think_time"])
+                if turn < first_turn:   # (--warm-start: the session's life before the run)
+                    continue
+                if turn > first_turn:   # (a session's first turn starts at once)
+                    await asyncio.sleep(t["think_time"])
                 if t["max_context"] > self.max_model_len:
                     self.events.write(event="session_clipped", time=time.time(), turn=turn,
                                       needed_context=t["max_context"], max_model_len=self.max_model_len, **tags)
                     return
                 previous = instance
-                if turn > 0:
+                if turn > first_turn:
                     plans, seen = None, self.router_load()
                     if t["calls"]:   # (a turn without LLM calls has nothing to place)
                         instance = self.router.next_turn(index, previous, turn_context(t))
@@ -418,11 +460,13 @@ class Replayer:
                 self.router.turn_ended(index, instance)
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
+                self.first_turn_over(index)
             self.events.write(event="session_end", time=time.time(), **tags)
         except asyncio.CancelledError:   # replay time limit reached
             self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
             raise
         finally:
+            self.first_turn_over(index)
             self.live -= 1
             self.router.end_session(index, instance)
 
@@ -626,14 +670,21 @@ async def main(args):
         rng.shuffle(order)          # each session at most once
         if args.token_scale != 1:
             order = [scale_trace(trace, args.token_scale) for trace in order]
-        schedule = start_times(order, args.mean_interarrival, rng, args.slots, max_model_len)
+        first_turns = [0] * len(order)
+        if args.warm_start:   # its own random stream: the same starting turns whatever else changes
+            warm_rng = random.Random(f"{args.seed}-warm")
+            for i in range(min(args.slots, len(order))):
+                first_turns[i] = warm_turn(order[i], max_model_len, warm_rng)
+            replayer.warming = set(range(min(args.slots, len(order))))
+            print(f"warm start: the first {len(replayer.warming)} sessions start at turns {first_turns[:args.slots]}")
+        schedule = start_times(order, args.mean_interarrival, rng, args.slots, max_model_len, first_turns)
         tasks, exhausted = [], False
         try:
             async with asyncio.timeout(args.duration):
                 for i, (trace, (at, slot)) in enumerate(zip(order, schedule)):
                     await asyncio.sleep(max(0.0, start + at - time.time()))
                     session_rng = random.Random(f"{args.seed}-{i}")
-                    tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng, slot, at)))
+                    tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng, slot, at, first_turns[i])))
                 exhausted = True
                 replayer.events.write(event="sessions_exhausted", time=time.time(), sessions_started=len(tasks))
                 print(f"ran out of sessions: all {len(order)} sessions of the trace have started "
@@ -670,6 +721,9 @@ if __name__ == "__main__":
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mean-interarrival", type=float, required=True,
                    help="mean seconds between session starts (Poisson process; with --slots, only for the first N)")
+    p.add_argument("--warm-start", action="store_true",
+                   help="with --slots: the first N sessions start part-way through their lives (see warm_turn); "
+                        "measure from the measurement_start event")
     p.add_argument("--slots", type=int, default=None,
                    help="start N sessions as a Poisson process, then a new session each time one of them would "
                         "have ended if its LLM calls took no time (see start_times)")
@@ -702,6 +756,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.slots is not None and args.slots < 1:
         p.error("--slots must be at least 1")
+    if args.warm_start and args.slots is None:
+        p.error("--warm-start needs --slots (it warm-starts the first N sessions)")
     if args.policy == "adversarial" and len(args.url) != 2:
         p.error("--policy adversarial needs exactly 2 instances (--url twice)")
     if args.policy == "tput_opt" and len(args.decode_profile) not in (1, len(args.url)):
