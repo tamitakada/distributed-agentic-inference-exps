@@ -9,7 +9,9 @@ Writes to --out:
   turn_cdf.png     CDF of per-turn LLM latency: the sum of the end-to-end latencies of a turn's calls
                    (tool and think time come from the trace, so they are left out)
   live_sessions.png  sessions running at each session start (with --slots: how far above the slots)
-Only calls with status "ok" count; turns with any other call are left out. For a run with a
+Throughput counts every call's output tokens, including the tokens a call generated before it was cut
+off (partial calls, e.g. aborted at the end of the run). The latency CDFs only count calls with status
+"ok"; turns with any other call are left out. For a run with a
 measurement_start event (replay.py --warm-start), the CDFs only count calls and turns that started at or
 after it and are not warm-up (calls marked warmup: the first turns of warm-started sessions), and the
 plots over time mark it with a dotted vertical line. Needs matplotlib.
@@ -94,7 +96,7 @@ def main():
 
     totals, marks = [], {name: [run[5]] if run[5] > 0 else [] for name, run in runs.items()}
     for name, (_, every, start, _, _, _, _) in runs.items():
-        bins = throughput([c for c in every if c["status"] == "ok"], start, args.bin)   # (the whole run)
+        bins = throughput([c for c in every if c.get("output_tokens") and c["ttft_s"] is not None], start, args.bin)
         totals.append((name, total(bins), "-"))
         plot_lines(os.path.join(args.out, f"throughput_{name}.png"), f"Decode throughput: {name}",
                    [("total", total(bins), "-")] + [(f"instance {i}", bins[i], "--") for i in sorted(bins)], args.bin,

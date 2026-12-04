@@ -69,7 +69,9 @@ loaded from the shared pool (--on-move wait; this may wait for the emulated netw
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, ...
   calls.jsonl    one line per LLM call: instance, warmup (true for the calls of a --warm-start session's
-                 first turn), moved (true on the first call of a turn that moved the
+                 first turn), partial (true for a call that did not finish, e.g. aborted at the end of
+                 the run: its output_tokens are the tokens it generated until then, counted as they
+                 streamed in; null if none came), moved (true on the first call of a turn that moved the
                  session), request_id (vLLM's X-Request-Id, to join with the pool's transfers/waits),
                  latency breakdown, token counts, prefix-cache hits
   events.jsonl   per session: session_start (instance, peak_context_tokens, live_sessions: sessions
@@ -375,10 +377,14 @@ def turn_context(turn):
     return turn["calls"][0]["prompt_tokens"] if turn["calls"] else 0
 
 
-def timing_metrics(t_send, token_times, usage):
-    """Client-side latency breakdown. ttft = queueing + prefill; decode = first -> last token."""
+def timing_metrics(t_send, token_times, usage, received):
+    """Client-side latency breakdown. ttft = queueing + prefill; decode = first -> last token.
+    received: output tokens received so far; the output count when vLLM sent none (the call did not
+    finish: aborted or failed)."""
     prompt = usage.get("prompt_tokens")
     output = usage.get("completion_tokens")
+    if output is None and token_times:
+        output = received
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     m = {"prompt_tokens": prompt, "output_tokens": output, "cached_tokens": cached,
          "cache_hit_rate": cached / prompt if prompt and cached is not None else None,
@@ -551,7 +557,9 @@ class Replayer:
             record["error"] = str(e)[:500]
         finally:
             self.router.call_finished(instance, tags["session"])
-            record.update(timing_metrics(t_send, token_times, usage))
+            record.update(timing_metrics(t_send, token_times, usage,   # (chunks, if the server sent no token ids)
+                                         len(output_ids) or len(token_times)))
+            record["partial"] = record["status"] != "ok"   # output_tokens: what it generated before it stopped
             if self.cache_reported and usage and record["cached_tokens"] is None:   # vLLM omits zero hits
                 record["cached_tokens"], record["cache_hit_rate"] = 0, 0.0
             self.calls.write(**record)

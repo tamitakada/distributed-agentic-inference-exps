@@ -63,6 +63,11 @@ def plot_timeline(events: pd.DataFrame):
     plt.show()
 
 
+def gen_stats_table(dfs: list[pd.DataFrame]):
+    
+
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     
@@ -75,3 +80,4 @@ if __name__ == "__main__":
     if "timeline" in args.plot_types:
         df = pd.read_json(os.path.join(args.path[0], "events.jsonl"), lines=True)
         plot_timeline(df)
+        

@@ -77,11 +77,16 @@ wait
 
 - `calls.jsonl`: one row per LLM call: session/turn/agent/call index, `start_time`, `prompt_tokens`,
   `output_tokens` (from vLLM's usage), `cached_tokens` and `cache_hit_rate`, `ttft_s` (queueing + prefill),
-  `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `instance`, `moved`
-  (true on the first call of a turn that moved the session), `request_id`.
+  `decode_s`, `tpot_s`, `max_itl_s`, `e2e_s`, `status` (`ok` / `error` / `aborted`), `partial` (true for a
+  call that did not finish, e.g. aborted at the end of the run: its `output_tokens` are the tokens it
+  generated until then, counted from the token ids as they streamed in, and its `decode_s`/`tpot_s`/`e2e_s`
+  cover that part; count them in throughput, not in latency), `instance`, `warmup`, `moved` (true on the
+  first call of a turn that moved the session), `request_id`.
 - `events.jsonl`, per session: `session_start` (`instance`, `turns_total`, `peak_context_tokens`, `live_sessions`:
-  sessions running at that moment, this one included; with `--slots` also `slot` and `scheduled_at`), `turn_start` (`turn`, `instance`,
-  `context_tokens`, and `moved_from` when the session moved for this turn), `migration_end` (one per move, see Routing),
+  sessions running at that moment, this one included; with `--slots` also `slot` and `scheduled_at`; with
+  `--warm-start` also `first_turn`), `turn_start` (`turn`, `instance`, `context_tokens`, and `moved_from` when
+  the session moved for this turn; both record `calls_in_flight` and `active_context_tokens`, what the router
+  saw per instance just before placing the turn), `migration_end` (one per move, see Routing),
   `turn_end` (`turn`, `instance`, `llm_calls`, `duration_s`; written once the turn's last call
   and its tool time are done), then one of `session_end`, `session_clipped`
   (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).

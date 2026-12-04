@@ -26,6 +26,8 @@ actually received:
     (calls in flight / active context, recorded with each decision); ties stay put
   - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
     of them finished its first call; the calls of their first turns are marked warmup
+  - finished calls count vLLM's output tokens; a call stopped mid-stream is marked partial and counts the tokens it
+    received (the mocks send 1-3 tokens per chunk and log how many they sent)
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
     write pool-style `waits` records for some calls, a moment after the response, like vLLM) or at its
     send time if it did not wait; with recompute or no pool, at the call's first token
@@ -55,9 +57,15 @@ async def comp(r):
     log.write(json.dumps({"port": port, "request_id": rid, "kv": b.get("kv_transfer_params"), "wait": wait,
                           "prompt_len": len(b["prompt"]), "head": b["prompt"][:40]}) + "\n"); log.flush()
     resp = web.StreamResponse(); await resp.prepare(r); await asyncio.sleep(0.05)
-    for i in range(n):
-        await resp.write(b"data: " + json.dumps({"choices": [{"text": "x", "token_ids": [7]}]}).encode() + b"\n\n")
-        await asyncio.sleep(0.002)
+    sent = 0   # tokens go out 1-3 per chunk, as vLLM merges outputs the client has not read yet
+    try:
+        while sent < n:
+            k = min(n - sent, 1 + sent % 3)
+            await resp.write(b"data: " + json.dumps({"choices": [{"text": "x" * k, "token_ids": [7] * k}]}).encode() + b"\n\n")
+            sent += k
+            await asyncio.sleep(0.002 * k)
+    finally:   # how many tokens went out before the stream ended (the replay may abort it)
+        with open(f"sent_{port}.jsonl", "a") as f: f.write(json.dumps({"request_id": rid, "sent": sent}) + "\n")
     usage = {"prompt_tokens": len(b["prompt"]), "completion_tokens": n}
     await resp.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\ndata: [DONE]\n\n")
     if wait: asyncio.create_task(record_wait(rid, *wait))
@@ -102,6 +110,7 @@ def make_inputs(sessions=12, turns=3):
 PORTS = [18401, 18402]
 failures = []
 loaded_moves = collections.Counter()   # moved turns over all runs with a pool: waited for it / KV ready at send
+partials = collections.Counter()       # calls stopped mid-stream over all runs (check_output_counts)
 
 
 def check(cond, msg):
@@ -113,6 +122,7 @@ def check(cond, msg):
 def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db"):
     for port in PORTS:   # truncate (the mocks keep these files open in append mode)
         open(f"received_{port}.jsonl", "w").close()
+        open(f"sent_{port}.jsonl", "w").close()
     out = f"out_{name}"
     cmd = [sys.executable, R, "--trace", "traces.jsonl", "--out-dir", out, "--mean-interarrival", str(interarrival),
            "--duration", str(duration), "--system-prompt", "system_prompt.txt", "--kv-pool-db", kv_pool_db]
@@ -134,6 +144,28 @@ def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db"
     return calls, events, received, proc, elapsed
 
 
+def check_output_counts(calls, ports):
+    """Finished calls count vLLM's output tokens and are not partial; a call stopped mid-stream (aborted)
+    is partial and counts the tokens it received: what the server had sent, but for a chunk or so still
+    on its way; it is never more."""
+    sent = {}
+    for port in ports:
+        if os.path.exists(f"sent_{port}.jsonl"):
+            for line in open(f"sent_{port}.jsonl"):
+                r = json.loads(line)
+                sent[r["request_id"]] = r["sent"]
+    ok = [c for c in calls if c["status"] == "ok"]
+    check(all(not c["partial"] and c["output_tokens"] == c["output_tokens_target"] for c in ok),
+          "finished calls: not partial, output_tokens = vLLM's count")
+    stopped = [c for c in calls if c["status"] != "ok" and c["ttft_s"] is not None]
+    wrong = [c for c in stopped if not (c["partial"] and c["request_id"] in sent and
+                                        sent[c["request_id"]] - 3 <= c["output_tokens"] <= sent[c["request_id"]])]
+    check(not wrong, f"calls stopped mid-stream ({len(stopped)}): partial, output_tokens = the tokens received "
+                     f"(within a chunk of what the server sent)" + (f"; first wrong: {wrong[0]}" if wrong else ""))
+    partials["stopped mid-stream"] += len(stopped)
+    partials["multi-token chunks among them"] += sum(1 for c in stopped if c["output_tokens"] >= 2)
+
+
 def common(calls, events, received, proc, ports):
     ok_calls = [c for c in calls if c["status"] == "ok"]
     check("(0 failed)" in proc.stdout, "no session failed")
@@ -150,6 +182,7 @@ def common(calls, events, received, proc, ports):
     check(len(ends) == 1 and events[-1]["event"] == "run_end", "exactly one run_end event, the last one")
     check_turns(ok_calls, events)
     check_turn_ends(calls, events)
+    check_output_counts(calls, ports)
     first_calls = {(c["session"], c["turn"]): c for c in calls if c["agent"] == "main" and c["call"] == 0}
     starts = [e for e in events if e["event"] == "turn_start"]
     check(all(e["context_tokens"] == first_calls[(e["session"], e["turn"])]["prompt_tokens_target"]
@@ -535,6 +568,19 @@ try:
     check("ran out of sessions" in proc.stdout and "trace ran out of sessions" in proc.stdout,
           "the output reports that the trace ran out")
 
+    with open("long_outputs.jsonl", "w") as f:   # every call generates 1000 tokens (2 s with the mocks)
+        for line in open("traces.jsonl"):
+            t = json.loads(line)
+            for turn in t["turns"]:
+                for c in turn["calls"]:
+                    c["output_tokens"] = 1000
+            f.write(json.dumps(t) + "\n")
+    calls, events, received, proc, _ = run("cut_mid_stream", PORTS, "--trace", "long_outputs.jsonl", duration=1.5, interarrival=0.1)
+    check_output_counts(calls, PORTS)
+    stopped = [c for c in calls if c["partial"] and c["output_tokens"]]
+    check(len(stopped) >= 5 and all(0 < c["output_tokens"] < 1000 for c in stopped),
+          f"cut at the time limit mid-decode: {len(stopped)} partial calls, with {sorted(c['output_tokens'] for c in stopped)} tokens")
+
     calls, events, received, proc, elapsed = run("time_limit", PORTS, duration=2, interarrival=0.5)
     common(calls, events, received, proc, PORTS)
     end = events[-1]
@@ -549,6 +595,7 @@ try:
     end = events[-1]
     check(end["reason"] == "duration" and end["sessions_exhausted"] and end["sessions_cut"] > 0,
           "trace ran out, then the time limit cut the sessions still running; both reported")
+    check(partials["stopped mid-stream"] > 0, f"some runs stopped calls mid-stream, so partial counts were checked ({dict(partials)})")
     check(loaded_moves["waited"] > 0 and loaded_moves["ready"] > 0,
           f"over all runs, both cases of a move occurred: waited for the pool ({loaded_moves['waited']}), "
           f"KV ready at send time ({loaded_moves['ready']})")
