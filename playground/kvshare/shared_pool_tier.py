@@ -23,6 +23,10 @@ of a chunk this site does not hold sends it here (on_demand: over the link, even
 being written; instant: at once). In continuous mode, chunks are only received as they are stored,
 so a chunk this site does not hold (it had no room for it, or evicted it) is a miss. If this site
 has no room to receive a chunk (everything it holds is being read or written), it is a miss too.
+With emulated disks (see kv_pool.py), a usable chunk must also be read from this site's disk before
+it is a HIT: the first lookup books the read and answers RETRY until it is done. Each lookup that finds
+the chunk usable books a new read (vLLM only asks this tier after its own CPU tier missed, so each one
+is a real read from disk). Requests looking up a chunk while its read is in progress share that read.
 Each request's waiting time is recorded in the pool's `waits` table when the request finishes, and the
 timing of every load (handed over, copied, reported done to vLLM) in its `loads` table.
 
@@ -32,13 +36,15 @@ Config (one entry of "secondary_tiers" in kv_connector_extra_config):
      "verify_checksums": false,
      "transfer_mode": "instant" | "continuous" | "on_demand",
      "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...},
+     "disk": null | {"read_bandwidth": <bytes/s>, "write_bandwidth": <bytes/s>, "latency": <s>},
      "store_timeout": 30}
 pool_bytes is this site's room in the pool (required); sites may have different sizes, and the pool
-holds their sum. pool_bytes "unlimited" (on every instance) makes an index-only pool instead: unlimited
-room, nothing evicted, no KV bytes kept. Stores then copy nothing, and loads fill the chunks with zeros:
-the KV values are fake, but which chunks hit, when they arrive and every transfer are as with a pool
-that never evicts (meant for replays, which never read the values; no checksums). site defaults to
-vLLM's engine id.
+holds their sum. The pool is index-only (no KV bytes kept) when pool_bytes is "unlimited" (unlimited
+room, nothing evicted) or when "disk" is set (pool_bytes is then the size of this site's emulated disk;
+a disk-sized pool would not fit in host memory). Stores then copy nothing, and loads fill the chunks
+with zeros: the KV values are fake, but which chunks hit, when they arrive and every transfer are as
+with a pool that keeps them (meant for replays, which never read the values; no checksums). Every
+instance sharing a pool must make the same choice. site defaults to vLLM's engine id.
 All instances sharing a pool must use the same network settings.
 verify_checksums records a CRC32 of every stored chunk and checks it on every load; a chunk that
 fails is logged as an error and not loaded (vLLM recomputes it). Costs CPU time; meant for testing.
@@ -79,20 +85,22 @@ class SharedPoolTier(SecondaryTierManager):
 
     def __init__(self, offloading_spec, primary_kv_view, tier_type, pool_bytes=None, pool_name="kvpool",
                  site=None, copy_threads=4, verify_checksums=False, transfer_mode="instant",
-                 link_bandwidth=None, link_latency=0.0, links=None, store_timeout=30.0,
+                 link_bandwidth=None, link_latency=0.0, links=None, disk=None, store_timeout=30.0,
                  backpressure_detector=None):
         super().__init__(offloading_spec=offloading_spec, primary_kv_view=primary_kv_view,
                          tier_type=tier_type, backpressure_detector=backpressure_detector)
         # primary CPU tier as (num_chunks, chunk_bytes) bytes; chunk i is row i
         self.primary = np.asarray(primary_kv_view).view(np.uint8)
         self.site = site or offloading_spec.config.engine_id
-        network = network_config(transfer_mode, link_bandwidth, link_latency, links)
+        network = network_config(transfer_mode, link_bandwidth, link_latency, links, disk)
         if pool_bytes is None:
             raise ValueError("SharedPoolTier needs pool_bytes: this site's room in the shared pool")
         unlimited = pool_bytes == "unlimited"
-        if unlimited and verify_checksums:
-            raise ValueError("an unlimited (index-only) pool keeps no bytes to checksum; turn off verify_checksums")
-        layout = {**chunk_layout(offloading_spec, self.block_size_bytes), "stores_data": not unlimited}
+        index_only = unlimited or disk is not None
+        if index_only and verify_checksums:
+            raise ValueError("an index-only pool (unlimited or with a disk) keeps no bytes to checksum; "
+                             "turn off verify_checksums")
+        layout = {**chunk_layout(offloading_spec, self.block_size_bytes), "stores_data": not index_only}
         self.pool = KVPool(pool_name, layout, network)
         self.pool.register_site(self.site, None if unlimited else pool_bytes)
         self.mode = network["mode"]
@@ -103,7 +111,7 @@ class SharedPoolTier(SecondaryTierManager):
         self.in_flight_lock = threading.Lock()
         self.finished = queue.SimpleQueue()   # JobResults, filled by copy threads
         self.loads = {}                       # job_id -> timing of a load in progress (the pool's `loads` table)
-        self.arriving = {}                    # key -> usable_at, for written chunks on their way here
+        self.arriving = {}                    # key -> usable_at, for chunks on their way here or being read
         self.waits = {}                       # req_id -> [first_wait_at, wait_until, keys waited for]
         logger.info("Shared KV pool %r: %s, site %r, network %s, checksum verification %s", pool_name,
                     self.pool.stats(), self.site, network, "on" if self.verify_checksums else "off")
@@ -112,8 +120,8 @@ class SharedPoolTier(SecondaryTierManager):
 
     def lookup(self, key, req_context):
         now = self.pool.clock()
-        usable_at = self.arriving.get(key)
-        if usable_at is None or usable_at <= now:   # not known to be on its way: ask the pool
+        usable_at = self.arriving.pop(key, None)   # known from an earlier lookup: on its way or being read
+        if usable_at is None:   # ask the pool
             found = self.pool.availability(key, self.site)
             if found is None:
                 return LookupResult.MISS
@@ -129,12 +137,11 @@ class SharedPoolTier(SecondaryTierManager):
             if not ready:   # still being written: wait for the store (and the network)
                 self._waiting(req_context.req_id, key, now, max(arrives_at, now))
                 return LookupResult.RETRY
-            usable_at = max(arrives_at, ready_at)
+            usable_at = self.pool.read(key, self.site, after=max(arrives_at, ready_at))   # (no disk: no read)
         wait = self.waits.get(req_context.req_id)
         if wait is not None and key in wait[2]:
             wait[1] = max(wait[1], usable_at)   # the time this key really became usable
         if usable_at <= now:
-            self.arriving.pop(key, None)
             return LookupResult.HIT
         self.arriving[key] = usable_at
         self._waiting(req_context.req_id, key, now, usable_at)
@@ -150,6 +157,8 @@ class SharedPoolTier(SecondaryTierManager):
         if waited is not None:
             first, until, keys = waited
             self.pool.record_wait(self.site, req_context.req_id, first, until, len(keys))
+            for key in keys:   # (e.g. aborted while waiting: a later lookup asks the pool again)
+                self.arriving.pop(key, None)
 
     def submit_store(self, job_metadata):
         keys = list(job_metadata.keys)

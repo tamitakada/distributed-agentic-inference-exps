@@ -30,6 +30,7 @@ tests/
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
   test_kv_capacity.sh/.py  end-to-end, each instance's own room in the pool (static split)
   test_kv_unlimited.sh/.py end-to-end, the unlimited index-only pool (KV_POOL_BYTES=unlimited)
+  test_kv_disk.sh/.py      end-to-end, emulated disks (KV_DISK=1)
   run_tests.sbatch         all of the above as one Slurm batch job: sbatch tests/run_tests.sbatch
 data/                 inputs: SWE-chat parquet files, traces.jsonl, openhands_system_prompt.txt
 logs/                 created by launch_vllm.sh: vLLM logs, PID and device files
@@ -201,6 +202,31 @@ Two instances sharing one pool (step 2): KV computed on one is loaded by the oth
 concurrent load, and must reproduce the reference output exactly:
 
     KV_CPU_BYTES=... KV_POOL_BYTES=... MODEL=... ./tests/test_kv_share.sh <UUID_A> 8100 <UUID_B> 8101
+
+**Emulated disks (`KV_DISK=1`, every instance).** The unlimited pool above is an infinite tier
+that costs nothing to read, so an instance whose CPU tier overflows gets its own KV back for free. With
+`KV_DISK=1`, each instance instead keeps its pool holdings on its own emulated disk of `KV_POOL_BYTES`
+(e.g. `1e12` for 1 TB), evicting its least recently used chunks when full (a later request for them is
+recomputed). Like the unlimited pool it is index-only: no KV bytes are kept, loads return zeros, and it
+needs no host memory. vLLM's own CPU tier (`KV_CPU_BYTES`) is unchanged and real: vLLM looks there
+first, and asks the disk only on a miss. Timing, with NVMe defaults:
+
+- `KV_DISK_READ_BW` (default `4e9` bytes/s), `KV_DISK_WRITE_BW` (`2e9`), `KV_DISK_LATENCY` (`1e-4` s per operation).
+- Every chunk an instance stores is written to its disk, and every chunk it receives over the network is
+  written there once it arrives. Every load from the pool is a read from the instance's disk: the request
+  waits (RETRY) until the read is done. So the data path is network -> disk -> CPU tier -> GPU.
+- Each disk does one operation at a time (reads and writes share it), in the order they are booked. A
+  write of a chunk still on the network is done no earlier than its arrival plus its write time, without
+  holding up the operations booked after it.
+- Sending a chunk to another instance does not wait for the sender's disk (it sends from memory).
+- `kv_pool.db` logs every operation in `disk_ops` (site, read or write, when booked, started and done);
+  waits for disk reads are included in `waits` and in `migration_end`'s `kv_wait_s`.
+
+    KV_POOL_BYTES=1e12 KV_DISK=1 KV_CPU_BYTES=$((52 * 2**30)) KV_TRANSFER_MODE=continuous \
+        KV_LINK_BANDWIDTH=1e9 KV_LINK_LATENCY=0.05 ./launch_vllm.sh <UUID> 8100
+
+Test: `./tests/test_kv_disk.sh <UUID_A> 8100 <UUID_B> 8101` (uses a small CPU tier and a slow disk so
+the effects show up quickly).
 
 ## Emulated network between instances (KV sharing, step 3)
 

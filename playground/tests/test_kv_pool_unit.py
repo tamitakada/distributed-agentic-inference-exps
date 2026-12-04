@@ -7,6 +7,7 @@ Time-dependent behavior (link transfers) uses a fake clock, so the expected time
   CapacityTests     the static split between sites: each site's own room, LRU and pins; copies count at
                     every holder; a slot is freed by the last holder; growing the pool as sites join
   UnlimitedTests    an index-only pool: unlimited room, no evictions, no bytes, same network timing
+  DiskTests         emulated disks: write on store and on arrival, reads, one queue per disk
   ScaleTests        operations stay fast in a large pool (they run on vLLM's scheduler thread)
   NetworkTests      link timing and queueing, the three modes, who sends a chunk
   StressTests       random operations on several sites (and several processes), checking after every
@@ -492,10 +493,11 @@ class CapacityTests(PoolTestCase):
         a = self.pool(sites={"A": 1})
         self.store(a, [b"k"], "A")
         db = a._db()
-        db.execute("INSERT INTO holdings VALUES (?, 'A', 0, 0, 0)", (b"ghost",))
+        db.execute("INSERT INTO holdings VALUES (?, 'A', 5, 4, 0, 0)", (b"ghost",))   # loadable before it got there
         problems = a.check()
         self.assertTrue(any("holds 2 chunks but has room for 1" in p for p in problems), problems)
         self.assertTrue(any("missing chunk" in p for p in problems), problems)
+        self.assertTrue(any("before it got there" in p for p in problems), problems)
         db.execute("DELETE FROM holdings")
         self.assertTrue(any("held by no site" in p for p in a.check()))
         db.execute("DELETE FROM free_slots")
@@ -580,15 +582,23 @@ class UnlimitedTests(PoolTestCase):
         self.assertEqual(index_only, run(self.pool(sites={"A": 10, "B": 10}, network=net)))
         self.assertEqual(index_only, [1.5, 2.5, 3.5])
 
-    def test_kinds_of_room_cannot_be_mixed(self):
-        a = self.unlimited(sites=["A"])
-        with self.assertRaisesRegex(ValueError, "unlimited"):
-            a.register_site("B", 10 * SLOT)                          # a size on an index-only pool
+    def test_kinds_of_pool_cannot_be_mixed(self):
+        self.unlimited(sites=["A"])
         with self.assertRaisesRegex(ValueError, "chunk layout"):
             self.pool(sites={})                                      # a data pool on the same name
         self.tearDown(); self.setUp()
         with self.assertRaisesRegex(ValueError, "unlimited"):
             self.pool(sites={}).register_site("A", None)             # unlimited room on a data pool
+
+    def test_an_index_only_pool_can_have_limited_room(self):
+        a = self.unlimited(sites=["A"])
+        self.assertEqual(a.register_site("B", 3 * SLOT), 3)            # e.g. an emulated disk of that size
+        for i in range(5):
+            a.mark_ready(a.reserve([f"k{i}".encode()], "B"))
+        self.assertEqual(self.held(a, "B"), {b"k2", b"k3", b"k4"})    # LRU, as in a pool with bytes
+        self.assertEqual(a._db().execute("SELECT COUNT(*) FROM evictions").fetchone()[0], 2)
+        self.assertEqual(os.path.getsize(a.data_path), 0)            # still no bytes, no slots
+        self.assertConsistent(a)
 
     def test_verify_cli_reports_unlimited_sites(self):
         import subprocess
@@ -598,6 +608,109 @@ class UnlimitedTests(PoolTestCase):
         out = subprocess.run([sys.executable, script, "verify", self.name], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("site A: holds 1 of unlimited chunks", out.stdout)
+
+
+DISK = {"read_bandwidth": SLOT, "write_bandwidth": SLOT / 2, "latency": 0.25}   # read 1 s, write 2 s per chunk
+
+
+class DiskTests(PoolTestCase):
+    """Each site's emulated disk: one operation at a time, in booking order (see kv_pool.py)."""
+
+    def disk_pool(self, mode="on_demand", disk=DISK):
+        pool = KVPool(self.name, {"slot_bytes": SLOT, "model": "m", "stores_data": False},
+                      network_config(mode, SLOT, 0.5, disk=disk))      # network: 1 s per chunk + 0.5 s
+        self.handles.append(pool)
+        pool.clock = FakeClock()
+        for site in "AB":
+            pool.register_site(site, 10 * SLOT)
+        return pool
+
+    def ops(self, pool, site):
+        return pool._db().execute("SELECT key, op, booked_at, starts_at, done_at FROM disk_ops WHERE site = ? "
+                                  "ORDER BY rowid", (site,)).fetchall()
+
+    def test_a_stored_chunk_is_usable_once_written_and_writes_queue(self):
+        a = self.disk_pool()
+        a.mark_ready(a.reserve([b"k1", b"k2"], "A"))
+        self.assertEqual([usable(a, k, "A")[1] for k in [b"k1", b"k2"]], [2.25, 4.25])   # 2 s each, + 0.25
+        self.assertEqual(self.ops(a, "A"), [(b"k1", "write", 0, 0, 2.25), (b"k2", "write", 0, 2, 4.25)])
+
+    def test_reads_queue_behind_writes_on_the_same_disk(self):
+        a = self.disk_pool()
+        a.mark_ready(a.reserve([b"k1", b"k2"], "A"))                    # the disk is busy until 4
+        self.assertEqual(a.read(b"k1", "A", after=2.25), 5.25)          # starts at 4, 1 s, + 0.25
+        self.assertEqual(a.read(b"k1", "A", after=2.25), 6.25)          # each read is a new read
+        self.assertEqual(a.read(b"k2", "B", after=0), 1.25)             # another site's disk is free
+
+    def test_a_received_chunk_is_sent_from_memory_and_written_after_it_arrives(self):
+        a = self.disk_pool()
+        a.mark_ready(a.reserve([b"k"], "A"))                            # on A's disk at 2.25
+        self.assertEqual(a.request_transfer(b"k", "B", "r"), 3.75)      # arrives 1.5, written by 3.75
+        self.assertEqual([row[5:7] for row in self.transfers(a)], [(0, 1.5)])   # departs at once: A sends from memory
+        self.assertEqual(self.ops(a, "B"), [(b"k", "write", 0, 0, 3.75)])
+        self.assertEqual(usable(a, b"k", "B")[1], 3.75)
+        self.assertEqual(a.read(b"k", "B", after=3.75), 5.0)
+        self.assertConsistent(a)
+
+    def test_a_write_waiting_for_the_network_does_not_hold_up_later_operations(self):
+        a = self.disk_pool()
+        a.mark_ready(a.reserve([b"k"], "A"))
+        a.request_transfer(b"k", "B", "r")                              # B's disk: 2 s for k, from 0
+        a.mark_ready(a.reserve([b"own"], "B"))                          # starts at 2, not after k arrives
+        self.assertEqual(self.ops(a, "B")[1], (b"own", "write", 0, 2, 4.25))
+
+    def test_continuous_streams_from_the_handover_not_from_the_disk_write(self):
+        a = self.disk_pool(mode="continuous")
+        a.mark_ready(a.reserve([b"k1", b"k2"], "A"))
+        self.assertEqual([row[5:7] for row in self.transfers(a)], [(0, 1.5), (1, 2.5)])
+        # written at B after arrival: k1 from 1.5; k2 has B's disk from 2 (after k1's 2 s) but arrives at 2.5
+        self.assertEqual([usable(a, k, "B")[1] for k in [b"k1", b"k2"]], [3.75, 4.75])
+
+    def test_computing_a_chunk_on_its_way_takes_whichever_comes_first(self):
+        a = self.disk_pool()
+        a.mark_ready(a.reserve([b"k"], "A"))
+        a.request_transfer(b"k", "B", "r")                              # usable at B at 3.75
+        a.clock.t = 0.1
+        a.reserve([b"k"], "B")                                          # B computes it: its own write is done at 4.25
+        self.assertEqual(usable(a, b"k", "B")[1], 3.75)
+        self.assertEqual(a._db().execute("SELECT arrived_at FROM holdings WHERE site = 'B'").fetchone()[0], 0.1)
+        self.assertConsistent(a)
+
+    def test_a_site_that_already_has_a_chunk_on_disk_writes_nothing_more(self):
+        a = self.disk_pool()
+        a.mark_ready(a.reserve([b"k"], "A"))
+        a.clock.t = 10
+        a.reserve([b"k"], "A")                                          # computed again
+        self.assertEqual(len(self.ops(a, "A")), 1)
+        self.assertEqual(usable(a, b"k", "A")[1], 2.25)
+
+    def test_an_evicted_chunk_is_gone_from_the_disk(self):
+        pool = KVPool(self.name, {"slot_bytes": SLOT, "model": "m", "stores_data": False},
+                      network_config("instant", disk=DISK))
+        self.handles.append(pool)
+        pool.clock = FakeClock()
+        pool.register_site("A", 2 * SLOT)                               # a 2-chunk disk
+        for k in [b"k1", b"k2", b"k3"]:
+            pool.mark_ready(pool.reserve([k], "A"))
+        self.assertEqual(self.held(pool, "A"), {b"k2", b"k3"})
+        self.assertIsNone(pool.availability(b"k1", "A"))                # a miss: recomputed
+        self.assertConsistent(pool)
+
+    def test_without_disks_nothing_is_written_or_read(self):
+        a = self.pool(network=network_config("on_demand", SLOT, 0.5))
+        self.store(a, [b"k"], "A")
+        self.assertEqual(a.read(b"k", "A", after=7), 7)
+        self.assertEqual(a.request_transfer(b"k", "B", "r"), 1.5)
+        self.assertEqual(self.ops(a, "A") + self.ops(a, "B"), [])
+
+    def test_disk_settings_are_checked_and_must_match(self):
+        for bad in [{"read_bandwidth": 0, "write_bandwidth": 1}, {"read_bandwidth": 1, "write_bandwidth": 1, "latency": -1}]:
+            with self.assertRaisesRegex(ValueError, "disk"):
+                network_config("instant", disk=bad)
+        self.disk_pool()
+        with self.assertRaisesRegex(ValueError, "network settings"):
+            KVPool(self.name, {"slot_bytes": SLOT, "model": "m", "stores_data": False},
+                   network_config("on_demand", SLOT, 0.5, disk={**DISK, "read_bandwidth": 2 * SLOT}))
 
 
 class NetworkTests(PoolTestCase):
@@ -881,7 +994,7 @@ class TierTests(PoolTestCase):
         super().tearDown()
 
     def tier(self, site, mode="on_demand", bandwidth=SLOT, latency=0.5, chunks=8, pool_chunks=20, pool_bytes=None,
-             **kwargs):
+             **kwargs):   # kwargs: e.g. disk=DISK
         """A tier for `site` whose CPU tier holds `chunks` random chunks and whose room in the pool is
         `pool_chunks` (1 s per chunk on the link), or pool_bytes ("unlimited": an index-only pool)."""
         primary = np.random.default_rng(len(self.tiers)).integers(-128, 127, (chunks, SLOT), dtype=np.int8)
@@ -1203,6 +1316,79 @@ class TierTests(PoolTestCase):
         self.tier("A", pool_bytes="unlimited")
         with self.assertRaisesRegex(ValueError, "chunk layout"):
             self.tier("B")                                           # a limited instance on an index-only pool
+
+    # ---- emulated disks ----
+
+    def disk_reads(self, tier):
+        return tier.pool._db().execute("SELECT key, site, booked_at, done_at FROM disk_ops WHERE op = 'read' "
+                                       "ORDER BY rowid").fetchall()
+
+    def test_own_chunk_is_a_hit_only_once_read_from_disk(self):
+        a = self.tier("A", disk=DISK)
+        self.store(a, [b"k"], [1])                                      # written at 100 + 2 + 0.25
+        self.assertEqual(self.lookup(a, b"k"), self.R.RETRY)           # books a read: 102.25 + 1 + 0.25
+        self.clock.t = 103.25
+        self.assertEqual(self.lookup(a, b"k"), self.R.RETRY)           # still reading: no new read
+        self.clock.t = 103.5
+        self.assertEqual(self.lookup(a, b"k"), self.R.HIT)
+        self.assertEqual(self.disk_reads(a), [(b"k", "A", 100.0, 103.5)])
+        self.assertTrue(self.load(a, [b"k"], [5])[0].success)
+        self.assertTrue((a.cpu[5] == 0).all())                         # index-only: zeros
+
+    def test_each_later_lookup_reads_again(self):
+        a = self.tier("A", disk=DISK)
+        self.store(a, [b"k"], [1])
+        self.clock.t = 110.0                                            # written long ago
+        self.assertEqual(self.lookup(a, b"k"), self.R.RETRY)           # (vLLM's CPU tier missed: a real read)
+        self.clock.t = 111.25
+        self.assertEqual(self.lookup(a, b"k"), self.R.HIT)
+        self.clock.t = 120.0
+        self.assertEqual(self.lookup(a, b"k"), self.R.RETRY)
+        self.assertEqual([r[3] for r in self.disk_reads(a)], [111.25, 121.25])
+
+    def test_requests_share_a_read_in_progress(self):
+        a = self.tier("A", disk=DISK)
+        self.store(a, [b"k"], [1])
+        self.clock.t = 110.0
+        self.assertEqual([self.lookup(a, b"k", req=r) for r in ["r1", "r2"]], [self.R.RETRY] * 2)
+        self.assertEqual(len(self.disk_reads(a)), 1)
+
+    def test_a_finished_request_drops_its_pending_read(self):
+        a = self.tier("A", disk=DISK)
+        self.store(a, [b"k"], [1])
+        self.clock.t = 110.0
+        self.lookup(a, b"k", req="aborted")
+        a.on_request_finished(self.ReqContext(req_id="aborted"))
+        self.clock.t = 130.0                                            # much later: the old read does not count
+        self.assertEqual(self.lookup(a, b"k", req="next"), self.R.RETRY)
+        self.assertEqual([r[3] for r in self.disk_reads(a)], [111.25, 131.25])
+
+    def test_remote_chunk_goes_network_then_disk_then_read(self):
+        a, b = self.tier("A", disk=DISK), self.tier("B", disk=DISK)
+        self.store(a, [b"k"], [1])
+        self.assertEqual(self.lookup(b, b"k", req="m"), self.R.RETRY)  # arrives 101.5, written 103.75, read 105
+        self.clock.t = 104.9
+        self.assertEqual(self.lookup(b, b"k", req="m"), self.R.RETRY)
+        self.clock.t = 105.0
+        self.assertEqual(self.lookup(b, b"k", req="m"), self.R.HIT)
+        b.on_request_finished(self.ReqContext(req_id="m"))
+        self.assertEqual(a.pool._db().execute("SELECT wait_until FROM waits").fetchone()[0], 105.0)
+        self.assertEqual(self.disk_reads(b), [(b"k", "B", 100.0, 105.0)])
+
+    def test_disk_tier_is_index_only_with_the_disk_as_its_room(self):
+        a = self.tier("A", disk=DISK, pool_chunks=3, chunks=5)
+        self.store(a, [b"k0", b"k1", b"k2"], [0, 1, 2])
+        self.store(a, [b"k3", b"k4"], [3, 4])                           # evicts k0 and k1
+        self.assertEqual(a.pool.stats()["sites"]["A"], {"capacity_chunks": 3, "held_chunks": 3})
+        self.assertEqual(os.path.getsize(a.pool.data_path), 0)
+        self.assertEqual(self.lookup(a, b"k0"), self.R.MISS)           # evicted from the disk: recomputed
+        with self.assertRaisesRegex(ValueError, "verify_checksums"):
+            self.tier("B", disk=DISK, verify_checksums=True)
+
+    def test_instances_with_and_without_a_disk_cannot_share_a_pool(self):
+        self.tier("A", disk=DISK)
+        with self.assertRaisesRegex(ValueError, "chunk layout|network settings"):
+            self.tier("B")
 
     def test_instances_with_different_network_settings_are_rejected(self):
         self.tier("A", bandwidth=SLOT)

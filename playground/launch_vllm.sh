@@ -29,6 +29,15 @@
 #   KV_LINK_LATENCY    seconds per chunk, added after sending                (default: 0)
 #   KV_LINKS           per-direction overrides, JSON keyed by "<site>-><site>", e.g.
 #                      '{"instance-8100->instance-8101": {"bandwidth": 1e8, "latency": 0.1}}'
+#   Emulated disk per instance (all instances sharing a pool must use the same values):
+#   KV_DISK            1 = each instance keeps its pool holdings on its own emulated disk, of size
+#                      KV_POOL_BYTES (e.g. 1e12), with the timing below; the pool is then index-only
+#                      (no KV bytes kept, loads return zeros), like "unlimited" but with a size and
+#                      LRU eviction. Every chunk is written there when stored or received, and read
+#                      from there when loaded. vLLM's own CPU tier (KV_CPU_BYTES) is unchanged and real.  (default: 0)
+#   KV_DISK_READ_BW    bytes/s                                               (default: 4e9, NVMe)
+#   KV_DISK_WRITE_BW   bytes/s                                               (default: 2e9)
+#   KV_DISK_LATENCY    seconds per operation                                 (default: 1e-4)
 set -euo pipefail
 
 DEVICE_UUID=$1
@@ -51,6 +60,10 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
     LINKS_JSON=${KV_LINKS:-"{}"}
     POOL_BYTES_JSON=$KV_POOL_BYTES
     [ "$KV_POOL_BYTES" = unlimited ] && POOL_BYTES_JSON='"unlimited"'   # index-only pool: no room limit, no bytes kept
+    DISK_JSON=null
+    if [ "${KV_DISK:-0}" = 1 ]; then
+        DISK_JSON="{\"read_bandwidth\": ${KV_DISK_READ_BW:-4e9}, \"write_bandwidth\": ${KV_DISK_WRITE_BW:-2e9}, \"latency\": ${KV_DISK_LATENCY:-1e-4}}"
+    fi
     : "${KV_CPU_BYTES:?set KV_CPU_BYTES (bytes for the own CPU tier of this instance) when using KV_POOL_BYTES}"
     EXTRA_ARGS+=(--kv-transfer-config "$(cat << JSON
 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both",
@@ -64,7 +77,7 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
                         "verify_checksums": $([ "${KV_POOL_VERIFY:-0}" = 1 ] && echo true || echo false),
                         "transfer_mode": "${KV_TRANSFER_MODE:-instant}",
                         "link_bandwidth": ${KV_LINK_BANDWIDTH:-null}, "link_latency": ${KV_LINK_LATENCY:-0},
-                        "links": $LINKS_JSON}]}}
+                        "links": $LINKS_JSON, "disk": $DISK_JSON}]}}
 JSON
 )")
 fi

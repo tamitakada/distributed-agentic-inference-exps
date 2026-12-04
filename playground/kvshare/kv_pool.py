@@ -18,13 +18,25 @@ sites is kept once in the data file (the copies would be identical) but counts a
 holding it; its slot is freed when the last site drops it. Since every slot in use is held by at
 least one site, the slots never run out before a site's capacity does.
 
-Unlimited, index-only pools. A pool created with "stores_data": False in its layout keeps no chunk
-bytes at all, only this index: sites join with unlimited room (register_site(site, None)), nothing is
-ever evicted, chunks get no slot, and the data file stays empty. Everything else (holdings, the
-emulated network, waits, loads) works as usual, so lookups, hits, transfers and their timing are the
-same as with a pool big enough never to evict; what a load returns is up to the reader (the vLLM tier
-fills it with zeros). Meant for replays whose KV values do not matter (random tokens, fixed output
-lengths) and that should not be limited by host memory.
+Index-only pools. A pool created with "stores_data": False in its layout keeps no chunk bytes at all,
+only this index: chunks get no slot and the data file stays empty. Sites join with a capacity as usual
+(evicting their least-recently-used holdings when full) or with unlimited room (register_site(site,
+None): nothing is ever evicted). Everything else (holdings, the emulated network and disks, waits,
+loads) works as usual, so lookups, hits, transfers and their timing are the same as with a pool that
+keeps the bytes; what a load returns is up to the reader (the vLLM tier fills it with zeros). Meant for
+replays whose KV values do not matter (random tokens, fixed output lengths), with more room than host
+memory: an emulated disk, or unlimited.
+
+Disks (optional, in the network settings: network_config(..., disk={...})). Each site keeps its holdings
+on its own emulated disk, which does one operation at a time: a chunk is written there when the site
+stores it (its owner, as vLLM hands it over) or receives it (once it has arrived over the network), and
+read from there each time the site loads it (read() books the read). An operation takes chunk bytes /
+bandwidth (read or write), plus `latency` before its result is there. Operations take the disk in the
+order they are booked: one starts when the disk has finished the ones booked before it, and a write of
+a chunk still on the network (or a read of one still being written) is done no earlier than that chunk is
+there plus its own duration, without holding up the operations booked after it. A holding's `visible_at`
+is then when the chunk is on the site's disk; sending it to another site does not wait for that (it is
+sent from where the site got it: its memory, or as it arrives). Every operation is logged in `disk_ops`.
 
 Chunks. A chunk is reserved when a site starts storing it (`reserved_at`: the moment vLLM hands it
 over) and becomes `ready` once its bytes are fully written (`stored_at`). Only ready chunks can be
@@ -39,7 +51,8 @@ bytes / bandwidth to send, and arrives `latency` seconds later. Modes:
               it takes room at that site)
   continuous  every chunk is sent to every other registered site as soon as its owner starts storing it
   on_demand   a chunk is sent to a site only when that site looks it up (a request there needs it)
-A site that computes a chunk itself also holds it, even if another site stored it first.
+A site that computes a chunk itself also holds it, even if another site stored it first (with a disk:
+once it has written it, unless it arrives there sooner).
 
 Copying a chunk into the pool is an artifact of the emulation (a real site would send it straight
 from its host memory), so it overlaps the emulated transfer instead of preceding it: transfers can
@@ -79,15 +92,22 @@ CREATE TABLE IF NOT EXISTS sites (site TEXT PRIMARY KEY, joined_at REAL NOT NULL
                                   held INTEGER NOT NULL DEFAULT 0);   -- chunks it holds (= its rows in holdings)
 CREATE TABLE IF NOT EXISTS holdings (    -- which site holds which chunk (counts against that site's capacity)
     key BLOB, site TEXT,
-    visible_at REAL NOT NULL,             -- when the site has it: when it stored/computed it, or its arrival
+    arrived_at REAL NOT NULL,             -- when the site got it: stored/computed it, or its network arrival
+    visible_at REAL NOT NULL,             -- when the site can load it: arrived_at, or with a disk once written there
     last_used REAL NOT NULL,              -- for this site's LRU eviction
     pins INTEGER NOT NULL DEFAULT 0,      -- reads in progress at this site: not evictable
     PRIMARY KEY (key, site));
 CREATE INDEX IF NOT EXISTS holdings_by_use ON holdings (site, pins, last_used);
 CREATE TABLE IF NOT EXISTS links (src TEXT, dst TEXT, free_at REAL NOT NULL, PRIMARY KEY (src, dst));
+CREATE TABLE IF NOT EXISTS disks (site TEXT PRIMARY KEY, free_at REAL NOT NULL);   -- (emulated disks only)
+CREATE TABLE IF NOT EXISTS disk_ops (    -- log of every emulated disk operation
+    key BLOB, site TEXT, op TEXT,        -- op: write or read
+    booked_at REAL, starts_at REAL,      -- when it was booked / when the disk starts on it
+    done_at REAL);                       -- when the chunk is written / read
 CREATE TABLE IF NOT EXISTS transfers (   -- log of every emulated transfer
     key BLOB, src TEXT, dst TEXT, bytes INTEGER, trigger TEXT,
-    requested_at REAL, departs_at REAL, visible_at REAL,
+    requested_at REAL, departs_at REAL,
+    visible_at REAL,                     -- arrival at dst (with a disk, it is then written there: disk_ops)
     ready_at REAL);                      -- when the chunk was written to the pool (NULL: not yet)
 CREATE TABLE IF NOT EXISTS evictions (   -- log of every eviction: which site dropped which chunk, when
     key BLOB, site TEXT, at REAL);
@@ -102,7 +122,7 @@ CREATE TABLE IF NOT EXISTS loads (       -- per load from the pool (vLLM may spl
     copy_started_at REAL, copied_at REAL, -- the copy pool -> CPU tier ran (NULL: nothing to copy)
     reported_at REAL);                   -- the tier told vLLM it was done (vLLM then copies CPU -> GPU)
 """
-POOL_FORMAT = 8   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 9   # bump when SCHEMA changes, so an old pool is rejected instead of misread
 MODES = ("instant", "continuous", "on_demand")
 
 
@@ -110,15 +130,17 @@ def checksum(data):
     return zlib.crc32(data)
 
 
-def network_config(mode="instant", bandwidth=None, latency=0.0, links=None):
+def network_config(mode="instant", bandwidth=None, latency=0.0, links=None, disk=None):
     """Validated network settings. bandwidth in bytes/s, latency in seconds; links overrides them
-    per direction: {"siteA->siteB": {"bandwidth": ..., "latency": ...}}."""
+    per direction: {"siteA->siteB": {"bandwidth": ..., "latency": ...}}. disk: every site's emulated disk,
+    {"read_bandwidth": bytes/s, "write_bandwidth": bytes/s, "latency": s per operation}, or None (no disk)."""
     if mode not in MODES:
         raise ValueError(f"unknown transfer mode {mode!r}; choose one of {MODES}")
+    disk_config = {} if disk is None else {"disk": disk_settings(**disk)}
     if mode == "instant":
-        return {"mode": mode}
+        return {"mode": mode, **disk_config}
     config = {"mode": mode, "bandwidth": float(bandwidth) if bandwidth is not None else None,
-              "latency": float(latency), "links": {}}
+              "latency": float(latency), "links": {}, **disk_config}
     for name, params in (links or {}).items():
         if "->" not in name:
             raise ValueError(f"link {name!r} must be written as 'src->dst'")
@@ -130,6 +152,14 @@ def network_config(mode="instant", bandwidth=None, latency=0.0, links=None):
         if params["latency"] < 0:
             raise ValueError(f"latency must be >= 0 for {name}")
     return config
+
+
+def disk_settings(read_bandwidth, write_bandwidth, latency=0.0):
+    disk = {"read_bandwidth": float(read_bandwidth), "write_bandwidth": float(write_bandwidth),
+            "latency": float(latency)}
+    if not (disk["read_bandwidth"] > 0 and disk["write_bandwidth"] > 0 and disk["latency"] >= 0):
+        raise ValueError(f"a disk needs positive read and write bandwidths (bytes/s) and a latency >= 0: {disk}")
+    return disk
 
 
 class KVPool:
@@ -180,18 +210,18 @@ class KVPool:
 
         self.layout, self.network = layout, network
         self.slot_bytes = layout["slot_bytes"]
-        self.stores_data = layout.get("stores_data", True)   # False: an unlimited, index-only pool
+        self.stores_data = layout.get("stores_data", True)   # False: an index-only pool
+        self.disk = network.get("disk")                       # None: no emulated disks
         self._map()
 
     # ---- sites ----
 
     def register_site(self, site, capacity_bytes):
-        """Join the pool with room for capacity_bytes of chunks at this site (its own host memory), or
-        unlimited room (capacity_bytes None; only in an index-only pool). Registering an existing site
-        again is fine with the same capacity. Returns the capacity in chunks (None: unlimited)."""
-        if (capacity_bytes is None) == self.stores_data:
-            raise ValueError("an index-only pool needs unlimited room (KV_POOL_BYTES=unlimited) and a pool that "
-                             "stores data needs a size; use the same KV_POOL_BYTES kind for every instance")
+        """Join the pool with room for capacity_bytes of chunks at this site (its own host memory or
+        disk), or unlimited room (capacity_bytes None; only in an index-only pool). Registering an
+        existing site again is fine with the same capacity. Returns the capacity in chunks (None: unlimited)."""
+        if capacity_bytes is None and self.stores_data:
+            raise ValueError("unlimited room needs an index-only pool (KV_POOL_BYTES=unlimited on every instance)")
         capacity = None if capacity_bytes is None else int(capacity_bytes) // self.slot_bytes
         with self._transaction() as db:
             row = db.execute("SELECT capacity FROM sites WHERE site = ?", (site,)).fetchone()
@@ -206,6 +236,10 @@ class KVPool:
             if capacity < 1:
                 raise ValueError(f"capacity of {capacity_bytes} B for site {site!r} is smaller than one chunk "
                                  f"({self.slot_bytes} B)")
+            if not self.stores_data:   # no slots to set aside
+                db.execute("INSERT INTO sites (site, joined_at, capacity) VALUES (?, ?, ?)",
+                           (site, self.clock(), capacity))
+                return capacity
             first = int(db.execute("SELECT value FROM meta WHERE name = 'num_slots'").fetchone()[0])
             self._grow_data_file((first + capacity) * self.slot_bytes)   # first: fails if it does not fit
             db.execute("INSERT INTO sites (site, joined_at, capacity) VALUES (?, ?, ?)", (site, self.clock(), capacity))
@@ -237,7 +271,7 @@ class KVPool:
             sites = [site for (site,) in db.execute("SELECT site FROM sites WHERE site != ?", (owner,))]
             for key in dict.fromkeys(keys):
                 if db.execute("SELECT 1 FROM chunks WHERE key = ?", (key,)).fetchone():
-                    self._hold(db, key, owner, now, now)
+                    self._hold(db, key, owner, now)
                     continue
                 if not self._make_room(db, owner, now):
                     continue   # owner's room is full of chunks it cannot evict: not stored
@@ -250,7 +284,7 @@ class KVPool:
                     slot = row[0]
                 db.execute("INSERT INTO chunks (key, slot, owner, reserved_at) VALUES (?, ?, ?, ?)",
                            (key, slot, owner, now))
-                self._add_holding(db, key, owner, now, now)
+                self._add_holding(db, key, owner, now, self._disk_op(db, key, owner, "write", now, now), now)
                 reserved[key] = slot
                 if self.network["mode"] == "continuous":
                     for site in sites:
@@ -331,12 +365,14 @@ class KVPool:
         problems += [f"holding at unregistered site {s}" for (s,) in q(
             "SELECT DISTINCT site FROM holdings WHERE site NOT IN (SELECT site FROM sites)")]
         problems += [f"negative pins on {k!r} at {s}" for k, s in q("SELECT key, site FROM holdings WHERE pins < 0")]
+        problems += [f"{k!r} loadable at {s} before it got there" for k, s in q(
+            "SELECT key, site FROM holdings WHERE visible_at < arrived_at")]
         problems += [f"site {s} counts {held} holdings but has {n}" for s, held, n in q(
             "SELECT s.site, s.held, (SELECT COUNT(*) FROM holdings h WHERE h.site = s.site) FROM sites s "
             "WHERE s.held != (SELECT COUNT(*) FROM holdings h WHERE h.site = s.site)")]
         if not self.stores_data:
-            if q("SELECT 1 FROM chunks WHERE slot IS NOT NULL") or q("SELECT 1 FROM sites WHERE capacity IS NOT NULL"):
-                problems.append("index-only pool with a slot or a limited site")
+            if q("SELECT 1 FROM chunks WHERE slot IS NOT NULL"):
+                problems.append("index-only pool with a slot")
             return problems
         used = [s for (s,) in q("SELECT slot FROM chunks")] + [s for (s,) in q("SELECT slot FROM free_slots")]
         if sorted(used) != list(range(num_slots)):
@@ -376,6 +412,15 @@ class KVPool:
                 return None
             return self._send(db, key, dst, trigger, now)
 
+    def read(self, key, site, after):
+        """Book reading a chunk from `site`'s disk, once it is usable there (`after`: on the disk and
+        written to the pool). Returns when it has been read; without disks, `after`."""
+        if self.disk is None:
+            return after
+        now = self.clock()
+        with self._transaction() as db:
+            return self._disk_op(db, key, site, "read", after, now)
+
     def link_params(self, src, dst):
         params = self.network["links"].get(f"{src}->{dst}", self.network)
         return params["bandwidth"], params["latency"]
@@ -394,42 +439,67 @@ class KVPool:
 
     def _send(self, db, key, dst, trigger, now):
         """Queue one chunk on a link to dst, unless dst already holds it (or it is on its way there);
-        returns when it becomes usable at dst, or None if dst has no room. The sender is the chunk's
-        owner if it still holds it, otherwise the site that has had it longest."""
+        returns when it becomes usable at dst (arrived, and with a disk written there), or None if dst
+        has no room. The sender is the chunk's owner if it still holds it, otherwise the site that has
+        had it longest."""
         existing = db.execute("SELECT visible_at FROM holdings WHERE key = ? AND site = ?", (key, dst)).fetchone()
         if existing:
             return existing[0]
         if not self._make_room(db, dst, now):
             return None
-        src, src_visible = db.execute(
-            "SELECT h.site, h.visible_at FROM holdings h JOIN chunks c ON c.key = h.key WHERE h.key = ? "
-            "ORDER BY h.site = c.owner DESC, h.visible_at LIMIT 1", (key,)).fetchone()
+        src, src_arrived = db.execute(
+            "SELECT h.site, h.arrived_at FROM holdings h JOIN chunks c ON c.key = h.key WHERE h.key = ? "
+            "ORDER BY h.site = c.owner DESC, h.arrived_at LIMIT 1", (key,)).fetchone()
         if self.network["mode"] == "instant":
-            departs = visible = now
+            departs = arrives = now
         else:
             bandwidth, latency = self.link_params(src, dst)
             row = db.execute("SELECT free_at FROM links WHERE src = ? AND dst = ?", (src, dst)).fetchone()
-            departs = max(now, row[0] if row else now, src_visible)   # (a relaying site must have it first)
+            departs = max(now, row[0] if row else now, src_arrived)   # (a relaying site must have it first)
             sent = departs + self.slot_bytes / bandwidth
-            visible = sent + latency
+            arrives = sent + latency
             db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?)", (src, dst, sent))
         ready_at = db.execute("SELECT stored_at FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
-        self._add_holding(db, key, dst, visible, now)
+        visible = self._disk_op(db, key, dst, "write", arrives, now)
+        self._add_holding(db, key, dst, arrives, visible, now)
         db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   (key, src, dst, self.slot_bytes, trigger, now, departs, visible, ready_at[0] if ready_at else None))
+                   (key, src, dst, self.slot_bytes, trigger, now, departs, arrives, ready_at[0] if ready_at else None))
         return visible
 
-    def _hold(self, db, key, site, when, now):
-        """`site` has the chunk from `when` on (it computed it itself), or earlier if it already
-        held it or it was on its way. Returns False if the site has no room for it."""
-        if db.execute("SELECT 1 FROM holdings WHERE key = ? AND site = ?", (key, site)).fetchone():
-            db.execute("UPDATE holdings SET visible_at = MIN(visible_at, ?), last_used = ? WHERE key = ? AND site = ?",
-                       (when, now, key, site))
+    def _hold(self, db, key, site, now):
+        """`site` has the chunk now (it computed it itself): usable once written to its disk (at once
+        without disks), or sooner if it was already there or on its way. Returns False if the site has
+        no room for it."""
+        row = db.execute("SELECT visible_at FROM holdings WHERE key = ? AND site = ?", (key, site)).fetchone()
+        if row is not None and row[0] <= now:   # already usable here
+            db.execute("UPDATE holdings SET arrived_at = MIN(arrived_at, ?), last_used = ? WHERE key = ? AND site = ?",
+                       (now, now, key, site))
             return True
-        if not self._make_room(db, site, now):
+        if row is None and not self._make_room(db, site, now):
             return False
-        self._add_holding(db, key, site, when, now)
+        written = self._disk_op(db, key, site, "write", now, now)
+        if row is None:
+            self._add_holding(db, key, site, now, written, now)
+        else:   # on its way: whichever comes first
+            db.execute("UPDATE holdings SET arrived_at = MIN(arrived_at, ?), visible_at = MIN(visible_at, ?), "
+                       "last_used = ? WHERE key = ? AND site = ?", (now, written, now, key, site))
         return True
+
+    def _disk_op(self, db, key, site, op, there_at, now):
+        """Book a write or read of a chunk on `site`'s disk; the chunk is there (arrived, or written) at
+        `there_at`. Returns when the operation is done; without disks, `there_at`. The disk starts on it
+        once it has finished what was booked before; it is busy for chunk bytes / bandwidth, and the
+        operation is done that long after it starts or after the chunk is there, whichever is later,
+        plus the disk's latency."""
+        if self.disk is None:
+            return there_at
+        busy = self.slot_bytes / self.disk[f"{op}_bandwidth"]
+        row = db.execute("SELECT free_at FROM disks WHERE site = ?", (site,)).fetchone()
+        starts = max(now, row[0] if row else now)
+        done = max(starts, there_at) + busy + self.disk["latency"]
+        db.execute("INSERT OR REPLACE INTO disks VALUES (?, ?)", (site, starts + busy))
+        db.execute("INSERT INTO disk_ops VALUES (?, ?, ?, ?, ?, ?)", (key, site, op, now, starts, done))
+        return done
 
     def _capacity(self, db, site):
         row = db.execute("SELECT capacity FROM sites WHERE site = ?", (site,)).fetchone()
@@ -454,9 +524,9 @@ class KVPool:
         db.execute("INSERT INTO evictions VALUES (?, ?, ?)", (victim[0], site, now))
         return True
 
-    def _add_holding(self, db, key, site, visible_at, now):
-        db.execute("INSERT INTO holdings (key, site, visible_at, last_used) VALUES (?, ?, ?, ?)",
-                   (key, site, visible_at, now))
+    def _add_holding(self, db, key, site, arrived_at, visible_at, now):
+        db.execute("INSERT INTO holdings (key, site, arrived_at, visible_at, last_used) VALUES (?, ?, ?, ?, ?)",
+                   (key, site, arrived_at, visible_at, now))
         db.execute("UPDATE sites SET held = held + 1 WHERE site = ?", (site,))
 
     def _drop(self, db, key, site):
@@ -551,7 +621,8 @@ if __name__ == "__main__":
     stats = pool.stats()
     print(f"pool {sys.argv[2]!r}: {stats['ready_chunks']} chunks, {checked} with checksums, {len(bad)} corrupted")
     for site, s in stats["sites"].items():
-        print(f"  site {site}: holds {s['held_chunks']} of {s['capacity_chunks'] or 'unlimited'} chunks")
+        room = "unlimited" if s["capacity_chunks"] is None else s["capacity_chunks"]
+        print(f"  site {site}: holds {s['held_chunks']} of {room} chunks")
     for problem in problems:
         print(f"  INCONSISTENT: {problem}")
     sys.exit(1 if bad or problems else 0)
