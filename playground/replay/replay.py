@@ -644,7 +644,7 @@ class Replayer:
 # ---- power caps (--power-caps / --power-cap-random) and --policy power_cap ----
 
 def power_cap_schedule(num_instances, duration, seed, steps_file=None, base=250.0, flex=(0.0, 200.0),
-                       step_seconds=(120.0, 600.0)):
+                       step_seconds=(600.0, 900.0)):
     """Each instance's power cap over the run: a list of (start_s, cap_w) steps (start_s from the run's
     start). From steps_file (JSON: one list per --url, in order, of [duration_s, cap_w] steps; the last
     cap holds after them), or random: steps whose duration is drawn uniformly from step_seconds, each
@@ -688,53 +688,105 @@ def cap_at(schedule, t):
     return cap
 
 
-def recent_power(path, since):
-    """Mean power (W) of a gpu_sampler.py CSV's samples taken at or after `since`; None if there are none."""
+def recent_means(path, since):
+    """Mean of each column of a gpu_sampler.py CSV over its samples taken at or after `since`
+    ({column: mean}, None for a column without values); None if there are no samples."""
     try:
         with open(path) as f:
-            values = [float(r["power_w"]) for r in csv.DictReader(f) if r["power_w"] and float(r["time"]) >= since]
+            rows = [r for r in csv.DictReader(f) if r.get("power_w") and float(r["time"]) >= since]
     except FileNotFoundError:
         return None
-    return statistics.mean(values) if values else None
+    if not rows:
+        return None
+    means = {}
+    for column in rows[0]:
+        values = [float(r[column]) for r in rows if r.get(column)]
+        means[column] = statistics.mean(values) if values else None
+    return means
+
+
+def recent_power(path, since):
+    """Mean power (W) of a gpu_sampler.py CSV's samples taken at or after `since`; None if there are none."""
+    means = recent_means(path, since)
+    return means["power_w"] if means else None
+
+
+def interpolate(points, x):
+    """y at x on the line through the (x, y) points, held beyond the first and last."""
+    points = sorted(points)
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return points[-1][1]
 
 
 def prefill_joules(profile, tokens):
     """Joules per uncached prompt token, above decoding, for a prompt of `tokens` uncached tokens: the
     power profile's measurements, interpolated linearly (and held beyond its shortest and longest)."""
-    points = sorted((p["prompt_tokens"], p["joules_per_token"]) for p in profile["prefill"])
-    if tokens <= points[0][0]:
-        return points[0][1]
-    for (x0, y0), (x1, y1) in zip(points, points[1:]):
-        if tokens <= x1:
-            return y0 + (y1 - y0) * (tokens - x0) / (x1 - x0)
-    return points[-1][1]
+    return interpolate([(p["prompt_tokens"], p["joules_per_token"]) for p in profile["prefill"]], tokens)
+
+
+def decode_watts(profile, batch, context):
+    """The GPU's power while `batch` sequences of about `context` tokens decode, from the power profile:
+    at each profiled context, interpolated by batch from idle power at batch 0 through the measured
+    P50s (held beyond the largest batch); then interpolated between contexts (held beyond them).
+    None if the profile has no decode measurements."""
+    if not profile.get("decode"):
+        return None
+    by_context = {}
+    for p in profile["decode"]:
+        by_context.setdefault(p["context"], [(0, profile["idle_w"])]).append((p["batch"], p["p50_w"]))
+    return interpolate([(c, interpolate(points, batch)) for c, points in by_context.items()], context)
 
 
 class PowerMonitor:
     """--policy power_cap. New sessions are placed round robin, and every session runs on the instance it
-    is pinned to, turns and calls alike, until this monitor moves it. Every `interval` seconds, for each
-    instance (unless it moved sessions less than `cooldown` seconds ago): if its mean power over the last
-    `window` seconds is above its cap, it offloads sessions:
-      - only to instances whose own mean power is under their caps (none: nothing moves);
+    is pinned to, turns and calls alike, until this monitor moves it. Nothing moves before `ready()` is
+    true (replay.py: once the warm-up is over). Then, every `interval` seconds, for each instance (unless
+    it moved sessions less than `cooldown` seconds ago): if its mean power over the last `window` seconds
+    is above its cap, it plans to offload sessions:
+      - targets: the other instances whose mean power is under their caps and that have room: over the
+        same window, KV cache use below `target_max_kv` percent and fewer than one request waiting on
+        average (columns of the gpu_sampler CSV; not checked if a CSV does not have them). No target:
+        nothing moves;
       - candidates: its active sessions (in a turn) and those whose last turn ended at most `delta`
         seconds ago, except sessions moved less than `cooldown` seconds ago;
-      - each candidate's prefill power: its uncached prompt tokens per second over the last
-        RATE_WINDOW seconds x the profile's joules per uncached token (at its mean uncached tokens per
-        call); a session without recent prefills would not lower the estimate, so it is not moved;
+      - each candidate's estimated power, the sum of
+          prefill: its uncached prompt tokens per second over the last RATE_WINDOW seconds x the
+                   profile's joules per uncached token (at its mean uncached tokens per call);
+          decode:  for a session in a turn, its share of the decode power: the instance decodes B
+                   sequences (requests_running averaged over the window; without that column, the
+                   number of sessions in a turn) for its n sessions in a turn, so each one decodes
+                   f = min(1, B / n) of the time; moving the k-th of them (in the order below) lowers
+                   the batch from B - f(k-1) to B - fk, which saves
+                   decode_watts(B - f(k-1), C) - decode_watts(B - fk, C), C their mean context;
+                   so moving them all brings the instance down to its idle power;
+      - worth moving: a candidate whose prefill power plus (in a turn) its average share of the decode
+        power, (decode_watts(B, C) - idle) / n, is at least `min_move_w` (the average, as the saving of
+        one move depends on how many others move: the last one out saves the most);
       - in the order of `rank`: "prefill" (most prefill power first), "context" (smallest context
         first), or "binned" (contexts binned at `bins` tokens: smallest bin first, then most prefill
-        power first); sessions move one by one, round robin over the target instances, until the
-        prefill power moved is at least the excess over the cap (or no candidates are left).
-    Every check of an instance over its cap writes a power_offload event: its power, cap, the targets
-    and the sessions moved (with each one's prefill power). A moved session's next call goes to its new
-    instance (a move, with migration_end, as for any policy)."""
+        power first); candidates worth moving are added to the plan one by one (each one's estimate:
+        its prefill power + its decode saving) until the plan's estimate covers the excess, or it has
+        `max_moves` sessions (None: no limit), or no candidates are left;
+      - if the plan covers the excess, its sessions move, round robin over the targets; if it does not,
+        nothing moves (moving would cost the moved sessions their cache and not bring the instance
+        under its cap).
+    Every check of an instance over its cap writes a power_offload event: its power, cap, the targets,
+    the plan (each session's estimated prefill and decode power), and the outcome: "moved", "no_target"
+    or "not_enough". A moved session's next call goes to its new instance (a move, with migration_end,
+    as for any policy)."""
     RATE_WINDOW = 60.0
 
     def __init__(self, router, schedules, start, power_csvs, profiles, events, rank="binned",
-                 bins=(32_000, 64_000, 128_000), delta=60.0, cooldown=60.0, window=30.0, interval=5.0):
+                 bins=(32_000, 64_000, 128_000), delta=60.0, cooldown=60.0, window=30.0, interval=5.0,
+                 min_move_w=0.5, max_moves=None, target_max_kv=90.0, ready=lambda: True):
         self.router, self.schedules, self.start, self.power_csvs = router, schedules, start, power_csvs
         self.profiles, self.events, self.rank, self.bins = profiles, events, rank, sorted(bins)
         self.delta, self.cooldown, self.window, self.interval = delta, cooldown, window, interval
+        self.min_move_w, self.max_moves, self.target_max_kv, self.ready = min_move_w, max_moves, target_max_kv, ready
         self.quiet_until = [0.0] * len(power_csvs)   # per instance: not checked again before
         self.moved_at = {}                           # session -> when it was last moved
         self.turn = 0                                # round robin over target instances
@@ -763,36 +815,66 @@ class PowerMonitor:
             key = lambda s: (bisect.bisect_right(self.bins, sessions[s]), -watts[s], s)
         return sorted(sessions, key=key)
 
-    def check(self, now):
-        power = [recent_power(path, now - self.window) for path in self.power_csvs]
-        caps = [cap_at(schedule, now - self.start) for schedule in self.schedules]
-        for instance in range(len(power)):
-            if now < self.quiet_until[instance] or power[instance] is None or power[instance] <= caps[instance]:
+    def has_room(self, means):
+        """A target's room, from its CSV means: KV cache not nearly full, and no requests waiting."""
+        kv, waiting = means.get("kv_cache_usage_pct"), means.get("requests_waiting")
+        return (kv is None or kv < self.target_max_kv) and (waiting is None or waiting < 1)
+
+    def plan(self, instance, sessions, means, now):
+        """The sessions to move, in order, each with its estimated prefill and decode power (W)."""
+        profile = self.profiles[instance]
+        in_turn = [s for s in sessions if s in self.router.active[instance]]
+        batch = means.get("requests_running")
+        batch = len(in_turn) if batch is None else batch
+        share = min(1.0, batch / len(in_turn)) if in_turn else 0.0
+        context = statistics.mean(sessions[s] for s in in_turn) if in_turn else 0
+        decode = lambda b: decode_watts(profile, b, context) or 0.0   # noqa: E731  (0 without decode measurements)
+        average = (decode(batch) - decode(0)) / len(in_turn) if in_turn and decode(batch) else 0.0
+        prefill = {s: self.prefill_watts(instance, s, now) for s in sessions}
+        excess = means["power_w"] - cap_at(self.schedules[instance], now - self.start)
+        plan, total, decoding = [], 0.0, batch
+        for session in self.order(sessions, prefill):
+            if total >= excess or (self.max_moves is not None and len(plan) >= self.max_moves):
+                break
+            if prefill[session] + (average if session in in_turn else 0.0) < self.min_move_w:
                 continue
-            excess = power[instance] - caps[instance]
-            targets = [j for j in range(len(power)) if j != instance and power[j] is not None and power[j] < caps[j]]
-            moves, moved_watts = [], 0.0
+            saved = 0.0
+            if session in in_turn:
+                saved = max(0.0, decode(decoding) - decode(max(0.0, decoding - share)))
+                decoding = max(0.0, decoding - share)
+            plan.append({"session": session, "context_tokens": sessions[session],
+                         "prefill_w": round(prefill[session], 1), "decode_w": round(saved, 1)})
+            total += prefill[session] + saved
+        return plan, total
+
+    def check(self, now):
+        if not self.ready():
+            return
+        means = [recent_means(path, now - self.window) for path in self.power_csvs]
+        caps = [cap_at(schedule, now - self.start) for schedule in self.schedules]
+        for instance in range(len(means)):
+            if now < self.quiet_until[instance] or means[instance] is None or means[instance]["power_w"] <= caps[instance]:
+                continue
+            excess = means[instance]["power_w"] - caps[instance]
+            targets = [j for j in range(len(means)) if j != instance and means[j] is not None
+                       and means[j]["power_w"] < caps[j] and self.has_room(means[j])]
+            plan, total = [], 0.0
             if targets:
                 sessions = self.candidates(instance, now)
                 sessions = {s: c for s, c in sessions.items() if now - self.moved_at.get(s, -math.inf) >= self.cooldown}
-                watts = {s: self.prefill_watts(instance, s, now) for s in sessions}
-                for session in self.order(sessions, watts):
-                    if moved_watts >= excess:
-                        break
-                    if watts[session] <= 0:
-                        continue
-                    to = targets[self.turn % len(targets)]
+                plan, total = self.plan(instance, sessions, means[instance], now)
+            outcome = "no_target" if not targets else "moved" if plan and total >= excess else "not_enough"
+            if outcome == "moved":
+                for move in plan:
+                    move["to"] = targets[self.turn % len(targets)]
                     self.turn += 1
-                    self.router.pin(session, to)
-                    self.moved_at[session] = now
-                    moved_watts += watts[session]
-                    moves.append({"session": session, "to": to, "context_tokens": sessions[session],
-                                  "prefill_w": round(watts[session], 1)})
-            if moves:
+                    self.router.pin(move["session"], move["to"])
+                    self.moved_at[move["session"]] = now
                 self.quiet_until[instance] = now + self.cooldown
-            self.events.write(event="power_offload", time=now, instance=instance, power_w=round(power[instance], 1),
-                              cap_w=caps[instance], excess_w=round(excess, 1), targets=targets, moves=moves,
-                              moved_prefill_w=round(moved_watts, 1), cap_met_estimate=moved_watts >= excess)
+            self.events.write(event="power_offload", time=now, instance=instance,
+                              power_w=round(means[instance]["power_w"], 1), cap_w=caps[instance],
+                              excess_w=round(excess, 1), targets=targets, outcome=outcome,
+                              moves=plan if outcome == "moved" else [], plan=plan, planned_w=round(total, 1))
 
     async def run(self):
         while True:
@@ -959,7 +1041,9 @@ async def main(args):
         if args.policy == "power_cap":
             monitor = PowerMonitor(router, caps, start, power_csvs, power_profiles, replayer.events,
                                    args.power_rank, args.power_bins, args.power_delta, args.power_cooldown,
-                                   args.power_window, args.power_check_interval)
+                                   args.power_window, args.power_check_interval, args.power_min_move_w,
+                                   args.power_max_moves, args.power_target_max_kv,
+                                   ready=lambda: not replayer.warming)
             background.append(asyncio.create_task(monitor.run()))
         tasks, exhausted = [], False
         try:
@@ -1048,8 +1132,8 @@ if __name__ == "__main__":
     g.add_argument("--power-cap-base", type=float, default=250.0, help="W always available (default 250)")
     g.add_argument("--power-cap-flex", type=float, nargs=2, default=[0.0, 200.0], metavar=("MIN", "MAX"),
                    help="flexible headroom above the base, W (default 0 200)")
-    g.add_argument("--power-cap-step-seconds", type=float, nargs=2, default=[120.0, 600.0], metavar=("MIN", "MAX"),
-                   help="duration of each cap step, s (default 120 600)")
+    g.add_argument("--power-cap-step-seconds", type=float, nargs=2, default=[600.0, 900.0], metavar=("MIN", "MAX"),
+                   help="duration of each cap step, s (default 600 900)")
     g.add_argument("--power-profile", action="append", default=[],
                    help="power_cap: power profile from replay/profile_power.py, once (all instances) or once per --url")
     g.add_argument("--power-csv", action="append", default=[],
@@ -1066,6 +1150,15 @@ if __name__ == "__main__":
                    help="power_cap: after offloading, an instance is not checked, and a moved session not moved, "
                         "again for this long (s, default 60)")
     g.add_argument("--power-window", type=float, default=30.0, help="power_cap: power averaged over this long (s, default 30)")
+    g.add_argument("--power-min-move-w", type=float, default=0.5,
+                   help="power_cap: a session whose estimated power (prefill + decode share) is below this (W) is "
+                        "not moved (default 0.5)")
+    g.add_argument("--power-max-moves", type=int, default=None,
+                   help="power_cap: at most this many sessions moved per decision (default: no limit; a cap below "
+                        "the decode floor can only be met by moving every session in a turn)")
+    g.add_argument("--power-target-max-kv", type=float, default=90.0,
+                   help="power_cap: never move onto an instance whose KV cache use (%%, mean over --power-window) "
+                        "is at least this, or that has requests waiting (default 90)")
     g.add_argument("--power-check-interval", type=float, default=5.0, help="power_cap: seconds between checks (default 5)")
     p.add_argument("--on-move", choices=["wait", "recompute"], default="wait",
                    help="when a session moves: load its KV from the shared pool, or recompute it")

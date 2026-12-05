@@ -155,16 +155,20 @@ def check_output_counts(calls, ports):
     """Finished calls count vLLM's output tokens and are not partial; a call stopped mid-stream (aborted)
     is partial and counts the tokens it received: what the server had sent, but for a chunk or two still
     on their way; it is never more."""
-    sent = {}
-    for port in ports:
-        if os.path.exists(f"sent_{port}.jsonl"):
-            for line in open(f"sent_{port}.jsonl"):
-                r = json.loads(line)
-                sent[r["request_id"]] = r["sent"]
+    stopped = [c for c in calls if c["status"] != "ok" and c["ttft_s"] is not None]
+    sent, deadline = {}, time.time() + 3
+    while True:   # (a mock writes what it sent once it notices the client left, which can come after the run)
+        for port in ports:
+            if os.path.exists(f"sent_{port}.jsonl"):
+                for line in open(f"sent_{port}.jsonl"):
+                    r = json.loads(line)
+                    sent[r["request_id"]] = r["sent"]
+        if all(c["request_id"] in sent for c in stopped) or time.time() > deadline:
+            break
+        time.sleep(0.1)
     ok = [c for c in calls if c["status"] == "ok"]
     check(all(not c["partial"] and c["output_tokens"] == c["output_tokens_target"] for c in ok),
           "finished calls: not partial, output_tokens = vLLM's count")
-    stopped = [c for c in calls if c["status"] != "ok" and c["ttft_s"] is not None]
     wrong = [c for c in stopped if not (c["partial"] and c["request_id"] in sent and
                                         sent[c["request_id"]] - 6 <= c["output_tokens"] <= sent[c["request_id"]])]
     check(not wrong, f"calls stopped mid-stream ({len(stopped)}): partial, output_tokens = the tokens received "
@@ -446,12 +450,14 @@ def check_warm_start(calls, events, config, slots):
 
 def check_power_cap():
     """--policy power_cap with fake power readings: instance 0 draws 420 W, instance 1 150 W, both capped at
-    300 W. Sessions are placed round robin; the monitor moves sessions off instance 0 only, to instance 1,
+    300 W. Sessions are placed round robin; the monitor moves sessions off instance 0 only, to instance 1
+    (whole plans that cover the 120 W excess: its sessions' prefill power and decode share),
     and a moved session's later calls run there; caps are logged; and the policy refuses to run without caps."""
     with open("caps.json", "w") as f:
         json.dump([[[1000, 300]], [[1000, 300]]], f)
     with open("power_profile.json", "w") as f:
-        json.dump({"prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.01}]}, f)
+        json.dump({"prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.01}], "idle_w": 50,
+                   "decode": [{"batch": 1, "context": 1000, "p50_w": 200}]}, f)   # emptying instance 0 saves 150 W
     stop = threading.Event()
 
     def write_power():   # as gpu_sampler.py would, every 0.2 s
@@ -480,7 +486,9 @@ def check_power_cap():
     decisions = [e for e in events if e["event"] == "power_offload"]
     moves = [(d["time"], m["session"], m["to"]) for d in decisions for m in d["moves"]]
     check(decisions and all(d["instance"] == 0 and d["targets"] == [1] and d["power_w"] == 420 and d["cap_w"] == 300
-                            for d in decisions) and moves,
+                            for d in decisions) and moves
+          and all((d["outcome"] == "moved") == bool(d["moves"]) for d in decisions)
+          and all(sum(m["prefill_w"] + m["decode_w"] for m in d["moves"]) >= 119.5 for d in decisions if d["moves"]),
           f"only instance 0 (over its cap) offloads, to instance 1 ({len(decisions)} checks, {len(moves)} sessions moved)")
     wrong = [c for t, session, to in moves for c in ok
              if c["session"] == session and c["start_time"] > t + 0.05 and c["instance"] != to]

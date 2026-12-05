@@ -14,6 +14,8 @@ replay/
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
   profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
   profile_power.py    offline power profile of an instance (idle, decode, prefill energy), for --policy power_cap
+examples/
+  caps_200_400.json   power caps for two instances: 200/400 W for 10 minutes, then swapped (--power-caps)
 traces/
   prepare_trace.py    SWE-chat parquet -> traces.jsonl (token counts, tool idle, think times)
   fetch_openhands_prompt.py   OpenHands' system prompt (release 1.6.0), for --system-prompt
@@ -165,7 +167,7 @@ cap_w]` steps (the last cap holds after them):
     [[[600, 450], [300, 250], [600, 400]], [[900, 450], [600, 300]]]      # --power-caps caps.json
 
 or random (`--power-cap-random`): per instance, steps lasting `--power-cap-step-seconds MIN MAX` (default
-120 600 s), each with a cap of `--power-cap-base` (default 250 W, always available) plus a flexible
+600 900 s: real caps hold for hours; 10 to 15 minutes keeps a few steps in a short run), each with a cap of `--power-cap-base` (default 250 W, always available) plus a flexible
 headroom drawn from `--power-cap-flex MIN MAX` (default 0 200 W; a curtailment takes it away), from a
 random stream of their own (seeded by `--seed`: the same caps for every policy). `config.json` has the
 schedules (`power_cap_schedules`), and a `power_cap` event marks when each step begins.
@@ -186,26 +188,47 @@ turns and calls alike, until the policy moves it. Every `--power-check-interval`
 instance: if its mean power over the last `--power-window` s (default 30; from `gpu_<PORT>.csv`, which
 `run_experiment.sh`'s samplers write) is above its cap, it offloads sessions:
 
-- only to instances whose own mean power is under their caps; if there is none, nothing moves;
+- nothing happens before the measurement starts (with `--warm-start`: until every warm session's first
+  call is over);
+- targets: the other instances whose mean power is under their caps and that have room: over the same
+  window, KV cache use below `--power-target-max-kv` % (default 90) and less than one request waiting
+  on average (from the same CSVs). No target: nothing moves;
 - candidates: its active sessions (in a turn) and those whose last turn ended at most `--power-delta` s
   ago (default 60), except sessions moved within `--power-cooldown` s (default 60);
-- each candidate's prefill power = its uncached prompt tokens per second over the last 60 s x the
-  profile's joules per uncached token (at its mean uncached tokens per call); a session without recent
-  prefills would not lower the estimate, so it is not moved;
+- each candidate's estimated power = prefill + decode:
+  - prefill: its uncached prompt tokens per second over the last 60 s x the profile's joules per
+    uncached token (at its mean uncached tokens per call);
+  - decode (sessions in a turn only): the instance decodes B sequences (`requests_running`, averaged over
+    the window) for its n sessions in a turn, so each decodes f = min(1, B/n) of the time. Moving them
+    one by one lowers the batch by f each time; each move saves the profile's decode power at the batch
+    before minus after (interpolated from idle power at batch 0 through the measured P50s, at their mean
+    context). Moving all of them brings the instance down to idle power, the only way to meet a cap
+    below the decode floor;
+- worth moving: prefill power + (in a turn) its average share of the decode power, (P(B) - idle) / n,
+  of at least `--power-min-move-w` W (default 0.5);
 - order (`--power-rank`): `prefill` (most prefill power first), `context` (smallest context first) or
   `binned` (default: contexts binned at `--power-bins`, default 32000,64000,128000 tokens; smallest bin
   first, most prefill power first within a bin);
-- sessions move one at a time, round robin over the target instances, until the prefill power moved
-  covers the excess over the cap; then the instance is not checked again for `--power-cooldown` s.
+- the plan: candidates worth moving, in that order, until their estimate covers the excess over the cap,
+  or `--power-max-moves` sessions (default: no limit), or no candidates are left;
+- if the plan covers the excess, its sessions move, round robin over the targets, and the instance is not
+  checked again for `--power-cooldown` s; if it does not, nothing moves (the moved sessions would lose
+  their cache without bringing the instance under its cap).
 
-Each check of an instance over its cap writes a `power_offload` event (its power, cap, excess, targets,
-the sessions moved with their prefill power, and whether the moves cover the excess). A moved session's
+Each check of an instance over its cap writes a `power_offload` event: its power, cap, excess, targets,
+the `plan` (each session's estimated `prefill_w` and `decode_w`), `planned_w`, the `outcome` (`moved`,
+`no_target` or `not_enough`) and the sessions moved (`moves`). A moved session's
 next call goes to its new instance: a move like any other (`moved`, `migration_end`).
 
     ./run_experiment.sh results/pc <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
         --policy power_cap --power-cap-random --power-profile data/power_profile.json --slots 15 ...
 
 Power is the whole card's: run each instance alone on its own card, or the readings mix instances.
+
+Example: `examples/caps_200_400.json` swaps the instances' caps after 10 minutes (instance 0: 200 W then
+400 W; instance 1: 400 W then 200 W). A 200 W cap is below the decode floor, so power_cap can only meet
+it by moving every session in a turn off that instance; new sessions are still placed round robin, so it
+keeps having to.
 
 ## Modeling decisions
 
