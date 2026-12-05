@@ -9,6 +9,8 @@ Writes to --out:
   turn_cdf.png     CDF of per-turn LLM latency: the sum of the end-to-end latencies of a turn's calls
                    (tool and think time come from the trace, so they are left out)
   live_sessions.png  sessions running at each session start (with --slots: how far above the slots)
+  power_<name>.png   for each folder with power caps: each instance's power (averaged over --bin seconds,
+                     from gpu_<PORT>.csv) and its cap over time, with the sessions power_cap moved
 Throughput counts every call's output tokens, including the tokens a call generated before it was cut
 off (partial calls, e.g. aborted at the end of the run). The latency CDFs only count calls with status
 "ok"; turns with any other call are left out. For a run with a
@@ -18,6 +20,7 @@ plots over time mark it with a dotted vertical line. Needs matplotlib.
 """
 import argparse
 import collections
+import csv
 import json
 import os
 
@@ -34,7 +37,7 @@ def load(folder):
     measure_from = marks[0] if marks else config["start_time"]
     measured = [c for c in calls if c["start_time"] >= measure_from and not c.get("warmup")]
     return ([c for c in measured if c["status"] == "ok"], calls, config["start_time"], events, config.get("slots"),
-            measure_from - config["start_time"], measured)
+            measure_from - config["start_time"], measured, folder, config)
 
 
 def throughput(calls, start, width):
@@ -95,7 +98,7 @@ def main():
         runs[name if name not in runs else f"{name}_{len(runs)}"] = load(f)
 
     totals, marks = [], {name: [run[5]] if run[5] > 0 else [] for name, run in runs.items()}
-    for name, (_, every, start, _, _, _, _) in runs.items():
+    for name, (_, every, start, _, _, _, _, _, _) in runs.items():
         bins = throughput([c for c in every if c.get("output_tokens") and c["ttft_s"] is not None], start, args.bin)
         totals.append((name, total(bins), "-"))
         plot_lines(os.path.join(args.out, f"throughput_{name}.png"), f"Decode throughput: {name}",
@@ -105,7 +108,7 @@ def main():
                sorted({t for ts in marks.values() for t in ts}))
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
-    for name, (ok, _, _, _, _, _, _) in runs.items():
+    for name, (ok, _, _, _, _, _, _, _, _) in runs.items():
         cdf(ax1, [c["ttft_s"] for c in ok], name)
         cdf(ax2, [c["tpot_s"] for c in ok if c["tpot_s"] is not None], name)   # (none for 1-token outputs)
     ax1.set(xlabel="TTFT (s)", ylabel="fraction of calls", title="Per-call TTFT")
@@ -115,7 +118,7 @@ def main():
     fig.savefig(os.path.join(args.out, "call_cdf.png"), dpi=150)
 
     fig, ax = plt.subplots(figsize=(6, 4))
-    for name, (_, _, _, _, _, _, measured) in runs.items():
+    for name, (_, _, _, _, _, _, measured, _, _) in runs.items():
         turns = collections.defaultdict(list)
         for c in measured:
             turns[(c["session"], c["turn"])].append(c)
@@ -127,7 +130,7 @@ def main():
     fig.savefig(os.path.join(args.out, "turn_cdf.png"), dpi=150)
 
     fig, ax = plt.subplots(figsize=(9, 4))
-    for name, (_, _, start, events, slots, measure_from, _) in runs.items():
+    for name, (_, _, start, events, slots, measure_from, _, _, _) in runs.items():
         starts = [e for e in events if e["event"] == "session_start" and "live_sessions" in e]
         line, = ax.step([e["time"] - start for e in starts], [e["live_sessions"] for e in starts], where="post", label=name)
         if slots:
@@ -139,6 +142,33 @@ def main():
     ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "live_sessions.png"), dpi=150)
+    for name, (_, _, start, events, _, _, _, folder, config) in runs.items():
+        schedules = config.get("power_cap_schedules")
+        if not schedules:
+            continue
+        ports = [url.rsplit(":", 1)[-1] for url in config["url"]]
+        fig, axes = plt.subplots(len(ports), 1, figsize=(9, 2.6 * len(ports)), sharex=True, squeeze=False)
+        for i, (ax, port) in enumerate(zip(axes[:, 0], ports)):
+            bins = collections.defaultdict(list)
+            path = os.path.join(folder, f"gpu_{port}.csv")
+            if os.path.exists(path):
+                for row in csv.DictReader(open(path)):
+                    if row["power_w"]:
+                        bins[int((float(row["time"]) - start) // args.bin)].append(float(row["power_w"]))
+            xs = sorted(b for b in bins if b >= 0)
+            ax.plot([b * args.bin for b in xs], [sum(bins[b]) / len(bins[b]) for b in xs], label="power")
+            steps = schedules[i] + [[config["duration"], schedules[i][-1][1]]]
+            ax.step([t for t, _ in steps], [c for _, c in steps], where="post", color="red", label="cap")
+            for e in events:
+                if e["event"] == "power_offload" and e["instance"] == i and e["moves"]:
+                    ax.axvline(e["time"] - start, color="gray", linestyle=":", linewidth=1)
+            ax.set(ylabel="W", title=f"instance {i} (port {port})")
+        axes[0, 0].legend()
+        axes[-1, 0].set(xlabel=f"time since start (s); power averaged over {args.bin:g} s; dotted: sessions offloaded")
+        fig.tight_layout()
+        fig.savefig(os.path.join(args.out, f"power_{name}.png"), dpi=150)
+        plt.close(fig)
+
     print(f"wrote throughput.png, {', '.join(f'throughput_{n}.png' for n in runs)}, call_cdf.png, turn_cdf.png, "
           f"live_sessions.png to {args.out}/")
 

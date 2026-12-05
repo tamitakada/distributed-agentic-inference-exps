@@ -3,13 +3,16 @@ import pandas as pd
 import numpy as np
 
 
-def gen_stats_table(data: dict[str, pd.DataFrame]):
+def gen_stats_table(data: dict[str, pd.DataFrame],
+                    nvml_data: dict[str, tuple[pd.DataFrame, pd.DataFrame]]):
+
     stats = pd.DataFrame(columns=["policy",
                                   "window_tput_tokps",
                                   "med_ttft_s", "p75_ttft_s", "p90_ttft_s",
                                   "med_tpot_s", "p75_tpot_s", "p90_tpot_s",
                                   "med_e2e_turn_s", "p75_e2e_turn_s",
-                                  "p90_e2e_turn_s",])
+                                  "p90_e2e_turn_s",
+                                  "mean_power_1_w", "mean_power_2_w"])
     
     for k, df in data.items():
         completed = df[df["status"]=="ok"]
@@ -29,7 +32,9 @@ def gen_stats_table(data: dict[str, pd.DataFrame]):
             "p90_tpot_s": completed["tpot_s"].quantile(0.9),
             "med_e2e_turn_s": turn_times.median(),
             "p75_e2e_turn_s": turn_times.quantile(0.75),
-            "p90_e2e_turn_s": turn_times.quantile(0.9)
+            "p90_e2e_turn_s": turn_times.quantile(0.9),
+            "mean_power_1_w": nvml_data[k][0]["power_w"].iloc[50:].mean(),
+            "mean_power_2_w": nvml_data[k][1]["power_w"].iloc[50:].mean(),
         }
     
     stats.to_csv("stats.csv")
@@ -64,4 +69,8 @@ if __name__ == "__main__":
     call_dfs = preprocess_calls(args.path)
     call_data = {labels[i]: call_dfs[i] for i in range(len(call_dfs))}
     
-    gen_stats_table(call_data)
+    nvml_data = {labels[i]: (pd.read_csv(os.path.join(args.path[i], "gpu_8100.csv")),
+                             pd.read_csv(os.path.join(args.path[i], "gpu_8101.csv")))
+                 for i in range(len(args.path))}
+    
+    gen_stats_table(call_data, nvml_data)

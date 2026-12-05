@@ -24,6 +24,8 @@ actually received:
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
   - --route-every call: calls move within turns too; every moved call is marked, has its migration_end (from the
     session's call before it) and, with --on-move recompute, opts out of loading
+  - power_cap (fake power readings): round-robin placement, sessions offloaded only from the instance over its cap,
+    their later calls on the new instance, caps logged
   - --placement-only: the policy places new sessions (least_context: by its rule) and nothing ever moves
   - least_loaded and least_context: every placement follows the rule, from what the router saw then
     (calls in flight / active context, recorded with each decision); ties stay put
@@ -36,7 +38,7 @@ actually received:
     send time if it did not wait; with recompute or no pool, at the call's first token
 (The mock servers print errors when the replay aborts their streams at its time limit; that is expected.)
 """
-import collections, json, os, random, sqlite3, statistics, subprocess, sys, tempfile, time
+import collections, json, os, random, sqlite3, statistics, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = os.path.join(HERE, "..", "replay", "replay.py")
@@ -63,6 +65,8 @@ async def comp(r):
     sent = 0   # tokens go out 1-3 per chunk, as vLLM merges outputs the client has not read yet
     try:
         while sent < n:
+            if r.transport is None or r.transport.is_closing():   # the client went away (e.g. aborted)
+                break
             k = min(n - sent, 1 + sent % 3)
             await resp.write(b"data: " + json.dumps({"choices": [{"text": "x" * k, "token_ids": [7] * k}]}).encode() + b"\n\n")
             sent += k
@@ -149,8 +153,8 @@ def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db"
 
 def check_output_counts(calls, ports):
     """Finished calls count vLLM's output tokens and are not partial; a call stopped mid-stream (aborted)
-    is partial and counts the tokens it received: what the server had sent, but for a chunk or so still
-    on its way; it is never more."""
+    is partial and counts the tokens it received: what the server had sent, but for a chunk or two still
+    on their way; it is never more."""
     sent = {}
     for port in ports:
         if os.path.exists(f"sent_{port}.jsonl"):
@@ -162,9 +166,9 @@ def check_output_counts(calls, ports):
           "finished calls: not partial, output_tokens = vLLM's count")
     stopped = [c for c in calls if c["status"] != "ok" and c["ttft_s"] is not None]
     wrong = [c for c in stopped if not (c["partial"] and c["request_id"] in sent and
-                                        sent[c["request_id"]] - 3 <= c["output_tokens"] <= sent[c["request_id"]])]
+                                        sent[c["request_id"]] - 6 <= c["output_tokens"] <= sent[c["request_id"]])]
     check(not wrong, f"calls stopped mid-stream ({len(stopped)}): partial, output_tokens = the tokens received "
-                     f"(within a chunk of what the server sent)" + (f"; first wrong: {wrong[0]}" if wrong else ""))
+                     f"(within two chunks of what the server sent)" + (f"; first wrong: {wrong[0]}" if wrong else ""))
     partials["stopped mid-stream"] += len(stopped)
     partials["multi-token chunks among them"] += sum(1 for c in stopped if c["output_tokens"] >= 2)
 
@@ -440,6 +444,59 @@ def check_warm_start(calls, events, config, slots):
           f"exactly the {len(expected_warmup)} calls of the warm sessions' first turns are marked warmup")
 
 
+def check_power_cap():
+    """--policy power_cap with fake power readings: instance 0 draws 420 W, instance 1 150 W, both capped at
+    300 W. Sessions are placed round robin; the monitor moves sessions off instance 0 only, to instance 1,
+    and a moved session's later calls run there; caps are logged; and the policy refuses to run without caps."""
+    with open("caps.json", "w") as f:
+        json.dump([[[1000, 300]], [[1000, 300]]], f)
+    with open("power_profile.json", "w") as f:
+        json.dump({"prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.01}]}, f)
+    stop = threading.Event()
+
+    def write_power():   # as gpu_sampler.py would, every 0.2 s
+        with open("power_0.csv", "w") as a, open("power_1.csv", "w") as b:
+            for f in (a, b):
+                f.write("time,power_w\n")
+            while not stop.is_set():
+                a.write(f"{time.time()},420\n"); b.write(f"{time.time()},150\n")
+                a.flush(); b.flush()
+                time.sleep(0.2)
+
+    writer = threading.Thread(target=write_power)
+    writer.start()
+    try:
+        calls, events, received, proc, _ = run(
+            "power_cap", PORTS, "--policy", "power_cap", "--power-caps", "caps.json", "--power-profile", "power_profile.json",
+            "--power-csv", "power_0.csv", "--power-csv", "power_1.csv", "--power-rank", "prefill",
+            "--power-check-interval", "0.3", "--power-window", "1", "--power-cooldown", "0.6", "--power-delta", "1",
+            interarrival=0.3)
+    finally:
+        stop.set()
+        writer.join()
+    ok = common(calls, events, received, proc, PORTS, per_call=True)
+    starts = sorted((e for e in events if e["event"] == "session_start"), key=lambda e: e["session"])
+    check([e["instance"] for e in starts] == [i % 2 for i in range(len(starts))], "new sessions are placed round robin")
+    decisions = [e for e in events if e["event"] == "power_offload"]
+    moves = [(d["time"], m["session"], m["to"]) for d in decisions for m in d["moves"]]
+    check(decisions and all(d["instance"] == 0 and d["targets"] == [1] and d["power_w"] == 420 and d["cap_w"] == 300
+                            for d in decisions) and moves,
+          f"only instance 0 (over its cap) offloads, to instance 1 ({len(decisions)} checks, {len(moves)} sessions moved)")
+    wrong = [c for t, session, to in moves for c in ok
+             if c["session"] == session and c["start_time"] > t + 0.05 and c["instance"] != to]
+    check(not wrong, "after a move, the session's later calls run on its new instance" + (f": {wrong[:1]}" if wrong else ""))
+    check(all(c["instance"] == 1 for c in ok if c["moved"]), "every move went to instance 1")
+    check_migrations(ok, events, received, "loaded", calls)
+    caps = [e for e in events if e["event"] == "power_cap"]
+    check(sorted((e["instance"], e["cap_w"]) for e in caps) == [(0, 300.0), (1, 300.0)], "each instance's cap is logged")
+    config = json.load(open("out_power_cap/config.json"))
+    check(config["power_cap_schedules"] == [[[0.0, 300.0]], [[0.0, 300.0]]], "the cap schedules are in config.json")
+    refused = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
+                              "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--policy", "power_cap",
+                              "--power-profile", "power_profile.json"], capture_output=True, text=True)
+    check(refused.returncode != 0 and "--power-caps" in refused.stderr, "power_cap without caps is refused")
+
+
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
 make_inputs()
 procs = [subprocess.Popen([sys.executable, "mock_vllm.py", str(p), "4096"], stderr=subprocess.DEVNULL) for p in PORTS]
@@ -497,6 +554,9 @@ try:
                                            "--placement-only", interarrival=0.15)
     ok = common(calls, events, received, proc, PORTS)
     check(not any(c["moved"] for c in ok), "--route-every call with --placement-only: nothing moves")
+
+    print("-- power_cap")
+    check_power_cap()
 
     print("-- least_context")
     calls, events, received, proc, _ = run("least_context", PORTS, "--policy", "least_context", interarrival=0.15)

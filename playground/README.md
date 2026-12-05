@@ -13,6 +13,7 @@ replay/
   replay.py           the client: Poisson (or --slots) session arrivals, mock harness, routing, per-call logging
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
   profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
+  profile_power.py    offline power profile of an instance (idle, decode, prefill energy), for --policy power_cap
 traces/
   prepare_trace.py    SWE-chat parquet -> traces.jsonl (token counts, tool idle, think times)
   fetch_openhands_prompt.py   OpenHands' system prompt (release 1.6.0), for --system-prompt
@@ -25,6 +26,8 @@ tests/
   test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
   test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
   test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
+  test_power_cap.py        power cap schedules and the power_cap policy's decisions (no GPU)
+  test_profile_power.py    profile_power.py against a mock server with a known power law (no GPU)
   test_kv_pool.sh          end-to-end, one instance (step 1)      + check_kv_pool.py (shared helpers)
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
@@ -152,6 +155,57 @@ too. `plot_results.py` does both: its CDFs only count calls and turns that start
 `--mean-interarrival` (e.g. 5 s) keeps the prefill burst manageable.
 
     ... --slots 10 --warm-start --mean-interarrival 5 --duration 900 --seed 0
+
+## Power caps and `--policy power_cap`
+
+**Caps.** Each instance can be given a time-varying power cap. It changes nothing in the system; it is
+logged, and `--policy power_cap` acts on it. Either from a file, one list per `--url` of `[duration_s,
+cap_w]` steps (the last cap holds after them):
+
+    [[[600, 450], [300, 250], [600, 400]], [[900, 450], [600, 300]]]      # --power-caps caps.json
+
+or random (`--power-cap-random`): per instance, steps lasting `--power-cap-step-seconds MIN MAX` (default
+120 600 s), each with a cap of `--power-cap-base` (default 250 W, always available) plus a flexible
+headroom drawn from `--power-cap-flex MIN MAX` (default 0 200 W; a curtailment takes it away), from a
+random stream of their own (seeded by `--seed`: the same caps for every policy). `config.json` has the
+schedules (`power_cap_schedules`), and a `power_cap` event marks when each step begins.
+`plot_results.py` draws each instance's power against its cap (`power_<run>.png`).
+
+**Power profile.** `replay/profile_power.py` measures, on one instance (best alone on its card: NVML
+measures the whole card, not one MIG slice; about 10 minutes):
+
+    apptainer exec --nv "$SIF" python3 replay/profile_power.py --url http://127.0.0.1:8100 \
+        --device-uuid MIG-xxxx --out data/power_profile.json
+
+idle power; decode power (P50, P90) by batch size and context (prompts cached first, so only decoding);
+and, from the card's energy counter, the energy of prefilling uncached prompts of several lengths:
+joules per uncached token above the decode floor (the lowest decode P50).
+
+**Policy.** New sessions are placed round robin, and each session runs on the instance it is pinned to,
+turns and calls alike, until the policy moves it. Every `--power-check-interval` s (default 5), for each
+instance: if its mean power over the last `--power-window` s (default 30; from `gpu_<PORT>.csv`, which
+`run_experiment.sh`'s samplers write) is above its cap, it offloads sessions:
+
+- only to instances whose own mean power is under their caps; if there is none, nothing moves;
+- candidates: its active sessions (in a turn) and those whose last turn ended at most `--power-delta` s
+  ago (default 60), except sessions moved within `--power-cooldown` s (default 60);
+- each candidate's prefill power = its uncached prompt tokens per second over the last 60 s x the
+  profile's joules per uncached token (at its mean uncached tokens per call); a session without recent
+  prefills would not lower the estimate, so it is not moved;
+- order (`--power-rank`): `prefill` (most prefill power first), `context` (smallest context first) or
+  `binned` (default: contexts binned at `--power-bins`, default 32000,64000,128000 tokens; smallest bin
+  first, most prefill power first within a bin);
+- sessions move one at a time, round robin over the target instances, until the prefill power moved
+  covers the excess over the cap; then the instance is not checked again for `--power-cooldown` s.
+
+Each check of an instance over its cap writes a `power_offload` event (its power, cap, excess, targets,
+the sessions moved with their prefill power, and whether the moves cover the excess). A moved session's
+next call goes to its new instance: a move like any other (`moved`, `migration_end`).
+
+    ./run_experiment.sh results/pc <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
+        --policy power_cap --power-cap-random --power-profile data/power_profile.json --slots 15 ...
+
+Power is the whole card's: run each instance alone on its own card, or the readings mix instances.
 
 ## Modeling decisions
 

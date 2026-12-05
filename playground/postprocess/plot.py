@@ -63,21 +63,39 @@ def plot_timeline(events: pd.DataFrame):
     plt.show()
 
 
-def gen_stats_table(dfs: list[pd.DataFrame]):
-    
+# 450W
+# 
 
+def plot_power(dfs: list[pd.DataFrame]):
+    for (df1, df2) in dfs:
+        true_start = df1["time"].min()
+        df1["time"] -= true_start
+        df2["time"] -= true_start
+        plt.plot(df1["time"], df1["power_w"])
+        plt.plot(df2["time"], df2["power_w"])
+    
+        peak_power = max(df1["power_w"].max(), df2["power_w"].max())
+        print(peak_power)
+        print(df1["power_w"].mean(), df2["power_w"].mean())
+    
+    plt.tight_layout()
+    plt.show()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     
     ap.add_argument("--path", "-p", nargs="+", required=True)
-    ap.add_argument("--plot-types", "-t", nargs="+", required=True,
-                    choices=["timeline"])
+#    ap.add_argument("--plot-types", "-t", nargs="+", required=True,
+#                    choices=["timeline"])
     
     args = ap.parse_args()
     
-    if "timeline" in args.plot_types:
-        df = pd.read_json(os.path.join(args.path[0], "events.jsonl"), lines=True)
-        plot_timeline(df)
+#    if "timeline" in args.plot_types:
+#        df = pd.read_json(os.path.join(args.path[0], "events.jsonl"), lines=True)
+#        plot_timeline(df)
         
+    dfs = [(pd.read_csv(os.path.join(p, "gpu_8100.csv")),
+            pd.read_csv(os.path.join(p, "gpu_8101.csv"))) for p in args.path]
+    
+    plot_power(dfs)
