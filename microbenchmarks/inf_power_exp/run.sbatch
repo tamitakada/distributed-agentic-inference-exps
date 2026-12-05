@@ -17,7 +17,9 @@ set -euo pipefail
 
 SIF=${SIF:?set SIF=/path/to/vllm.sif}
 MODEL=${MODEL:?set MODEL=<hf id or local path>}
-HERE=${SLURM_SUBMIT_DIR:-$PWD}
+# Directory holding bench.py. sbatch starts jobs in the submit dir, so $PWD works for both
+# batch and interactive use; set HERE yourself to override.
+HERE=${HERE:-$PWD}
 OUT=${OUT:-$HERE/results/$(basename "$MODEL")-${SLURM_JOB_ID:-local}}
 export HF_HOME=${HF_HOME:-$HOME/.cache/huggingface}   # point at scratch if $HOME is small
 mkdir -p "$OUT" "$HF_HOME"
