@@ -229,6 +229,38 @@ class PolicyTests(unittest.TestCase):
         self.monitor([302, 250, 250], columns=columns).check(1000)
         self.assertEqual(([m["to"] for m in self.offload()[0]["moves"]], self.offload()[0]["targets"]), ([2], [2]))
 
+    def test_moved_contexts_use_up_a_targets_room(self):
+        # targets at 70% and 80% of a 100k-token cache, up to 90%: room for 20k and 10k tokens
+        sized = {**PROFILE, "c_max": 100_000}
+        self.session("a", 0, 15_000, 3000)                # 2.7 W each
+        self.session("b", 0, 8_000, 3000)
+        self.session("c", 0, 12_000, 3000)
+        columns = {1: {"kv_cache_usage_pct": 70}, 2: {"kv_cache_usage_pct": 80}}
+        self.monitor([305, 250, 250], columns=columns, profile=sized, rank="context").check(1000)   # 5 W over
+        decision = self.offload()[0]
+        # b (8k) -> 1 (12k left); c (12k): 2 has 10k, so 1 again (0 left); enough (5.4 W); a is not needed
+        self.assertEqual([(m["session"], m["to"]) for m in decision["moves"]], [("b", 1), ("c", 1)])
+        self.assertEqual(decision["target_room_tokens"], {1: 20_000, 2: 10_000})
+
+    def test_a_session_that_fits_nowhere_is_skipped(self):
+        sized = {**PROFILE, "c_max": 100_000}
+        self.session("big", 0, 30_000, 6000)              # 4.5 W, but 30k tokens fit on no target
+        self.session("a", 0, 5_000, 3000)                 # 2.7 W
+        columns = {1: {"kv_cache_usage_pct": 70}, 2: {"kv_cache_usage_pct": 80}}
+        self.monitor([302, 250, 250], columns=columns, profile=sized, rank="prefill").check(1000)
+        self.assertEqual([m["session"] for m in self.offload()[0]["moves"]], ["a"])
+        self.events.records.clear()
+        self.router.pin("a", 0)
+        self.monitor([304, 250, 250], columns=columns, profile=sized, rank="prefill").check(1000)   # 4 W: a is not enough
+        self.assertEqual((self.offload()[0]["outcome"], [m["session"] for m in self.offload()[0]["plan"]]),
+                         ("not_enough", ["a"]))
+
+    def test_the_round_robin_does_not_advance_when_nothing_moves(self):
+        self.session("a", 0, 10_000, 3000)
+        m = self.monitor([310, 250, 250])                 # 10 W over: not enough
+        m.check(1000)
+        self.assertEqual(m.turn, 0)
+
     def test_nothing_happens_before_ready(self):
         self.session("a", 0, 10_000, 3000)
         warming = {"yes"}

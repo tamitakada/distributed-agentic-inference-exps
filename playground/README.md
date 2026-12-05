@@ -191,8 +191,10 @@ instance: if its mean power over the last `--power-window` s (default 30; from `
 - nothing happens before the measurement starts (with `--warm-start`: until every warm session's first
   call is over);
 - targets: the other instances whose mean power is under their caps and that have room: over the same
-  window, KV cache use below `--power-target-max-kv` % (default 90) and less than one request waiting
-  on average (from the same CSVs). No target: nothing moves;
+  window, less than one request waiting on average and KV cache use below `--power-target-max-kv` %
+  (default 90), from the same CSVs. No target: nothing moves. A target's room in tokens is
+  (`--power-target-max-kv` - its KV use) % of its KV cache (the power profile's `c_max`), and every
+  session placed there uses up its context's worth of it;
 - candidates: its active sessions (in a turn) and those whose last turn ended at most `--power-delta` s
   ago (default 60), except sessions moved within `--power-cooldown` s (default 60);
 - each candidate's estimated power = prefill + decode:
@@ -210,13 +212,15 @@ instance: if its mean power over the last `--power-window` s (default 30; from `
   `binned` (default: contexts binned at `--power-bins`, default 32000,64000,128000 tokens; smallest bin
   first, most prefill power first within a bin);
 - the plan: candidates worth moving, in that order, until their estimate covers the excess over the cap,
-  or `--power-max-moves` sessions (default: no limit), or no candidates are left;
-- if the plan covers the excess, its sessions move, round robin over the targets, and the instance is not
+  or `--power-max-moves` sessions (default: no limit), or no candidates are left. Each goes to the next
+  target, round robin, that has room for its context; a candidate that fits nowhere is skipped;
+- if the plan covers the excess, its sessions move, and the instance is not
   checked again for `--power-cooldown` s; if it does not, nothing moves (the moved sessions would lose
   their cache without bringing the instance under its cap).
 
-Each check of an instance over its cap writes a `power_offload` event: its power, cap, excess, targets,
-the `plan` (each session's estimated `prefill_w` and `decode_w`), `planned_w`, the `outcome` (`moved`,
+Each check of an instance over its cap writes a `power_offload` event: its power, cap, excess, targets
+and their room (`target_room_tokens`), the `plan` (each session's target and estimated `prefill_w` and
+`decode_w`), `planned_w`, the `outcome` (`moved`,
 `no_target` or `not_enough`) and the sessions moved (`moves`). A moved session's
 next call goes to its new instance: a move like any other (`moved`, `migration_end`).
 
