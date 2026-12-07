@@ -11,6 +11,7 @@ cleanup.sh            stop every experiment process on this node, clear leftover
 plot_results.py       decode throughput over time, call/turn latency CDFs, live sessions (needs matplotlib)
 replay/
   replay.py           the client: Poisson (or --slots) session arrivals, mock harness, routing, per-call logging
+  sample_sessions.py  a random session list for replay.py --sessions (n sessions that can run as listed)
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
   profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
   profile_power.py    offline power profile of an instance (idle, decode, prefill energy), for --policy power_cap
@@ -27,6 +28,7 @@ tests/
   test_replay_routing.py   routing tests (no GPU, mock servers)
   test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
   test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
+  test_sessions.py         session lists: --sessions parsing and checks, sample_sessions.py (no GPU)
   test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
   test_power_cap.py        power cap schedules and the power_cap policy's decisions (no GPU)
   test_profile_power.py    profile_power.py against a mock server with a known power law (no GPU)
@@ -157,6 +159,44 @@ too. `plot_results.py` does both: its CDFs only count calls and turns that start
 `--mean-interarrival` (e.g. 5 s) keeps the prefill burst manageable.
 
     ... --slots 10 --warm-start --mean-interarrival 5 --duration 900 --seed 0
+
+## A fixed list of sessions: `--sessions FILE`
+
+`--sessions FILE` runs exactly the sessions listed in FILE, in the listed order, and no others: they
+arrive as the Poisson process of `--mean-interarrival` (seeded by `--seed`), and when the list runs out,
+no more sessions start (nothing is reused); the run ends when they have all finished or at `--duration`.
+One session per line: its ID and, optionally, the turn it starts at (default 0, its first turn). Blank
+lines and lines starting with `#` are ignored:
+
+    # SESSION_ID START_TURN
+    3f2a9c... 4
+    77b0e1... 0
+    c41d08...
+
+A session with a start turn above 0 starts part-way through its life, like a `--warm-start` session: the
+calls of that first turn are marked `warmup`, and the run writes `measurement_start` once every such
+session has finished its first call. Give start turns to the first sessions of the list (as
+`sample_sessions.py --warm K` does): a late one would hold back `measurement_start` until it arrives.
+
+The run is refused, naming every problem, unless each listed session can run as given: its ID is in the
+trace, it is listed once, `--max-context` does not leave it out, its start turn is one of its turns, and
+that turn fits in the model's `max_model_len` (after `--token-scale`). A session that fits from its start
+turn but not later is still stopped at the turn that does not fit (`session_clipped`), as always. A copy
+of the list is kept with the results (`sessions.txt`). Not with `--slots` or `--warm-start`.
+
+`replay/sample_sessions.py` writes such a list: n sessions in a random order (seeded), each one able to
+run as listed when replay.py is run with the same `--max-context` and `--token-scale`:
+
+    python3 replay/sample_sessions.py --trace data/traces.jsonl -n 40 --out sessions.txt \
+        --max-model-len 220000 [--max-context N] [--token-scale F] [--warm K] [--seed 0]
+    ./run_experiment.sh results/one <UUID>:8100 -- --trace data/traces.jsonl --sessions sessions.txt \
+        --mean-interarrival 30 --duration 1800
+
+`--max-model-len` is the model's `max_model_len` (default `--max-context`, else no limit). With `--warm K`,
+the first K sessions get start turns chosen as `--warm-start` does.
+
+With one instance (`--url` once, or one `DEVICE_UUID:PORT` for `run_experiment.sh`), only `--policy sticky`
+(the default) runs: every other policy could only make the same choice. A shared KV pool is not needed.
 
 ## Power caps and `--policy power_cap`
 

@@ -24,6 +24,8 @@ actually received:
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
   - --route-every call: calls move within turns too; every moved call is marked, has its migration_end (from the
     session's call before it) and, with --on-move recompute, opts out of loading
+  - --sessions (from sample_sessions.py) on one instance: exactly the listed sessions, in order, from their
+    start turns, nothing recycled; lists that cannot run as given, and other policies on one instance, refused
   - power_cap (fake power readings): round-robin placement during the warm-up, then placement by power headroom;
     sessions offloaded only from the instance over its cap, their later calls on the new instance, caps logged;
     with --placement-only: placement by headroom and no moves
@@ -697,6 +699,52 @@ try:
     check(elapsed < 60, f"and it stopped early ({elapsed:.0f}s of the 120s limit)")
     check("ran out of sessions" in proc.stdout and "trace ran out of sessions" in proc.stdout,
           "the output reports that the trace ran out")
+
+    print("-- a session list (--sessions) on one instance")
+    S = os.path.join(os.path.dirname(R), "sample_sessions.py")
+    sampled = subprocess.run([sys.executable, S, "--trace", "traces.jsonl", "-n", "5", "--warm", "2", "--seed", "3",
+                              "--out", "sessions.txt"], capture_output=True, text=True)
+    listed = [line.split() for line in open("sessions.txt") if line.strip() and not line.startswith("#")]
+    check(sampled.returncode == 0 and len(listed) == 5 and len({i for i, _ in listed}) == 5,
+          f"sample_sessions.py lists 5 different sessions: {listed}")
+    calls, events, received, proc, elapsed = run("listed", [PORTS[0]], "--sessions", "sessions.txt",
+                                                 duration=120, interarrival=0.3)
+    common(calls, events, received, proc, [PORTS[0]])
+    starts = [e for e in events if e["event"] == "session_start"]
+    check([e["session_id"] for e in starts] == [i for i, _ in listed],
+          "exactly the listed sessions started, in the listed order, and no other")
+    check([e.get("first_turn", 0) for e in starts] == [int(t) for _, t in listed],
+          "each from its listed start turn")
+    turns = {(e["session_id"], e["turn"]) for e in events if e["event"] == "turn_start"}
+    check(all((i, int(t)) in turns and not any(sid == i and k < int(t) for sid, k in turns) for i, t in listed),
+          "no turn before a session's start turn ran")
+    warm = {e["session"] for e in starts if int(dict(listed)[e["session_id"]]) > 0}
+    check(all(c["warmup"] == (c["session"] in warm and c["turn"] == int(dict(listed)[c["session_id"]])) for c in calls),
+          "the calls of warm sessions' first turns (only) are marked warmup")
+    check((any(e["event"] == "measurement_start" for e in events)) == bool(warm), "measurement_start when sessions start warm")
+    end = events[-1]
+    check(end["reason"] == "all_sessions_finished" and end["sessions_started"] == 5 and elapsed < 60,
+          f"the run ended once the listed sessions had finished ({elapsed:.0f}s of the 120s limit), nothing recycled")
+    check(all(c["instance"] == 0 for c in calls), "one instance: every call ran on it")
+    check(open("out_listed/sessions.txt").read() == open("sessions.txt").read(), "the list is kept with the results")
+
+    def refused(*extra, urls=(PORTS[0],)):
+        cmd = [sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
+               "--duration", "5", *[a for u in urls for a in ("--url", f"http://127.0.0.1:{u}")], *extra]
+        return subprocess.run(cmd, capture_output=True, text=True)
+    with open("bad_sessions.txt", "w") as f:
+        f.write("# a list that cannot run as given\nS1\nS1 1\nNOPE\nS2 9\nS3 0\n")
+    bad = refused("--sessions", "bad_sessions.txt", "--max-context", "100000")
+    check(bad.returncode != 0 and "S1: listed more than once" in bad.stderr and "NOPE: not in the trace" in bad.stderr
+          and "S2: start turn 9" in bad.stderr and "S3" not in bad.stderr,
+          "a list that cannot run as given is refused, naming every problem")
+    peaks = {json.loads(l)["session_id"]: max(t["max_context"] for t in json.loads(l)["turns"]) for l in open("traces.jsonl")}
+    small = refused("--sessions", "sessions.txt", "--max-context", str(max(peaks[i] for i, _ in listed) - 1))
+    check(small.returncode != 0 and "left out by --max-context" in small.stderr, "sessions left out by --max-context are refused")
+    both = refused("--sessions", "sessions.txt", "--slots", "3")
+    check(both.returncode != 0 and "not with --slots or --warm-start" in both.stderr, "--sessions with --slots is refused")
+    one = refused("--policy", "least_loaded")
+    check(one.returncode != 0 and "only --policy sticky" in one.stderr, "one instance: other policies are refused")
 
     with open("long_outputs.jsonl", "w") as f:   # every call generates 1000 tokens (2 s with the mocks)
         for line in open("traces.jsonl"):

@@ -3,7 +3,8 @@
 Usage:
     python3 replay/replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
-        [--slots N [--warm-start]] [--policy sticky|least_loaded|threshold|adversarial|tput_opt] [--on-move wait|recompute] [--system-prompt FILE]
+        [--slots N [--warm-start] | --sessions FILE] [--policy sticky|least_loaded|least_context|threshold|
+        adversarial|tput_opt|power_cap] [--on-move wait|recompute] [--system-prompt FILE]
 
 Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order.
 With --slots N, only the first N sessions start that way, one per slot; after that, each new session
@@ -19,6 +20,13 @@ first turn. Each one prefills its context once (nothing of it is cached yet) in 
 run writes a measurement_start event once every one of them has finished its first call (or ended);
 measure from there. The calls of their first turns are marked warmup: true in calls.jsonl (they may
 run on past measurement_start), so they can be left out wherever they happen.
+With --sessions FILE, exactly the listed sessions run, in the listed order, each from the turn listed
+for it (default its first; see read_session_list; replay/sample_sessions.py samples such a list), still
+arriving as the Poisson process of --mean-interarrival. No other session starts, even if the list runs
+out before --duration. Sessions with a start turn above 0 are warm-started as with --warm-start (their
+first turn's calls marked warmup, measurement_start once all of them have finished a call); the list is
+refused unless every session can run as given (see sessions_from_list). Not with --slots or --warm-start.
+With one instance (--url once), only --policy sticky.
 The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
 Each session replays its turns:
@@ -118,6 +126,7 @@ import json
 import math
 import os
 import random
+import shutil
 import sqlite3
 import statistics
 import time
@@ -446,6 +455,54 @@ def start_times(order, mean_interarrival, rng, slots=None, max_model_len=math.in
             heapq.heappush(free, (start + idle_time(trace, max_model_len, first), slot))
         times.append((start, slot))
     return times
+
+
+def read_session_list(path):
+    """--sessions FILE: [(session_id, start turn)], in arrival order. One session per line: its ID and
+    optionally the turn it starts at (default 0: its first turn), separated by whitespace. Blank lines
+    and lines starting with # are ignored."""
+    listed = []
+    with open(path) as f:
+        for number, line in enumerate(f, 1):
+            fields = line.split()
+            if not fields or fields[0].startswith("#"):
+                continue
+            if len(fields) > 2 or (len(fields) == 2 and not fields[1].isdigit()):
+                raise SystemExit(f"{path}:{number}: expected a session ID and optionally a start turn, got {line.strip()!r}")
+            listed.append((fields[0], int(fields[1]) if len(fields) == 2 else 0))
+    if not listed:
+        raise SystemExit(f"{path} lists no sessions")
+    return listed
+
+
+def sessions_from_list(listed, all_traces, traces, max_model_len, token_scale=1.0):
+    """The listed sessions (scaled by token_scale), in order, and their start turns. Refuses (SystemExit,
+    naming every problem) unless each one can run as given: its ID is in the trace (all_traces), listed
+    once, not left out by --max-context (traces: the sessions kept), its start turn is one of its turns,
+    and that turn's calls fit in max_model_len."""
+    by_id, kept = {t["session_id"]: t for t in all_traces}, {t["session_id"] for t in traces}
+    problems, seen, order, first_turns = [], set(), [], []
+    for session_id, turn in listed:
+        if session_id not in by_id:
+            problems.append(f"{session_id}: not in the trace")
+        elif session_id in seen:
+            problems.append(f"{session_id}: listed more than once")
+        elif session_id not in kept:
+            problems.append(f"{session_id}: left out by --max-context")
+        elif turn >= len(by_id[session_id]["turns"]):
+            problems.append(f"{session_id}: start turn {turn}, but it has {len(by_id[session_id]['turns'])} turns")
+        else:
+            trace = scale_trace(by_id[session_id], token_scale) if token_scale != 1 else by_id[session_id]
+            if trace["turns"][turn]["max_context"] > max_model_len:
+                problems.append(f"{session_id}: its start turn {turn} needs {trace['turns'][turn]['max_context']} "
+                                f"tokens, more than max_model_len {max_model_len}")
+            order.append(trace)
+            first_turns.append(turn)
+        seen.add(session_id)
+    if problems:
+        raise SystemExit(f"--sessions: {len(problems)} of the {len(listed)} listed sessions cannot run as given:\n  "
+                         + "\n  ".join(problems))
+    return order, first_turns
 
 
 def turn_context(turn):
@@ -1046,6 +1103,8 @@ async def tokenize(http, url, model, text):
 async def main(args):
     with open(args.trace) as f:
         traces = [json.loads(line) for line in f]
+    all_traces = traces
+    listed = read_session_list(args.sessions) if args.sessions else None
     if any("subagents" in c for t in traces[:100] for turn in t["turns"] for c in turn["calls"]):
         raise SystemExit(f"{args.trace} was built by an older traces/prepare_trace.py, whose tool times leave out "
                          f"subagents (they used to be replayed); rebuild it with the current prepare_trace.py")
@@ -1121,11 +1180,20 @@ async def main(args):
                             shared_prefix, args.out_dir, kv_pool_db)
         replayer.route_every = args.route_every
         rng = random.Random(args.seed)
-        order = list(traces)
-        rng.shuffle(order)          # each session at most once
-        if args.token_scale != 1:
-            order = [scale_trace(trace, args.token_scale) for trace in order]
-        first_turns = [0] * len(order)
+        if listed:   # --sessions: exactly these, in this order, from their start turns; never any other
+            order, first_turns = sessions_from_list(listed, all_traces, traces, max_model_len, args.token_scale)
+            kept = os.path.join(args.out_dir, "sessions.txt")   # (what was run, with the results)
+            if os.path.abspath(args.sessions) != os.path.abspath(kept):
+                shutil.copy(args.sessions, kept)
+            replayer.warming = {i for i, turn in enumerate(first_turns) if turn > 0}
+            print(f"--sessions: {len(order)} sessions in the listed order, {len(replayer.warming)} of them "
+                  f"starting part-way through (measuring starts once all of those have finished a call)")
+        else:
+            order = list(traces)
+            rng.shuffle(order)          # each session at most once
+            if args.token_scale != 1:
+                order = [scale_trace(trace, args.token_scale) for trace in order]
+            first_turns = [0] * len(order)
         if args.warm_start:   # its own random stream: the same starting turns whatever else changes
             warm_rng = random.Random(f"{args.seed}-warm")
             for i in range(min(args.slots, len(order))):
@@ -1188,6 +1256,10 @@ if __name__ == "__main__":
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mean-interarrival", type=float, required=True,
                    help="mean seconds between session starts (Poisson process; with --slots, only for the first N)")
+    p.add_argument("--sessions", metavar="FILE",
+                   help="run exactly these sessions, in this order (one per line: session ID and optionally the turn "
+                        "it starts at; see read_session_list and replay/sample_sessions.py), arriving as the Poisson "
+                        "process of --mean-interarrival; no other session is started. Not with --slots or --warm-start")
     p.add_argument("--warm-start", action="store_true",
                    help="with --slots: the first N sessions start part-way through their lives (see warm_turn); "
                         "measure from the measurement_start event")
@@ -1271,6 +1343,8 @@ if __name__ == "__main__":
         p.error("--slots must be at least 1")
     if args.warm_start and args.slots is None:
         p.error("--warm-start needs --slots (it warm-starts the first N sessions)")
+    if args.sessions and (args.slots is not None or args.warm_start):
+        p.error("--sessions sets the sessions and their start turns: not with --slots or --warm-start")
     if args.policy == "adversarial" and len(args.url) != 2:
         p.error("--policy adversarial needs exactly 2 instances (--url twice)")
     if args.policy == "tput_opt" and len(args.decode_profile) not in (1, len(args.url)):
@@ -1284,4 +1358,7 @@ if __name__ == "__main__":
             p.error("--policy power_cap needs --power-profile once (all instances) or once per --url")
     if args.power_csv and len(args.power_csv) != len(args.url):
         p.error("--power-csv: once per --url")
+    if len(args.url) == 1 and args.policy != "sticky":
+        p.error(f"one instance (--url once): only --policy sticky (with nowhere else to go, {args.policy} could "
+                f"only make the same choice)")
     asyncio.run(main(args))
