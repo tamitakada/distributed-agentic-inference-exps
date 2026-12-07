@@ -405,8 +405,11 @@ later turn, for that whole turn (all its LLM calls). A turn's context is the pro
 length of its first call (`context_tokens` in `turn_start`): the session state the turn starts from.
 
     --policy sticky         first turn round robin over the instances; then stay (never moves)
-    --policy least_loaded   first turn on the instance with the fewest sessions; then the instance
-                            with the fewest calls in progress (ties: stay put)
+    --policy least_loaded   first turn on the instance with the fewest live sessions (ties: the lowest
+                            index); then the instance with the fewest calls in progress (ties: stay put).
+                            Live, as the router can tell online (it is never told that a session ended:
+                            a user may come back after any pause): in a turn there, or placed there or
+                            last turn ended there at most --live-window seconds ago (default 600)
     --policy least_context  every turn (the first too) goes to the instance with the least active
                             context: the sum of the contexts of its active sessions (ties: stay put; a
                             new session: the lowest index). Like least_loaded, but it knows how big
@@ -427,7 +430,8 @@ A session is *active* on an instance from the moment one of its turns is routed 
 last call and tool time are done: while its calls run, wait in vLLM's queue, wait for their KV, or wait on
 tool calls (it will decode again soon). Sessions between turns (think time) are not active. Each
 `session_start` and `turn_start` records what the router saw just before placing the turn, per instance:
-`calls_in_flight` and `active_context_tokens` (the sum of its active sessions' contexts).
+`calls_in_flight`, `active_context_tokens` (the sum of its active sessions' contexts) and
+`live_sessions_by_instance` (least_loaded's count of live sessions).
 
 `--route-every call` makes every LLM call a routing point, not only the start of each turn: before each
 later call of a turn, the policy picks the instance again (from the same measures, with the session itself
@@ -439,7 +443,7 @@ adversarial or `--placement-only`, nothing moves either way.
 `--placement-only` (with least_loaded, least_context, threshold, tput_opt or power_cap) keeps the policy's placement of
 each session's first turn and turns migration off: every later turn stays on that instance. It separates
 the effect of placing sessions well from the effect of moving them. (least_loaded places new sessions by
-their number on each instance; least_context and tput_opt use the same rule as for any turn.)
+their number of live sessions; least_context and tput_opt use the same rule as for any turn.)
 
 tput_opt estimates an instance's decode throughput from its active sessions. A session's context is its prompt plus the
 tokens generated so far while a call runs, and its latest context (last prompt + output) while it waits on

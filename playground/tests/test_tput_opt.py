@@ -182,8 +182,34 @@ class LeastPolicyTests(unittest.TestCase):
         self.assertEqual(r.active_context, [150_000, 30_000])
         self.assertEqual(r.choose(home=0, context=5_000), 1)
         least_loaded = Router(2, "least_loaded")
-        least_loaded.assigned = [{"big"}, {"small0", "small1", "small2"}]
+        least_loaded.turn_started("big", 0, 150_000)
+        for k in range(3):
+            least_loaded.turn_started(f"small{k}", 1, 10_000)
         self.assertEqual(least_loaded.start_session("new", 5_000, 5_000), 0)   # by count, it picks the big one
+
+    def test_least_loaded_places_by_live_sessions(self):
+        r = Router(2, "least_loaded", live_window=600)
+        r.turn_started("a", 0, 1_000)                                      # in a turn on 0
+        r.last_seen["b"] = (1000, 1)                                       # last turn ended on 1, 100 s ago
+        r.last_seen["c"] = (1000, 1)
+        r.last_seen["old"] = (300, 0)                                      # 800 s ago: presumed gone
+        self.assertEqual(r.live_sessions(now=1100), [1, 2])
+        self.assertEqual(r.live_sessions(now=1700), [1, 0])                # b and c presumed gone too
+        r.last_seen["a"] = (100, 1)                                        # (in a turn: counted where it runs)
+        self.assertEqual(r.live_sessions(now=1100), [1, 2])
+
+    def test_least_loaded_never_learns_that_a_session_ended(self):
+        r = Router(2, "least_loaded", live_window=600)
+        first = r.start_session("a", 1_000, 1_000)
+        self.assertEqual(first, 0)
+        self.assertEqual(r.live_sessions(), [1, 0])                        # placed: live before its turn starts
+        self.assertEqual(r.start_session("b", 1_000, 1_000), 1)
+        r.turn_started("a", 0, 1_000)
+        r.turn_ended("a", 0)
+        r.end_session("a", 0)                                              # its trace is over: the router can't tell
+        self.assertEqual(r.live_sessions(), [1, 1])
+        self.assertEqual(r.start_session("c", 1_000, 1_000), 0)            # tie: the lowest index
+        self.assertEqual(Router(2, "threshold").start_session("x", 1, 1), 0)   # threshold places the same way
 
     def test_least_context_ties(self):
         r = Router(2, "least_context")

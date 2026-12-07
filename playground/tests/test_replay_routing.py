@@ -383,17 +383,17 @@ def check_slots(events, config, proc, slots):
 def check_least(events, policy):
     """least_loaded / least_context: every placement follows the rule, from what the router saw then
     (recorded in session_start / turn_start): the smallest count, ties staying put (a new session: the
-    lowest index; least_loaded places new sessions by their number, not recorded, so those are skipped)."""
+    lowest index; least_loaded places new sessions by live sessions, live_sessions_by_instance)."""
     key = "calls_in_flight" if policy == "least_loaded" else "active_context_tokens"
     no_calls = {(e["session"], e["turn"]) for e in events if e["event"] == "turn_end" and e["llm_calls"] == 0}
     home, wrong, checked = {}, [], 0
     for e in sorted((e for e in events if e["event"] in ("session_start", "turn_start")), key=lambda e: e["time"]):
         seen, here = e[key], home.get(e["session"])
         if e["event"] == "session_start":
-            if policy == "least_context":
-                checked += 1
-                if e["instance"] != min(range(len(seen)), key=lambda i: (seen[i], i)):
-                    wrong.append(e)
+            seen = e["live_sessions_by_instance"] if policy == "least_loaded" else seen
+            checked += 1
+            if e["instance"] != min(range(len(seen)), key=lambda i: (seen[i], i)):
+                wrong.append(e)
         elif e["turn"] > 0 and (e["session"], e["turn"]) not in no_calls:
             checked += 1
             if e["instance"] != min(range(len(seen)), key=lambda i: (seen[i], i != here, i)):
@@ -570,8 +570,7 @@ try:
         check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events)
               and all(c["instance"] == home[c["session"]] for c in ok),
               f"{policy} --placement-only: nothing moves, every call runs where its session was placed")
-        if policy == "least_context":   # (least_loaded places by number of sessions, not recorded)
-            check_least([e for e in events if e["event"] == "session_start"], policy)
+        check_least([e for e in events if e["event"] == "session_start"], policy)
 
     print("-- --route-every call")
     for on_move in ["wait", "recompute"]:
