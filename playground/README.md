@@ -183,49 +183,61 @@ idle power; decode power (P50, P90) by batch size and context (prompts cached fi
 and, from the card's energy counter, the energy of prefilling uncached prompts of several lengths:
 joules per uncached token above the decode floor (the lowest decode P50).
 
-**Policy.** New sessions are placed round robin, and each session runs on the instance it is pinned to,
-turns and calls alike, until the policy moves it. Every `--power-check-interval` s (default 5), for each
-instance: if its mean power over the last `--power-window` s (default 30; from `gpu_<PORT>.csv`, which
-`run_experiment.sh`'s samplers write) is above its cap, it offloads sessions:
+**Power model.** From the profile: an instance draws idle power with nothing running; otherwise the
+decode floor (the median decode P50: decode power barely depends on batch or context) plus its prefill
+power, up to the prefill peak (the highest mean power while prefilling: prefill is compute bound, so more
+prefill at once takes longer but draws no more). Prefill energy per uncached token is taken above that
+floor, from each prefill measurement's energy.
 
-- nothing happens before the measurement starts (with `--warm-start`: until every warm session's first
-  call is over);
-- targets: the other instances whose mean power is under their caps and that have room: over the same
-  window, less than one request waiting on average and KV cache use below `--power-target-max-kv` %
-  (default 90), from the same CSVs. No target: nothing moves. A target's room in tokens is
-  (`--power-target-max-kv` - its KV use) % of its KV cache (the power profile's `c_max`), and every
-  session placed there uses up its context's worth of it;
-- candidates: its active sessions (in a turn) and those whose last turn ended at most `--power-delta` s
-  ago (default 60), except sessions moved within `--power-cooldown` s (default 60);
-- each candidate's estimated power = prefill + decode:
-  - prefill: its uncached prompt tokens per second over the last 60 s x the profile's joules per
-    uncached token (at its mean uncached tokens per call);
-  - decode (sessions in a turn only): the instance decodes B sequences (`requests_running`, averaged over
-    the window) for its n sessions in a turn, so each decodes f = min(1, B/n) of the time. Moving them
-    one by one lowers the batch by f each time; each move saves the profile's decode power at the batch
-    before minus after (interpolated from idle power at batch 0 through the measured P50s, at their mean
-    context). Moving all of them brings the instance down to idle power, the only way to meet a cap
-    below the decode floor;
-- worth moving: prefill power + (in a turn) its average share of the decode power, (P(B) - idle) / n,
-  of at least `--power-min-move-w` W (default 0.5);
-- order (`--power-rank`): `prefill` (most prefill power first), `context` (smallest context first) or
-  `binned` (default: contexts binned at `--power-bins`, default 32000,64000,128000 tokens; smallest bin
-  first, most prefill power first within a bin);
-- the plan: candidates worth moving, in that order, until their estimate covers the excess over the cap,
-  or `--power-max-moves` sessions (default: no limit), or no candidates are left. Each goes to the next
-  target, round robin, that has room for its context; a candidate that fits nowhere is skipped;
-- if the plan covers the excess, its sessions move, and the instance is not
-  checked again for `--power-cooldown` s; if it does not, nothing moves (the moved sessions would lose
-  their cache without bringing the instance under its cap).
+**Estimates** (from `gpu_<PORT>.csv`, which `run_experiment.sh`'s samplers write, over the last
+`--power-window` s, default 30):
+
+- a session's prefill power: its uncached prompt tokens per second over the last 60 s x the profile's
+  joules per uncached token (at its mean uncached tokens per call);
+- an instance's power: its measured mean power, plus the first prefill of each session just placed there
+  that has not finished a call yet (its first turn's context, all uncached, over 60 s), and at least the
+  decode floor if no session is in a turn there (it will start decoding);
+- an instance's room, in tokens: none if requests wait there (one or more on average) or its KV cache
+  use is at least `--power-target-max-kv` % (default 90); otherwise up to that share of its KV cache (the
+  profile's `c_max`).
+
+**Placement.** A new session goes to the instance with room for its first turn's context and the most
+headroom: its cap minus its estimated power with this session's first prefill added (if none has room,
+the most headroom). During the warm-up (with `--warm-start`) sessions are placed round robin. Each
+placement writes a `power_place` event with every instance's estimate, headroom and room.
+
+**Moves** (not with `--placement-only`, which keeps the placement and never moves a session). Each
+session runs on the instance it is pinned to, turns and calls alike, until it is moved. Every
+`--power-check-interval` s (default 5), once the measurement has started, for each instance whose mean
+power is above its cap:
+
+- targets: the other instances under their caps with room. None: nothing moves;
+- candidates: its sessions in a turn and those whose last turn ended at most `--power-delta` s ago
+  (default 60), except sessions moved within `--power-cooldown` s (default 60);
+- prefill plan: candidates with at least `--power-min-move-w` W of prefill power (default 0.5), in the
+  order of `--power-rank` (`prefill`: most prefill power first; `context`: smallest context first;
+  `binned`, the default: contexts binned at `--power-bins`, default 32000,64000,128000 tokens, smallest
+  bin first, most prefill power first within a bin), until their prefill power covers the excess over
+  the cap (counted up to peak - floor), or `--power-max-moves` sessions (default: no limit);
+- emptying plan, if that is not enough and the cap is below the decode floor (nothing can run there):
+  every candidate, provided every session in a turn there is one. It brings the instance to idle power,
+  so it meets any cap above that;
+- each moved session goes to the next target, round robin, with room left for its context (which then
+  counts against that room); a prefill plan skips a session that fits nowhere, an emptying plan needs
+  them all to fit;
+- if the plan covers the excess, its sessions move and the instance is not checked again for
+  `--power-cooldown` s; if it does not, nothing moves.
 
 Each check of an instance over its cap writes a `power_offload` event: its power, cap, excess, targets
-and their room (`target_room_tokens`), the `plan` (each session's target and estimated `prefill_w` and
-`decode_w`), `planned_w`, the `outcome` (`moved`,
-`no_target` or `not_enough`) and the sessions moved (`moves`). A moved session's
-next call goes to its new instance: a move like any other (`moved`, `migration_end`).
+and their room (`target_room_tokens`), `plan_kind` (`prefill` or `empty`), the `plan` (each session's
+target and `prefill_w`), `planned_w`, the `outcome` (`moved`, `no_target` or `not_enough`) and the
+sessions moved (`moves`). A moved session's next call goes to its new instance: a move like any other
+(`moved`, `migration_end`).
 
     ./run_experiment.sh results/pc <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
-        --policy power_cap --power-cap-random --power-profile data/power_profile.json --slots 15 ...
+        --policy power_cap --power-caps examples/caps_200_400.json --power-profile data/power_profile.json \
+        --slots 13 --warm-start ...
+    # the same with --placement-only: placement by headroom, no moves
 
 Power is the whole card's: run each instance alone on its own card, or the readings mix instances.
 
@@ -424,7 +436,7 @@ is marked `moved`, gets its own `migration_end` (with `turn` and `call`), and wi
 opts out of loading. `turn_end`'s instance is then the instance of the turn's last call. With sticky,
 adversarial or `--placement-only`, nothing moves either way.
 
-`--placement-only` (with least_loaded, least_context, threshold or tput_opt) keeps the policy's placement of
+`--placement-only` (with least_loaded, least_context, threshold, tput_opt or power_cap) keeps the policy's placement of
 each session's first turn and turns migration off: every later turn stays on that instance. It separates
 the effect of placing sessions well from the effect of moving them. (least_loaded places new sessions by
 their number on each instance; least_context and tput_opt use the same rule as for any turn.)

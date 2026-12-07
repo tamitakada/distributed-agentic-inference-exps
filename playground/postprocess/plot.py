@@ -64,7 +64,14 @@ def plot_timeline(events: pd.DataFrame):
 
 
 # 450W
-# 
+#
+
+
+"""
+At some point 
+
+
+"""
 
 def plot_power(dfs: list[pd.DataFrame]):
     for (df1, df2) in dfs:

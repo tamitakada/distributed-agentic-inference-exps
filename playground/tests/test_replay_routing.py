@@ -24,8 +24,9 @@ actually received:
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
   - --route-every call: calls move within turns too; every moved call is marked, has its migration_end (from the
     session's call before it) and, with --on-move recompute, opts out of loading
-  - power_cap (fake power readings): round-robin placement, sessions offloaded only from the instance over its cap,
-    their later calls on the new instance, caps logged
+  - power_cap (fake power readings): round-robin placement during the warm-up, then placement by power headroom;
+    sessions offloaded only from the instance over its cap, their later calls on the new instance, caps logged;
+    with --placement-only: placement by headroom and no moves
   - --placement-only: the policy places new sessions (least_context: by its rule) and nothing ever moves
   - least_loaded and least_context: every placement follows the rule, from what the router saw then
     (calls in flight / active context, recorded with each decision); ties stay put
@@ -450,14 +451,17 @@ def check_warm_start(calls, events, config, slots):
 
 def check_power_cap():
     """--policy power_cap with fake power readings: instance 0 draws 420 W, instance 1 150 W, both capped at
-    300 W. Sessions are placed round robin; the monitor moves sessions off instance 0 only, to instance 1
-    (whole plans that cover the 120 W excess: its sessions' prefill power and decode share),
-    and a moved session's later calls run there; caps are logged; and the policy refuses to run without caps."""
+    300 W. Two runs:
+      - with --slots 4 --warm-start: the 4 warm sessions are placed round robin; after the warm-up every new
+        session goes to instance 1 (the one with headroom), the monitor moves sessions off instance 0 only, to
+        instance 1 (whole plans that cover the 120 W excess), and a moved session's later calls run there;
+      - with --placement-only: every session goes to instance 1 and nothing is checked or moved.
+    Caps are logged, and the policy refuses to run without caps."""
     with open("caps.json", "w") as f:
         json.dump([[[1000, 300]], [[1000, 300]]], f)
-    with open("power_profile.json", "w") as f:
-        json.dump({"prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.01}], "idle_w": 50,
-                   "decode": [{"batch": 1, "context": 1000, "p50_w": 200}]}, f)   # emptying instance 0 saves 150 W
+    with open("power_profile.json", "w") as f:   # 10 J per token: any session that prefilled covers the excess
+        json.dump({"prefill": [{"prompt_tokens": 1000, "joules_per_token": 10}], "idle_w": 50,
+                   "decode": [{"batch": 1, "context": 1000, "p50_w": 200}]}, f)
     stop = threading.Event()
 
     def write_power():   # as gpu_sampler.py would, every 0.2 s
@@ -472,24 +476,35 @@ def check_power_cap():
     writer = threading.Thread(target=write_power)
     writer.start()
     try:
-        calls, events, received, proc, _ = run(
-            "power_cap", PORTS, "--policy", "power_cap", "--power-caps", "caps.json", "--power-profile", "power_profile.json",
-            "--power-csv", "power_0.csv", "--power-csv", "power_1.csv", "--power-rank", "prefill",
-            "--power-check-interval", "0.3", "--power-window", "1", "--power-cooldown", "0.6", "--power-delta", "1",
-            interarrival=0.3)
+        check_power_cap_runs()
     finally:
         stop.set()
         writer.join()
+
+
+def check_power_cap_runs():
+    options = ["--policy", "power_cap", "--power-caps", "caps.json", "--power-profile", "power_profile.json",
+               "--power-csv", "power_0.csv", "--power-csv", "power_1.csv", "--power-rank", "prefill",
+               "--power-check-interval", "0.3", "--power-window", "1", "--power-cooldown", "0.6", "--power-delta", "1"]
+    calls, events, received, proc, _ = run("power_cap", PORTS, *options, "--slots", "4", "--warm-start", interarrival=0.3)
     ok = common(calls, events, received, proc, PORTS, per_call=True)
     starts = sorted((e for e in events if e["event"] == "session_start"), key=lambda e: e["session"])
-    check([e["instance"] for e in starts] == [i % 2 for i in range(len(starts))], "new sessions are placed round robin")
+    placements = {e["session"]: e for e in events if e["event"] == "power_place"}
+    check([e["instance"] for e in starts[:4]] == [0, 1, 0, 1] and not set(placements) & {0, 1, 2, 3},
+          "the warm sessions are placed round robin")
+    check(len(placements) == len(starts) - 4 and all(e["instance"] == 1 for e in starts[4:])
+          and all(placements[e["session"]]["instance"] == 1 for e in starts[4:]),
+          f"after the warm-up, every new session goes to the instance with headroom ({len(placements)} placements)")
+    mark = [e["time"] for e in events if e["event"] == "measurement_start"]
     decisions = [e for e in events if e["event"] == "power_offload"]
     moves = [(d["time"], m["session"], m["to"]) for d in decisions for m in d["moves"]]
+    check(decisions and mark and all(d["time"] >= mark[0] for d in decisions), "no checks before the warm-up is over")
     check(decisions and all(d["instance"] == 0 and d["targets"] == [1] and d["power_w"] == 420 and d["cap_w"] == 300
                             for d in decisions) and moves
           and all((d["outcome"] == "moved") == bool(d["moves"]) for d in decisions)
-          and all(sum(m["prefill_w"] + m["decode_w"] for m in d["moves"]) >= 119.5 for d in decisions if d["moves"]),
-          f"only instance 0 (over its cap) offloads, to instance 1 ({len(decisions)} checks, {len(moves)} sessions moved)")
+          and all(d["planned_w"] >= 119.5 for d in decisions if d["moves"]),
+          f"only instance 0 (over its cap) offloads, to instance 1, plans that cover the excess "
+          f"({len(decisions)} checks, {len(moves)} sessions moved)")
     wrong = [c for t, session, to in moves for c in ok
              if c["session"] == session and c["start_time"] > t + 0.05 and c["instance"] != to]
     check(not wrong, "after a move, the session's later calls run on its new instance" + (f": {wrong[:1]}" if wrong else ""))
@@ -499,6 +514,17 @@ def check_power_cap():
     check(sorted((e["instance"], e["cap_w"]) for e in caps) == [(0, 300.0), (1, 300.0)], "each instance's cap is logged")
     config = json.load(open("out_power_cap/config.json"))
     check(config["power_cap_schedules"] == [[[0.0, 300.0]], [[0.0, 300.0]]], "the cap schedules are in config.json")
+
+    placed_calls, placed_events, placed_received, placed_proc, _ = run(
+        "power_cap_placement", PORTS, *options, "--placement-only", interarrival=0.3)
+    common(placed_calls, placed_events, placed_received, placed_proc, PORTS)
+    placed_starts = [e for e in placed_events if e["event"] == "session_start"]
+    check(placed_starts and all(e["instance"] == 1 for e in placed_starts)
+          and len([e for e in placed_events if e["event"] == "power_place"]) == len(placed_starts),
+          "--placement-only: every session is placed on the instance with headroom")
+    check(not [e for e in placed_events if e["event"] == "power_offload"] and not any(c["moved"] for c in placed_calls),
+          "--placement-only: no checks, no moves")
+
     refused = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
                               "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--policy", "power_cap",
                               "--power-profile", "power_profile.json"], capture_output=True, text=True)

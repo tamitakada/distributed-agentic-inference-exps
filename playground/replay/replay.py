@@ -44,9 +44,11 @@ starts from.
   sticky        first turn: round robin over the instances; then stay on the session's instance
   least_loaded  first turn: the instance with the fewest sessions; then the instance with the fewest
                 calls in progress (ties: stay put)
-  power_cap     new sessions round robin; each session stays on its instance (turns and calls) until
-                PowerMonitor moves it off an instance whose power is over its cap (see PowerMonitor;
-                needs --power-caps or --power-cap-random and --power-profile)
+  power_cap     new sessions: the instance with the most power headroom under its cap (round robin
+                during the warm-up); each session stays on its instance (turns and calls) until
+                PowerMonitor moves it off an instance whose power is over its cap (with
+                --placement-only: never). See PowerMonitor; needs --power-caps or --power-cap-random
+                and --power-profile
   least_context every turn (the first too): the instance with the least active context: the sum of
                 the contexts of its active sessions (ties: stay put; for a first turn, the lowest index).
                 Like least_loaded, but it knows how big each session is, not only how many there are
@@ -94,7 +96,7 @@ Outputs in --out-dir:
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
                  session_clipped / session_cut; per run: measurement_start (--warm-start) /
                  power_cap (instance, cap_w: when each instance's cap step begins; with power caps) /
-                 power_offload (power_cap: see PowerMonitor) / sessions_exhausted / run_end
+                 power_place, power_offload (power_cap: see PowerMonitor) / sessions_exhausted / run_end
 
 migration_end, one per move (per moved call: turn and call say which): `time` is when the session's KV
 became usable at the new instance.
@@ -200,6 +202,7 @@ class Router:
         self.pinned = {}                                    # power_cap: session -> the instance it runs on
         self.prefills = collections.defaultdict(collections.deque)   # session -> (time, uncached tokens) per call
         self.turn_ended_at = {}                             # session -> (time, context) of its last turn's end
+        self.placer = None                                  # power_cap: PowerMonitor.place (None: round robin)
 
     @property
     def in_flight(self):
@@ -220,7 +223,10 @@ class Router:
     def start_session(self, session, peak_context, context):
         """Instance for a new session's first turn. peak_context: the session's largest context;
         context: its first turn's context (both in tokens)."""
-        if self.policy in ("sticky", "power_cap"):
+        placed = self.placer(session, context) if self.policy == "power_cap" and self.placer else None
+        if placed is not None:
+            instance = placed
+        elif self.policy in ("sticky", "power_cap"):
             instance = self.started % len(self.assigned)
         elif self.policy == "adversarial":
             instance = 0 if peak_context >= self.state_threshold else 1   # large: first --url, small: second
@@ -728,70 +734,148 @@ def prefill_joules(profile, tokens):
     return interpolate([(p["prompt_tokens"], p["joules_per_token"]) for p in profile["prefill"]], tokens)
 
 
-def decode_watts(profile, batch, context):
-    """The GPU's power while `batch` sequences of about `context` tokens decode, from the power profile:
-    at each profiled context, interpolated by batch from idle power at batch 0 through the measured
-    P50s (held beyond the largest batch); then interpolated between contexts (held beyond them).
-    None if the profile has no decode measurements."""
-    if not profile.get("decode"):
-        return None
-    by_context = {}
-    for p in profile["decode"]:
-        by_context.setdefault(p["context"], [(0, profile["idle_w"])]).append((p["batch"], p["p50_w"]))
-    return interpolate([(c, interpolate(points, batch)) for c, points in by_context.items()], context)
+def power_model(profile):
+    """What power_cap uses from a power profile (replay/profile_power.py). Its model of an instance's
+    power: idle_w with nothing running; otherwise floor_w (decoding, whatever the batch: on the cards
+    profiled so far, decode power barely depends on it) plus its prefill power, up to peak_w (prefill is
+    compute bound: more prefill at once takes longer, it does not draw more).
+      floor_w  the median decode P50 (the profile's decode_floor_w without decode measurements)
+      prefill  joules per uncached prompt token above floor_w, per prompt length: from each measurement's
+               energy, (energy_j - floor_w x seconds) / tokens (its joules_per_token if it has no energy)
+      peak_w   the highest mean power while prefilling (None: no limit)
+      idle_w, c_max (KV cache size in tokens) as in the profile (None if missing)"""
+    decode = [p["p50_w"] for p in profile.get("decode", [])]
+    floor = statistics.median(decode) if decode else profile.get("decode_floor_w")
+    prefill = []
+    for p in profile["prefill"]:
+        joules = p["joules_per_token"]
+        if floor is not None and "energy_j" in p:
+            joules = (p["energy_j"] - floor * p["seconds"]) / p["tokens"]
+        prefill.append({"prompt_tokens": p["prompt_tokens"], "joules_per_token": max(0.0, joules)})
+    peaks = [p["mean_w"] for p in profile["prefill"] if "mean_w" in p]
+    return {"idle_w": profile.get("idle_w"), "floor_w": floor, "peak_w": max(peaks) if peaks else None,
+            "prefill": prefill, "c_max": profile.get("c_max")}
 
 
 class PowerMonitor:
-    """--policy power_cap. New sessions are placed round robin, and every session runs on the instance it
-    is pinned to, turns and calls alike, until this monitor moves it. Nothing moves before `ready()` is
-    true (replay.py: once the warm-up is over). Then, every `interval` seconds, for each instance (unless
-    it moved sessions less than `cooldown` seconds ago): if its mean power over the last `window` seconds
-    is above its cap, it plans to offload sessions:
-      - targets: the other instances whose mean power is under their caps and that have room: over the
-        same window, fewer than one request waiting on average and KV cache use below `target_max_kv`
-        percent (columns of the gpu_sampler CSV; not checked if a CSV does not have them). No target:
-        nothing moves. Each target's room, in tokens: (target_max_kv - its KV use) % x its KV cache
-        size (the power profile's c_max; unlimited without it);
-      - candidates: its active sessions (in a turn) and those whose last turn ended at most `delta`
-        seconds ago, except sessions moved less than `cooldown` seconds ago;
-      - each candidate's estimated power, the sum of
-          prefill: its uncached prompt tokens per second over the last RATE_WINDOW seconds x the
-                   profile's joules per uncached token (at its mean uncached tokens per call);
-          decode:  for a session in a turn, its share of the decode power: the instance decodes B
-                   sequences (requests_running averaged over the window; without that column, the
-                   number of sessions in a turn) for its n sessions in a turn, so each one decodes
-                   f = min(1, B / n) of the time; moving the k-th of them (in the order below) lowers
-                   the batch from B - f(k-1) to B - fk, which saves
-                   decode_watts(B - f(k-1), C) - decode_watts(B - fk, C), C their mean context;
-                   so moving them all brings the instance down to its idle power;
-      - worth moving: a candidate whose prefill power plus (in a turn) its average share of the decode
-        power, (decode_watts(B, C) - idle) / n, is at least `min_move_w` (the average, as the saving of
-        one move depends on how many others move: the last one out saves the most);
-      - in the order of `rank`: "prefill" (most prefill power first), "context" (smallest context
-        first), or "binned" (contexts binned at `bins` tokens: smallest bin first, then most prefill
-        power first); candidates worth moving are added to the plan one by one (each one's estimate:
-        its prefill power + its decode saving) until the plan's estimate covers the excess, or it has
-        `max_moves` sessions (None: no limit), or no candidates are left. Each one goes to the next
-        target, round robin, with room for its context; its context then counts against that target's
-        room. A candidate that fits on no target is skipped;
-      - if the plan covers the excess, its sessions move; if it does not, nothing moves (moving would
-        cost the moved sessions their cache and not bring the instance under its cap).
-    Every check of an instance over its cap writes a power_offload event: its power, cap, the targets,
-    the plan (each session's estimated prefill and decode power), and the outcome: "moved", "no_target"
-    or "not_enough". A moved session's next call goes to its new instance (a move, with migration_end,
-    as for any policy)."""
+    """--policy power_cap: places new sessions and (unless --placement-only) moves sessions off instances
+    over their power caps. Every session runs on the instance it is pinned to, turns and calls alike,
+    until it is moved. Power model: see power_model. Estimates:
+      - a session's prefill power: its uncached prompt tokens per second over the last RATE_WINDOW
+        seconds x the profile's joules per uncached token (at its mean uncached tokens per call);
+      - an instance's power: its mean power over the last `window` seconds (from its gpu_sampler CSV),
+        plus the first prefill of each session placed there that has not finished a call yet (its
+        first turn's context, all uncached, over RATE_WINDOW); at least floor_w if no session is in a
+        turn there (it will start decoding).
+      - an instance's room, in tokens: none if requests wait there (one or more on average over the
+        window) or its KV cache use is at least `target_max_kv` percent; otherwise up to that percent
+        of its KV cache (the profile's c_max; unlimited without it).
+
+    Placement (once `ready()`; before that, and without power readings, round robin): a new session
+    goes to the instance with room for its first turn's context and the most headroom (cap minus
+    estimated power with this session's first prefill added); if none has room, the one with the most
+    headroom. Each placement writes a power_place event.
+
+    Moves (not with --placement-only; nothing before `ready()`). Every `interval` seconds, for each
+    instance (unless it moved sessions less than `cooldown` seconds ago) whose mean power over the last
+    `window` seconds is above its cap:
+      - targets: the other instances under their caps with room (none: nothing moves);
+      - candidates: its sessions in a turn and those whose last turn ended at most `delta` seconds ago,
+        except sessions moved less than `cooldown` seconds ago;
+      - prefill plan: candidates whose prefill power is at least `min_move_w`, in the order of `rank`:
+        "prefill" (most prefill power first), "context" (smallest context first) or "binned" (contexts
+        binned at `bins` tokens: smallest bin first, then most prefill power first), until their prefill
+        power covers the excess (counted up to peak_w - floor_w: no more prefill can be taken away than
+        the instance can draw), or `max_moves` sessions (None: no limit);
+      - if that is not enough and the cap is below floor_w (nothing can run there), emptying plan: every
+        candidate, provided every session in a turn there is one; it brings the instance to idle_w,
+        which meets any cap above that;
+      - each moved session goes to the next target, round robin, with room left for its context (its
+        context then counts against that room); a prefill plan skips a session that fits nowhere, an
+        emptying plan needs them all to fit;
+      - if the plan covers the excess, its sessions move; if not, nothing moves.
+    Every check of an instance over its cap writes a power_offload event: its power, cap, excess,
+    targets and their room, the plan (kind, sessions with their target and prefill power, the estimate),
+    and the outcome: "moved", "no_target" or "not_enough". A moved session's next call goes to its new
+    instance (a move, with migration_end, as for any policy)."""
     RATE_WINDOW = 60.0
 
     def __init__(self, router, schedules, start, power_csvs, profiles, events, rank="binned",
                  bins=(32_000, 64_000, 128_000), delta=60.0, cooldown=60.0, window=30.0, interval=5.0,
                  min_move_w=0.5, max_moves=None, target_max_kv=90.0, ready=lambda: True):
         self.router, self.schedules, self.start, self.power_csvs = router, schedules, start, power_csvs
-        self.profiles, self.events, self.rank, self.bins = profiles, events, rank, sorted(bins)
+        self.models, self.events = [power_model(p) for p in profiles], events
+        self.rank, self.bins = rank, sorted(bins)
         self.delta, self.cooldown, self.window, self.interval = delta, cooldown, window, interval
         self.min_move_w, self.max_moves, self.target_max_kv, self.ready = min_move_w, max_moves, target_max_kv, ready
         self.quiet_until = [0.0] * len(power_csvs)   # per instance: not checked again before
         self.moved_at = {}                           # session -> when it was last moved
+        self.placed = {}                             # session -> (time, context of its first turn)
         self.turn = 0                                # round robin over target instances
+        router.placer = self.place
+
+    # ---- estimates ----
+
+    def readings(self, now):
+        """Per instance: its CSV means over the window (None without samples), and its cap now."""
+        return ([recent_means(path, now - self.window) for path in self.power_csvs],
+                [cap_at(schedule, now - self.start) for schedule in self.schedules])
+
+    def prefill_watts(self, instance, tokens):
+        """Power of prefilling these uncached token counts (one per call) over RATE_WINDOW seconds."""
+        if not tokens or sum(tokens) <= 0:
+            return 0.0
+        return sum(tokens) / self.RATE_WINDOW * prefill_joules(self.models[instance], statistics.mean(tokens))
+
+    def session_watts(self, instance, session, now):
+        return self.prefill_watts(instance, [n for t, n in self.router.prefills.get(session, ())
+                                             if now - t <= self.RATE_WINDOW])
+
+    def running(self, instance):
+        """Its sessions in a turn."""
+        return [s for s in self.router.active[instance] if self.router.pinned.get(s) == instance]
+
+    def estimate(self, instance, means, now):
+        """Estimated power of the instance (W): see the class docstring."""
+        model = self.models[instance]
+        power = means["power_w"]
+        for session, (placed_at, context) in self.placed.items():
+            if self.router.pinned.get(session) == instance and now - placed_at <= self.RATE_WINDOW \
+                    and not self.router.prefills.get(session):
+                power += self.prefill_watts(instance, [context])
+        if not self.running(instance) and model["floor_w"] is not None:
+            power = max(power, model["floor_w"])   # (it will start decoding)
+        return power
+
+    def room(self, target, means):
+        """Tokens the target can still take (0: none): see the class docstring."""
+        kv, waiting = means.get("kv_cache_usage_pct"), means.get("requests_waiting")
+        if waiting is not None and waiting >= 1 or kv is not None and kv >= self.target_max_kv:
+            return 0.0
+        c_max = self.models[target]["c_max"]
+        return math.inf if kv is None or not c_max else (self.target_max_kv - kv) / 100 * c_max
+
+    # ---- placement ----
+
+    def place(self, session, context, now=None):
+        """Instance for a new session, or None for round robin (before ready(), or a missing reading)."""
+        now = time.time() if now is None else now
+        means, caps = self.readings(now)
+        if not self.ready() or any(m is None for m in means):
+            return None
+        options = []
+        for i, m in enumerate(means):
+            power = self.estimate(i, m, now) + self.prefill_watts(i, [context])
+            options.append({"instance": i, "estimate_w": round(power, 1), "cap_w": caps[i],
+                            "headroom_w": round(caps[i] - power, 1), "fits": self.room(i, m) >= context})
+        best = max(options, key=lambda o: (o["fits"], o["headroom_w"], -o["instance"]))["instance"]
+        self.placed = {s: p for s, p in self.placed.items() if now - p[0] <= self.RATE_WINDOW}
+        self.placed[session] = (now, context)
+        self.events.write(event="power_place", time=now, session=session, context_tokens=context,
+                          instance=best, options=options)
+        return best
+
+    # ---- moves ----
 
     def candidates(self, instance, now):
         """{session: context tokens} of the instance's active sessions and recently ended turns."""
@@ -802,12 +886,6 @@ class PowerMonitor:
                 here[session] = context
         return here
 
-    def prefill_watts(self, instance, session, now):
-        recent = [n for t, n in self.router.prefills.get(session, ()) if now - t <= self.RATE_WINDOW]
-        if not recent or sum(recent) <= 0:
-            return 0.0
-        return sum(recent) / self.RATE_WINDOW * prefill_joules(self.profiles[instance], statistics.mean(recent))
-
     def order(self, sessions, watts):
         if self.rank == "prefill":
             key = lambda s: (-watts[s], s)
@@ -817,83 +895,76 @@ class PowerMonitor:
             key = lambda s: (bisect.bisect_right(self.bins, sessions[s]), -watts[s], s)
         return sorted(sessions, key=key)
 
-    def room(self, target, means):
-        """Tokens the target can still take (0: none): none if requests wait there (one or more on
-        average), else up to `target_max_kv` percent of its KV cache."""
-        kv, waiting = means.get("kv_cache_usage_pct"), means.get("requests_waiting")
-        if waiting is not None and waiting >= 1 or kv is not None and kv >= self.target_max_kv:
-            return 0.0
-        c_max = self.profiles[target].get("c_max")
-        return math.inf if kv is None or not c_max else (self.target_max_kv - kv) / 100 * c_max
+    def fit(self, context, room, turn):
+        """The next target, round robin from `turn`, with room for `context` tokens: (target, next turn),
+        or None."""
+        targets = list(room)
+        for k in range(len(targets)):
+            to = targets[(turn + k) % len(targets)]
+            if room[to] >= context:
+                return to, turn + k + 1
+        return None
 
-    def plan(self, instance, sessions, means, now, room):
-        """The sessions to move, in order, each with its estimated prefill and decode power (W) and its
-        target; room: {target: tokens it can take}, used up as the plan places sessions."""
-        profile = self.profiles[instance]
-        in_turn = [s for s in sessions if s in self.router.active[instance]]
-        batch = means.get("requests_running")
-        batch = len(in_turn) if batch is None else batch
-        share = min(1.0, batch / len(in_turn)) if in_turn else 0.0
-        context = statistics.mean(sessions[s] for s in in_turn) if in_turn else 0
-        decode = lambda b: decode_watts(profile, b, context) or 0.0   # noqa: E731  (0 without decode measurements)
-        average = (decode(batch) - decode(0)) / len(in_turn) if in_turn and decode(batch) else 0.0
-        prefill = {s: self.prefill_watts(instance, s, now) for s in sessions}
-        excess = means["power_w"] - cap_at(self.schedules[instance], now - self.start)
-        targets, room = list(room), dict(room)
-        plan, total, decoding = [], 0.0, batch
-        for session in self.order(sessions, prefill):
-            if total >= excess or (self.max_moves is not None and len(plan) >= self.max_moves):
+    def plan(self, instance, sessions, power, cap, room, now):
+        """(kind, moves, estimated W saved, round robin turn after it); see the class docstring."""
+        model = self.models[instance]
+        watts = {s: self.session_watts(instance, s, now) for s in sessions}
+        most = math.inf if model["peak_w"] is None or model["floor_w"] is None else model["peak_w"] - model["floor_w"]
+        excess, left, turn, moves, saved = power - cap, dict(room), self.turn, [], 0.0
+        for session in self.order(sessions, watts):
+            if saved >= excess or (self.max_moves is not None and len(moves) >= self.max_moves):
                 break
-            if prefill[session] + (average if session in in_turn else 0.0) < self.min_move_w:
+            fit = self.fit(sessions[session], left, turn) if watts[session] >= self.min_move_w else None
+            if fit is None:
                 continue
-            turns = [self.turn + k for k in range(len(targets))]   # round robin, from the next target
-            fits = [t for t in turns if room[targets[t % len(targets)]] >= sessions[session]]
-            if not fits:
-                continue
-            to = targets[fits[0] % len(targets)]
-            room[to] -= sessions[session]
-            self.turn = fits[0] + 1
-            saved = 0.0
-            if session in in_turn:
-                saved = max(0.0, decode(decoding) - decode(max(0.0, decoding - share)))
-                decoding = max(0.0, decoding - share)
-            plan.append({"session": session, "to": to, "context_tokens": sessions[session],
-                         "prefill_w": round(prefill[session], 1), "decode_w": round(saved, 1)})
-            total += prefill[session] + saved
-        return plan, total
+            (to, turn), left[fit[0]] = fit, left[fit[0]] - sessions[session]
+            moves.append({"session": session, "to": to, "context_tokens": sessions[session],
+                          "prefill_w": round(watts[session], 1)})
+            saved = min(most, saved + watts[session])
+        if saved >= excess or model["floor_w"] is None or model["idle_w"] is None or cap >= model["floor_w"]:
+            return "prefill", moves, saved, turn
+        everyone = self.order(sessions, watts)       # emptying plan
+        if not set(self.running(instance)) <= set(sessions) or \
+                (self.max_moves is not None and len(everyone) > self.max_moves):
+            return "prefill", moves, saved, turn
+        left, turn, empty = dict(room), self.turn, []
+        for session in everyone:
+            fit = self.fit(sessions[session], left, turn)
+            if fit is None:
+                return "prefill", moves, saved, self.turn
+            (to, turn), left[fit[0]] = fit, left[fit[0]] - sessions[session]
+            empty.append({"session": session, "to": to, "context_tokens": sessions[session],
+                          "prefill_w": round(watts[session], 1)})
+        return "empty", empty, power - model["idle_w"], turn
 
     def check(self, now):
         if not self.ready():
             return
-        means = [recent_means(path, now - self.window) for path in self.power_csvs]
-        caps = [cap_at(schedule, now - self.start) for schedule in self.schedules]
+        means, caps = self.readings(now)
         for instance in range(len(means)):
             if now < self.quiet_until[instance] or means[instance] is None or means[instance]["power_w"] <= caps[instance]:
                 continue
-            excess = means[instance]["power_w"] - caps[instance]
+            power = means[instance]["power_w"]
             room = {j: self.room(j, means[j]) for j in range(len(means)) if j != instance and means[j] is not None
                     and means[j]["power_w"] < caps[j]}
             room = {j: r for j, r in room.items() if r > 0}
-            plan, total = [], 0.0
+            kind, plan, saved, turn = "prefill", [], 0.0, self.turn
             if room:
                 sessions = self.candidates(instance, now)
                 sessions = {s: c for s, c in sessions.items() if now - self.moved_at.get(s, -math.inf) >= self.cooldown}
-                turn = self.turn
-                plan, total = self.plan(instance, sessions, means[instance], now, room)
-            outcome = "no_target" if not room else "moved" if plan and total >= excess else "not_enough"
+                kind, plan, saved, turn = self.plan(instance, sessions, power, caps[instance], room, now)
+            outcome = "no_target" if not room else "moved" if plan and saved >= power - caps[instance] else "not_enough"
             if outcome == "moved":
                 for move in plan:
                     self.router.pin(move["session"], move["to"])
                     self.moved_at[move["session"]] = now
                 self.quiet_until[instance] = now + self.cooldown
-            elif room:
-                self.turn = turn                       # (nothing moved: the round robin goes on where it was)
-            self.events.write(event="power_offload", time=now, instance=instance,
-                              power_w=round(means[instance]["power_w"], 1), cap_w=caps[instance],
-                              excess_w=round(excess, 1), targets=list(room),
+                self.turn = turn
+            self.events.write(event="power_offload", time=now, instance=instance, power_w=round(power, 1),
+                              cap_w=caps[instance], excess_w=round(power - caps[instance], 1), targets=list(room),
                               target_room_tokens={j: (None if r == math.inf else round(r)) for j, r in room.items()},
-                              outcome=outcome, moves=plan if outcome == "moved" else [], plan=plan,
-                              planned_w=round(total, 1))
+                              outcome=outcome, plan_kind=kind, plan=plan, planned_w=round(saved, 1),
+                              moves=plan if outcome == "moved" else [])
 
     async def run(self):
         while True:
@@ -1063,7 +1134,8 @@ async def main(args):
                                    args.power_window, args.power_check_interval, args.power_min_move_w,
                                    args.power_max_moves, args.power_target_max_kv,
                                    ready=lambda: not replayer.warming)
-            background.append(asyncio.create_task(monitor.run()))
+            if not args.placement_only:   # (placement only: it places new sessions, and never moves one)
+                background.append(asyncio.create_task(monitor.run()))
         tasks, exhausted = [], False
         try:
             async with asyncio.timeout(args.duration):
@@ -1132,7 +1204,8 @@ if __name__ == "__main__":
                         "move between any two calls of a turn)")
     p.add_argument("--placement-only", action="store_true",
                    help="the policy only places each session's first turn; its later turns stay on that instance "
-                        "(no moves). For least_loaded, least_context, threshold and tput_opt")
+                        "(no moves). For least_loaded, least_context, threshold, tput_opt and power_cap (which then only "
+                        "places new sessions by power headroom)")
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")
     p.add_argument("--state-threshold", type=int, default=None,
@@ -1170,11 +1243,11 @@ if __name__ == "__main__":
                         "again for this long (s, default 60)")
     g.add_argument("--power-window", type=float, default=30.0, help="power_cap: power averaged over this long (s, default 30)")
     g.add_argument("--power-min-move-w", type=float, default=0.5,
-                   help="power_cap: a session whose estimated power (prefill + decode share) is below this (W) is "
-                        "not moved (default 0.5)")
+                   help="power_cap: a session whose estimated prefill power is below this (W) is not moved, but "
+                        "to empty an instance (default 0.5)")
     g.add_argument("--power-max-moves", type=int, default=None,
                    help="power_cap: at most this many sessions moved per decision (default: no limit; a cap below "
-                        "the decode floor can only be met by moving every session in a turn)")
+                        "the decode floor can only be met by emptying the instance)")
     g.add_argument("--power-target-max-kv", type=float, default=90.0,
                    help="power_cap: never move onto an instance with requests waiting, or past this KV cache use "
                         "(%%: its mean over --power-window plus the contexts moved there, out of the profile's c_max; "

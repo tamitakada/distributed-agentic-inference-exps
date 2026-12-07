@@ -9,13 +9,16 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "replay"))
-from replay import (PowerMonitor, Router, cap_at, decode_watts, power_cap_schedule,  # noqa: E402
+from replay import (PowerMonitor, Router, cap_at, power_cap_schedule, power_model,  # noqa: E402
                     prefill_joules, recent_power)
 
 PROFILE = {"prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.010},
-                       {"prompt_tokens": 9000, "joules_per_token": 0.006}]}   # (no decode: prefill power only)
-DECODE = {"idle_w": 87, "decode": [{"batch": 1, "context": 10_000, "p50_w": 230}, {"batch": 4, "context": 10_000, "p50_w": 236},
-                                   {"batch": 1, "context": 50_000, "p50_w": 250}, {"batch": 4, "context": 50_000, "p50_w": 260}]}
+                       {"prompt_tokens": 9000, "joules_per_token": 0.006}]}   # (no idle, floor or peak: prefill only)
+# idle 87 W, decode floor 240 W (the median of its decode P50s), 0.01 J per uncached token above it, peak 400 W
+FULL = {"idle_w": 87, "decode": [{"batch": 1, "context": 8000, "p50_w": 230}, {"batch": 2, "context": 8000, "p50_w": 240},
+                                 {"batch": 4, "context": 8000, "p50_w": 250}],
+        "prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.5, "energy_j": 6800, "seconds": 20, "tokens": 200_000,
+                     "mean_w": 400}]}
 
 
 class Events:
@@ -68,14 +71,14 @@ class MeasureTests(unittest.TestCase):
         self.assertAlmostEqual(prefill_joules(PROFILE, 5000), 0.008)
         self.assertEqual(prefill_joules(PROFILE, 20000), 0.006)
 
-    def test_decode_watts_runs_from_idle_through_the_measured_batches_and_between_contexts(self):
-        self.assertEqual(decode_watts(DECODE, 0, 10_000), 87)
-        self.assertAlmostEqual(decode_watts(DECODE, 0.5, 10_000), (87 + 230) / 2)
-        self.assertAlmostEqual(decode_watts(DECODE, 2, 10_000), 232)
-        self.assertEqual(decode_watts(DECODE, 16, 10_000), 236)            # held beyond the largest batch
-        self.assertAlmostEqual(decode_watts(DECODE, 1, 30_000), 240)        # halfway between the contexts
-        self.assertEqual(decode_watts(DECODE, 1, 100_000), 250)
-        self.assertIsNone(decode_watts(PROFILE, 1, 10_000))
+    def test_power_model(self):
+        model = power_model(FULL)
+        self.assertEqual((model["idle_w"], model["floor_w"], model["peak_w"]), (87, 240, 400))
+        # joules per token above the floor, from the energy: (6800 - 240 x 20) / 200,000 (not the 0.5 given)
+        self.assertAlmostEqual(prefill_joules(model, 1000), 0.01)
+        model = power_model(PROFILE)                                      # without them: as given, no limits
+        self.assertEqual((model["idle_w"], model["floor_w"], model["peak_w"]), (None, None, None))
+        self.assertEqual(prefill_joules(model, 1000), 0.010)
 
     def test_recent_means_of_the_other_columns(self):
         with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
@@ -271,39 +274,103 @@ class PolicyTests(unittest.TestCase):
         m.check(1000)
         self.assertEqual(self.offload()[0]["outcome"], "moved")
 
-    def test_decode_share_brings_an_emptied_instance_down_to_idle(self):
-        # 2 sessions in a turn, no recent prefills, 2 requests running: each decodes all the time.
-        # Moving the first lowers the batch 2 -> 1 (232 -> 230 W: 2 W), the second 1 -> 0 (230 -> 87 W: 143 W).
+    def test_prefill_saving_counts_up_to_peak_minus_floor(self):
+        capped = {**FULL, "prefill": [{**FULL["prefill"][0], "mean_w": 260}]}   # at most 20 W of prefill above 240
         for name in ["a", "b"]:
-            self.session(name, 0, 10_000, 0, calls=0)
-        self.monitor([399, 250, 250], caps=(255, 300, 300), columns={0: {"requests_running": 2}},
-                     profile=DECODE, rank="context").check(1000)                          # 144 W over
+            self.session(name, 0, 10_000, 10_000)        # 6 x 10,000 / 60 x 0.01 J = 10 W each
+        self.monitor([300, 250, 250], caps=(270, 300, 300), profile=capped, rank="prefill").check(1000)   # 30 W over
         decision = self.offload()[0]
-        self.assertEqual([(m["session"], m["decode_w"]) for m in decision["moves"]], [("a", 2.0), ("b", 143.0)])
-        self.assertEqual(decision["outcome"], "moved")
+        # 10 + 10 W, but no more than peak - floor = 260 - 240 = 20 W of prefill to take away: not 30 W
+        self.assertEqual((decision["outcome"], decision["planned_w"], decision["plan_kind"]), ("not_enough", 20.0, "prefill"))
 
-    def test_an_evacuation_is_planned_even_if_single_moves_save_little(self):
-        # a measured profile can draw more at batch 1 than at batch 4: moving one of two sessions then
-        # saves nothing (clamped at 0), but both are worth moving (average share (248.3 - 87) / 2 W)
-        odd = {"idle_w": 87, "decode": [{"batch": 1, "context": 10_000, "p50_w": 261},
-                                        {"batch": 4, "context": 10_000, "p50_w": 223}]}
+    def test_a_cap_below_the_floor_empties_the_instance(self):
+        for name in ["a", "b"]:
+            self.session(name, 0, 10_000, 0, calls=0)    # in a turn, no recent prefills
+        self.session("ended", 0, 10_000, 0, calls=0, in_turn=False)
+        self.router.turn_ended_at["ended"] = (990, 10_000)
+        self.monitor([245, 200, 200], caps=(150, 300, 300), profile=FULL, rank="context").check(1000)
+        decision = self.offload()[0]
+        self.assertEqual((decision["outcome"], decision["plan_kind"], decision["planned_w"]), ("moved", "empty", 158.0))
+        self.assertEqual(sorted(m["session"] for m in decision["moves"]), ["a", "b", "ended"])   # 245 -> 87 W
+        self.assertEqual([m["to"] for m in decision["moves"]], [1, 2, 1])
+
+    def test_no_emptying_if_a_session_in_a_turn_cannot_move(self):
         for name in ["a", "b"]:
             self.session(name, 0, 10_000, 0, calls=0)
-        self.monitor([400, 250, 250], caps=(250, 300, 300), columns={0: {"requests_running": 2}},
-                     profile=odd, rank="context").check(1000)                             # 150 W over
-        self.assertEqual([(m["session"], m["decode_w"]) for m in self.offload()[0]["moves"]], [("a", 0.0), ("b", 174.0)])
+        m = self.monitor([245, 200, 200], caps=(150, 300, 300), profile=FULL)
+        m.moved_at["b"] = 990                             # moved 10 s ago: not a candidate
+        m.check(1000)
+        self.assertEqual((self.offload()[0]["outcome"], self.router.pinned["a"]), ("not_enough", 0))
 
-    def test_no_decode_share_when_nothing_decodes(self):
+    def test_no_emptying_if_everyone_does_not_fit(self):
+        for name in ["a", "b"]:
+            self.session(name, 0, 15_000, 0, calls=0)
+        sized = {**FULL, "c_max": 100_000}
+        columns = {1: {"kv_cache_usage_pct": 70}, 2: {"kv_cache_usage_pct": 80}}   # room for 20k and 10k tokens
+        self.monitor([245, 200, 200], caps=(150, 300, 300), columns=columns, profile=sized).check(1000)
+        self.assertEqual(self.offload()[0]["outcome"], "not_enough")
+
+    def test_no_emptying_when_the_cap_is_not_below_the_floor(self):
         for name in ["a", "b"]:
             self.session(name, 0, 10_000, 0, calls=0)
-        self.monitor([302, 250, 250], columns={0: {"requests_running": 0}}, profile=DECODE).check(1000)
+        self.monitor([260, 200, 200], caps=(245, 300, 300), profile=FULL).check(1000)   # 245 W >= floor 240 W
         self.assertEqual((self.offload()[0]["outcome"], self.offload()[0]["plan"]), ("not_enough", []))
 
-    def test_a_session_between_turns_has_no_decode_share(self):
-        self.session("ended", 0, 10_000, 3000, in_turn=False)
-        self.router.turn_ended_at["ended"] = (990, 10_000)
-        self.monitor([302, 250, 250], profile={**PROFILE, **DECODE}, rank="context").check(1000)
-        self.assertEqual(self.offload()[0]["moves"][0]["decode_w"], 0.0)
+    def test_no_emptying_when_even_idle_is_over_the_cap(self):
+        self.session("a", 0, 10_000, 0, calls=0)
+        self.monitor([245, 200, 200], caps=(80, 300, 300), profile=FULL).check(1000)    # idle is 87 W
+        self.assertEqual(self.offload()[0]["outcome"], "not_enough")
+
+    # ---- placement ----
+
+    def test_a_new_session_goes_where_there_is_most_headroom(self):
+        self.session("a", 0, 10_000, 0, calls=0)
+        self.session("b", 1, 10_000, 0, calls=0)
+        self.session("c", 2, 10_000, 0, calls=0)
+        m = self.monitor([280, 250, 260], caps=(300, 300, 300))
+        self.assertEqual(m.place("new", 6000, now=1000), 1)
+        event = [r for r in self.events.records if r["event"] == "power_place"][0]
+        # its first prefill, 6000 uncached tokens over 60 s: 100 tokens/s x 0.0075 J = 0.75 W
+        self.assertEqual([o["headroom_w"] for o in event["options"]], [19.2, 49.2, 39.2])
+        self.assertEqual((event["session"], event["instance"], event["context_tokens"]), ("new", 1, 6000))
+
+    def test_sessions_placed_but_not_yet_measured_count(self):
+        profile = {"prefill": [{"prompt_tokens": 1000, "joules_per_token": 0.01}]}   # 60,000 tokens: 10 W
+        self.session("a", 0, 10_000, 0, calls=0)
+        self.session("b", 1, 10_000, 0, calls=0)
+        m = self.monitor([250, 255, 400], caps=(300, 300, 300), profile=profile)
+        self.assertEqual(m.place("s1", 60_000, now=1000), 0)        # headroom 40 vs 35 W
+        self.router.pinned["s1"] = 0
+        self.assertEqual(m.place("s2", 60_000, now=1001), 1)        # 0: 250 + 10 (s1's prefill) + 10: 30 < 35 W
+        self.router.prefill_done("s1", 60_000, now=1002)           # s1's first call is done: in the measured
+        self.assertEqual(m.place("s3", 60_000, now=1003), 0)        # power from now on, no longer added
+
+    def test_an_instance_with_nothing_running_counts_at_least_the_decode_floor(self):
+        self.session("a", 0, 10_000, 0, calls=0)
+        m = self.monitor([250, 88, 300], caps=(300, 280, 200), profile=FULL)   # 1 idle at 88 W: 240 W once it runs
+        self.assertEqual(m.place("new", 100, now=1000), 0)          # headroom about 50 W vs 40 W (not 192 W)
+
+    def test_room_comes_before_headroom(self):
+        sized = {**PROFILE, "c_max": 100_000}
+        columns = {1: {"kv_cache_usage_pct": 85}, 2: {"requests_waiting": 2}}   # 5k tokens of room; none
+        m = self.monitor([290, 200, 200], caps=(300, 300, 300), columns=columns, profile=sized)
+        self.assertEqual(m.place("big", 10_000, now=1000), 0)
+        self.assertEqual(m.place("small", 1_000, now=1000), 1)
+        columns = {i: {"kv_cache_usage_pct": 95} for i in range(3)}            # no room anywhere: most headroom
+        m = self.monitor([290, 200, 210], caps=(300, 300, 300), columns=columns, profile=sized)
+        self.assertEqual(m.place("x", 10_000, now=1000), 1)
+
+    def test_round_robin_before_ready_or_without_readings(self):
+        m = self.monitor([290, 200, 200], ready=lambda: False)
+        self.assertIsNone(m.place("x", 1000, now=1000))
+        m = self.monitor([290, 200, 200])
+        self.assertIsNone(m.place("x", 1000, now=5000))             # (no samples in the window)
+
+    def test_the_router_places_new_sessions_with_the_monitor(self):
+        r = Router(2, "power_cap")
+        r.placer = lambda session, context: {"a": 1, "b": None}[session]
+        self.assertEqual([r.start_session(s, 1000, 1000) for s in "ab"], [1, 1])   # b: round robin (2nd session)
+        self.assertEqual((r.pinned, r.assigned), ({"a": 1, "b": 1}, [set(), {"a", "b"}]))
 
     def test_sessions_run_where_they_are_pinned(self):
         r = Router(2, "power_cap")

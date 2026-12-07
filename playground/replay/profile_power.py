@@ -18,7 +18,8 @@ Measures, in order (about 10 minutes with the defaults):
                 joules_per_token = (energy - decode_floor_w x seconds) / tokens
             where decode_floor_w is the lowest decode P50 measured (what the GPU draws while decoding
             anyway), and joules_per_token_total = energy / tokens
-power_cap estimates a session's prefill power as its uncached tokens per second x joules_per_token.
+power_cap uses idle_w, the median decode P50 as its decode floor, and each prefill measurement's energy
+(re-taken above that floor) and mean_w (the prefill peak): see power_model in replay.py.
 Power is sampled every 0.25 s (NVML averages it over about a second); energy is read from the card's
 energy counter, which is exact however short the prefills are.
 """
