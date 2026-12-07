@@ -144,8 +144,8 @@ class DecisionTests(unittest.TestCase):
         r.end_session(3, first)                                            # cut by the time limit
         self.assertEqual(r.active, [{}, {}])
 
-    def test_least_loaded_still_counts_calls_not_sessions(self):
-        r = Router(2, "least_loaded")
+    def test_threshold_still_counts_calls_not_sessions(self):
+        r = Router(2, "threshold", move_threshold=1)
         r.turn_started("a", 0, 1_000)                                      # in a turn but waiting on tools
         r.turn_started("b", 1, 1_000)
         r.call_started(1, "b", 1_000)                                      # b's call is running
@@ -167,11 +167,11 @@ class DecisionTests(unittest.TestCase):
 class LeastPolicyTests(unittest.TestCase):
     def test_least_loaded_stays_put_on_a_tie(self):
         r = Router(2, "least_loaded")
-        r.call_started(0, "a", 1_000)
-        r.call_started(1, "b", 1_000)
-        self.assertEqual(r.choose(home=1, context=1_000), 1)               # 1 call each: stay (was: instance 0)
+        r.turn_started("a", 0, 1_000)
+        r.turn_started("b", 1, 1_000)
+        self.assertEqual(r.choose(home=1, context=1_000), 1)               # 1 session each: stay (was: instance 0)
         self.assertEqual(r.choose(home=0, context=1_000), 0)
-        r.call_finished(0, "a")
+        r.turn_ended("a", 0)
         self.assertEqual(r.choose(home=1, context=1_000), 0)               # strictly fewer: move
 
     def test_least_context_goes_by_size_not_count(self):
@@ -187,28 +187,18 @@ class LeastPolicyTests(unittest.TestCase):
             least_loaded.turn_started(f"small{k}", 1, 10_000)
         self.assertEqual(least_loaded.start_session("new", 5_000, 5_000), 0)   # by count, it picks the big one
 
-    def test_least_loaded_places_by_live_sessions(self):
-        r = Router(2, "least_loaded", live_window=600)
-        r.turn_started("a", 0, 1_000)                                      # in a turn on 0
-        r.last_seen["b"] = (1000, 1)                                       # last turn ended on 1, 100 s ago
-        r.last_seen["c"] = (1000, 1)
-        r.last_seen["old"] = (300, 0)                                      # 800 s ago: presumed gone
-        self.assertEqual(r.live_sessions(now=1100), [1, 2])
-        self.assertEqual(r.live_sessions(now=1700), [1, 0])                # b and c presumed gone too
-        r.last_seen["a"] = (100, 1)                                        # (in a turn: counted where it runs)
-        self.assertEqual(r.live_sessions(now=1100), [1, 2])
-
-    def test_least_loaded_never_learns_that_a_session_ended(self):
-        r = Router(2, "least_loaded", live_window=600)
-        first = r.start_session("a", 1_000, 1_000)
-        self.assertEqual(first, 0)
-        self.assertEqual(r.live_sessions(), [1, 0])                        # placed: live before its turn starts
-        self.assertEqual(r.start_session("b", 1_000, 1_000), 1)
-        r.turn_started("a", 0, 1_000)
-        r.turn_ended("a", 0)
-        r.end_session("a", 0)                                              # its trace is over: the router can't tell
-        self.assertEqual(r.live_sessions(), [1, 1])
-        self.assertEqual(r.start_session("c", 1_000, 1_000), 0)            # tie: the lowest index
+    def test_least_loaded_counts_active_sessions(self):
+        r = Router(2, "least_loaded")
+        r.turn_started("a", 0, 1_000)                                      # in a turn, waiting on a tool
+        r.turn_started("b", 1, 1_000)
+        r.call_started(1, "b", 1_000)                                      # in a turn, its call running
+        r.turn_started("c", 1, 1_000)
+        r.turn_ended("c", 1)                                               # waiting for the user: not active
+        self.assertEqual(r.active_sessions, [1, 1])
+        self.assertEqual(r.choose(home=1, context=1_000), 1)               # tie: stay put
+        self.assertEqual(r.start_session("new", 1_000, 1_000), 0)          # a new session's tie: the lowest index
+        r.turn_started("d", 0, 1_000)
+        self.assertEqual(r.choose(home=0, context=1_000), 1)               # 2 vs 1: move
         self.assertEqual(Router(2, "threshold").start_session("x", 1, 1), 0)   # threshold places the same way
 
     def test_least_context_ties(self):

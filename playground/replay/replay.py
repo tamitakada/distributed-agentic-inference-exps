@@ -42,11 +42,9 @@ same measures; the session is taken out of them while it decides, as between tur
 A turn's "context" is the prompt length of its first LLM call: the session's state (KV) the turn
 starts from.
   sticky        first turn: round robin over the instances; then stay on the session's instance
-  least_loaded  first turn: the instance with the fewest live sessions, as the router can tell them
-                online (it is never told that a session ended): those in a turn there, and those
-                placed or whose last turn ended there at most --live-window seconds ago (default 600);
-                ties: the lowest index. Later turns: the instance with the fewest calls in progress
-                (ties: stay put)
+  least_loaded  every turn (the first too): the instance with the fewest active sessions (in a turn:
+                an LLM call or a tool call; not waiting for the user's next turn). Ties: stay put;
+                for a first turn, the lowest index
   power_cap     new sessions: the instance with the most power headroom under its cap (round robin
                 during the warm-up); each session stays on its instance (turns and calls) until
                 PowerMonitor moves it off an instance whose power is over its cap (with
@@ -92,8 +90,9 @@ Outputs in --out-dir:
                  running, this one included; with --slots also slot and scheduled_at, seconds after
                  the run's start; with --warm-start also first_turn) / turn_start (instance,
                  context_tokens; moved_from on a move). Both also record what the router saw just
-                 before placing the turn, per instance: calls_in_flight and active_context_tokens
-                 (the sum of the contexts of its active sessions, see Router.turn_started); tput_opt: tput_plans, the estimated tok/s of
+                 before placing the turn, per instance: calls_in_flight, active_sessions and
+                 active_context_tokens (the sum of the contexts of its active sessions, see
+                 Router.turn_started); tput_opt: tput_plans, the estimated tok/s of
                  every instance under each plan, plan i = the turn runs on instance i, and
                  tput_waiting_tokens, the context waiting at instance i under plan i) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
@@ -191,15 +190,14 @@ class Router:
     """Chooses the instance (index into the --url list) for each session turn."""
 
     def __init__(self, num_instances, policy, move_threshold=2, state_threshold=0, profiles=None,
-                 placement_only=False, live_window=600.0):
+                 placement_only=False):
         self.policy, self.move_threshold, self.state_threshold = policy, move_threshold, state_threshold
-        self.live_window = live_window                      # least_loaded: see live_sessions
         self.placement_only = placement_only                # the policy places new sessions; they never move
         self.profiles = profiles                            # tput_opt: decode profile per instance
         self.assigned = [set() for _ in range(num_instances)]   # active sessions, per instance they are on
         self.active = [{} for _ in range(num_instances)]    # active sessions (see turn_started): session ->
                                                             #   context tokens, oldest turn first
-        self.calls = [0] * num_instances                    # LLM calls in progress (least_loaded, threshold)
+        self.calls = [0] * num_instances                    # LLM calls in progress (threshold)
         self.started = 0                                    # sessions started so far (for round robin)
         self.last_plans = None                              # tput_opt: estimated tok/s of each plan
         self.last_waiting = None                            # tput_opt: waiting context of each plan's target
@@ -207,25 +205,15 @@ class Router:
         self.prefills = collections.defaultdict(collections.deque)   # session -> (time, uncached tokens) per call
         self.turn_ended_at = {}                             # session -> (time, context) of its last turn's end
         self.placer = None                                  # power_cap: PowerMonitor.place (None: round robin)
-        self.last_seen = {}                                 # session -> (time, instance): when it was placed or
-                                                            #   its last turn ended (kept when it ends: see live_sessions)
 
     @property
     def in_flight(self):
         return self.calls
 
-    def live_sessions(self, now=None):
-        """least_loaded: per instance, its live sessions as the router can tell them online. It is never
-        told that a session has ended (a user may come back after any pause), so a session counts as
-        live on an instance while it is in a turn there, and for `live_window` seconds after it was
-        placed there or its last turn there ended."""
-        now = time.time() if now is None else now
-        counts = [len(sessions) for sessions in self.active]
-        in_turn = set().union(*self.active)
-        for session, (seen, instance) in self.last_seen.items():
-            if session not in in_turn and now - seen <= self.live_window:
-                counts[instance] += 1
-        return counts
+    @property
+    def active_sessions(self):
+        """Per instance, how many sessions are active there (in a turn: see turn_started)."""
+        return [len(sessions) for sessions in self.active]
 
     @property
     def active_context(self):
@@ -253,12 +241,9 @@ class Router:
             instance = self.best_throughput(None, context)
         elif self.policy == "least_context":
             instance = self.least(self.active_context)
-        elif self.policy in ("least_loaded", "threshold"):
-            instance = self.least(self.live_sessions())
-        else:
-            instance = self.least([len(s) for s in self.assigned])
+        else:   # least_loaded, threshold
+            instance = self.least(self.active_sessions)
         self.started += 1
-        self.last_seen[session] = (time.time(), instance)
         self.assigned[instance].add(session)
         self.pinned[session] = instance
         return instance
@@ -314,9 +299,9 @@ class Router:
             return self.best_throughput(home, context)
         if self.policy == "least_context":
             return self.least(self.active_context, home)
-        best = self.least(self.in_flight, home)
         if self.policy == "least_loaded":
-            return best
+            return self.least(self.active_sessions, home)
+        best = self.least(self.in_flight, home)   # threshold
         return best if self.in_flight[home] - self.in_flight[best] >= self.move_threshold else home
 
     # ---- turns and calls in progress ----
@@ -330,10 +315,8 @@ class Router:
 
     def turn_ended(self, session, instance, now=None):
         context = self.active[instance].pop(session, None)
-        now = time.time() if now is None else now
-        self.last_seen[session] = (now, instance)
         if context is not None:
-            self.turn_ended_at[session] = (now, context)
+            self.turn_ended_at[session] = (time.time() if now is None else now, context)
 
     def call_started(self, instance, session, prompt_tokens):
         self.calls[instance] += 1
@@ -509,7 +492,7 @@ class Replayer:
     def router_load(self):
         """What the router saw when it placed a turn (recorded with the decision), per instance."""
         return {"calls_in_flight": list(self.router.in_flight), "active_context_tokens": self.router.active_context,
-                "live_sessions_by_instance": self.router.live_sessions()}
+                "active_sessions": self.router.active_sessions}
 
     def first_call_over(self, index):
         """A warm-start session finished its first call (or ended): once all have, measuring starts."""
@@ -1130,7 +1113,7 @@ async def main(args):
                        "sessions_available": len(traces), "start_time": start}, f, indent=2)
 
         router = Router(len(args.url), args.policy, args.move_threshold, args.state_threshold, profiles,
-                        args.placement_only, args.live_window)
+                        args.placement_only)
         kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
         if len(args.url) > 1 and kv_pool_db is None:
             print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
@@ -1231,9 +1214,6 @@ if __name__ == "__main__":
                    help="the policy only places each session's first turn; its later turns stay on that instance "
                         "(no moves). For least_loaded, least_context, threshold, tput_opt and power_cap (which then only "
                         "places new sessions by power headroom)")
-    p.add_argument("--live-window", type=float, default=600.0,
-                   help="least_loaded and threshold place a new session by live sessions: in a turn, or placed or "
-                        "last turn ended at most this many seconds ago (default 600)")
     p.add_argument("--move-threshold", type=int, default=2,
                    help="threshold policy: move when another instance has this many fewer calls in progress")
     p.add_argument("--state-threshold", type=int, default=None,
