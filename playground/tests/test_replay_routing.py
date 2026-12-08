@@ -25,7 +25,8 @@ actually received:
   - --route-every call: calls move within turns too; every moved call is marked, has its migration_end (from the
     session's call before it) and, with --on-move recompute, opts out of loading
   - --sessions (from sample_sessions.py) on one instance: exactly the listed sessions, in order, from their
-    start turns, nothing recycled; lists that cannot run as given, and other policies on one instance, refused
+    start turns, nothing recycled; lists that cannot run as given, and other policies on one instance, refused;
+    each run sends its own token IDs (--token-salt), the same calls and lengths, and a given salt repeats them
   - power_cap (fake power readings): round-robin placement during the warm-up, then placement by power headroom;
     sessions offloaded only from the instance over its cap, their later calls on the new instance, caps logged;
     with --placement-only: placement by headroom and no moves
@@ -63,7 +64,7 @@ async def comp(r):
     # requests whose id ends in an even hex digit "wait" 0.05 s for 3 chunks (unless they opt out of loading)
     wait = [time.time(), time.time() + 0.05] if rid and not b.get("kv_transfer_params") and int(rid[-1], 16) % 2 == 0 else None
     log.write(json.dumps({"port": port, "request_id": rid, "kv": b.get("kv_transfer_params"), "wait": wait,
-                          "prompt_len": len(b["prompt"]), "head": b["prompt"][:40]}) + "\n"); log.flush()
+                          "prompt_len": len(b["prompt"]), "head": b["prompt"][:40], "tail": b["prompt"][-20:]}) + "\n"); log.flush()
     resp = web.StreamResponse(); await resp.prepare(r); await asyncio.sleep(0.05)
     sent = 0   # tokens go out 1-3 per chunk, as vLLM merges outputs the client has not read yet
     try:
@@ -727,6 +728,27 @@ try:
           f"the run ended once the listed sessions had finished ({elapsed:.0f}s of the 120s limit), nothing recycled")
     check(all(c["instance"] == 0 for c in calls), "one instance: every call ran on it")
     check(open("out_listed/sessions.txt").read() == open("sessions.txt").read(), "the list is kept with the results")
+
+    def tails(calls, received):   # each call's last prompt tokens, by (session, turn, agent, call)
+        return {(c["session"], c["turn"], c["agent"], c["call"]): received[c["request_id"]]["tail"]
+                for c in calls if c["status"] == "ok"}
+    first = tails(calls, received)
+    salt = json.load(open("out_listed/config.json"))["token_salt"]
+    again_calls, _, again_received, _, _ = run("listed_again", [PORTS[0]], "--sessions", "sessions.txt",
+                                               duration=120, interarrival=0.3)
+    same_calls, _, same_received, _, _ = run("listed_same_salt", [PORTS[0]], "--sessions", "sessions.txt",
+                                             "--token-salt", salt, duration=120, interarrival=0.3)
+    again, same = tails(again_calls, again_received), tails(same_calls, same_received)
+    shared = set(first) & set(again)
+    check(isinstance(salt, str) and len(salt) == 12 and json.load(open("out_listed_again/config.json"))["token_salt"] != salt,
+          "each run gets its own token salt, saved in config.json")
+    check(shared and all(first[k] != again[k] for k in shared),
+          f"the same sessions in another run send different tokens ({len(shared)} calls compared)")
+    check(set(first) & set(same) and all(first[k] == same[k] for k in set(first) & set(same)),
+          "with the first run's --token-salt, exactly the same tokens")
+    check(sorted((c["session"], c["turn"], c["call"], c["prompt_tokens"]) for c in calls if c["status"] == "ok")
+          == sorted((c["session"], c["turn"], c["call"], c["prompt_tokens"]) for c in again_calls if c["status"] == "ok"),
+          "and the same calls and prompt lengths")
 
     def refused(*extra, urls=(PORTS[0],)):
         cmd = [sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",

@@ -35,7 +35,8 @@ Each session replays its turns:
      other: idle until its result came back; the subagent's own LLM calls are not replayed)
   -> wait the recorded user think time -> next prompt.
 Prompts are synthetic token IDs. Each agent keeps its own growing token sequence, so prefix-cache
-reuse in vLLM matches what a real harness would send. With --system-prompt, every agent's sequence
+reuse in vLLM matches what a real harness would send. The IDs differ from run to run (--token-salt), so
+runs back to back on the same server share nothing in its caches but the --system-prompt prefix. With --system-prompt, every agent's sequence
 starts with that text's tokens (prompt lengths stay as recorded), so sessions share that prefix.
 --token-scale f multiplies every prompt, cached-prefix and output length by f (default 1 = as recorded),
 e.g. to fit long sessions into a small GPU; timing and session structure are unchanged.
@@ -1164,6 +1165,8 @@ async def main(args):
         power_csvs = args.power_csv or [os.path.join(args.out_dir, f"gpu_{urllib.parse.urlparse(u).port}.csv")
                                         for u in args.url]
 
+        if args.token_salt is None:   # a new one per run: no two runs send the same tokens (see --token-salt)
+            args.token_salt = uuid.uuid4().hex[:12]
         start = time.time()
         with open(f"{args.out_dir}/config.json", "w") as f:
             json.dump({**vars(args), "model": model, "decode_profiles": profiles, "power_cap_schedules": caps,
@@ -1217,7 +1220,7 @@ async def main(args):
             async with asyncio.timeout(args.duration):
                 for i, (trace, (at, slot)) in enumerate(zip(order, schedule)):
                     await asyncio.sleep(max(0.0, start + at - time.time()))
-                    session_rng = random.Random(f"{args.seed}-{i}")
+                    session_rng = random.Random(f"{args.seed}-{args.token_salt}-{i}")   # (its token IDs)
                     tasks.append(asyncio.create_task(replayer.session(i, trace, session_rng, slot, at, first_turns[i])))
                 exhausted = True
                 replayer.events.write(event="sessions_exhausted", time=time.time(), sessions_started=len(tasks))
@@ -1269,6 +1272,11 @@ if __name__ == "__main__":
     p.add_argument("--duration", type=float, required=True,
                    help="replay time limit in seconds (the run ends earlier if every session has finished)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--token-salt",
+                   help="mixed into every session's random token IDs (default: a new random value each run, saved in "
+                        "config.json), so runs on a server still holding an earlier run's KV never hit it, even for "
+                        "the same sessions. Arrivals, start turns and token counts depend only on --seed and the "
+                        "sessions; give a run's token_salt to send exactly its tokens again")
     p.add_argument("--token-scale", type=float, default=1.0,
                    help="multiply all prompt/output token counts by this factor (e.g. 0.3 for small GPUs)")
     p.add_argument("--max-context", type=int, default=None,

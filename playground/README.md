@@ -195,6 +195,11 @@ run as listed when replay.py is run with the same `--max-context` and `--token-s
 `--max-model-len` is the model's `max_model_len` (default `--max-context`, else no limit). With `--warm K`,
 the first K sessions get start turns chosen as `--warm-start` does.
 
+Several runs in a row need no restart of vLLM between them (only to change its settings): each run sends
+its own token IDs (`--token-salt`), so nothing cached by an earlier run is ever hit. The vLLM counters in
+`gpu_<PORT>.csv` (preemptions, prefix-cache queries and hits) keep counting across runs: take differences
+within a run. `kv_pool.db` also keeps the earlier runs' entries.
+
 With one instance (`--url` once, or one `DEVICE_UUID:PORT` for `run_experiment.sh`), only `--policy sticky`
 (the default) runs: every other policy could only make the same choice. A shared KV pool is not needed.
 
@@ -293,7 +298,12 @@ keeps having to.
 - One LLM call = one original API response (`response_id`). Prompt length = input + cache-creation + cache-read tokens.
 - Prompts are random token IDs. Each agent keeps one growing token sequence (previous prompt + the tokens
   vLLM actually generated + new tokens), so prefix-cache reuse resembles a real harness. If the original
-  context shrank (e.g. compaction), only the originally cached prefix is reused.
+  context shrank (e.g. compaction), only the originally cached prefix is reused. The IDs come from a random
+  stream per session seeded by `--seed`, the session's place in the run and `--token-salt`: a new random
+  salt each run (saved as `token_salt` in `config.json`), so runs back to back on the same server never hit
+  an earlier run's KV, even for the same sessions; only the `--system-prompt` prefix is shared, as on any
+  server that has been running. Arrivals, start turns and lengths do not depend on the salt. Give a run's
+  `token_salt` to send exactly its tokens again.
 - Output length is forced with `min_tokens = max_tokens = n` and `ignore_eos`.
 - Tool idle time = last tool result − end of the LLM response; parallel tools overlap.
 - Subagents are treated like any other tool call: spawning one is idle time, until its result came back in
