@@ -49,6 +49,12 @@ for instance in "${INSTANCES[@]}"; do
     URLS+=(--url "http://127.0.0.1:$port")
 done
 trap 'kill "${SAMPLERS[@]}" 2> /dev/null' EXIT
+if [ "$VLLM_TRACE" = 1 ]; then   # (each trace collector says on stderr that it is receiving, or why it could not)
+    sleep 3
+    for pid in "${SAMPLERS[@]}"; do
+        kill -0 "$pid" 2> /dev/null || echo "WARNING: a sampler or trace collector has already exited (see its message above)"
+    done
+fi
 
 sleep "$IDLE_SECONDS"
 status=0

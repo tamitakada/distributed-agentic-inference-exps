@@ -68,6 +68,16 @@ class CollectorTests(unittest.TestCase):
         self.assertAlmostEqual(first["prefill_start"], arrival + 43.0 - 12.5, places=3)
         self.assertEqual((first["prompt_tokens"], first["completion_tokens"]), (120_000, 300))
 
+    def test_a_watched_process_it_cannot_see_is_ignored(self):
+        out = os.path.join(tempfile.mkdtemp(), "traces.jsonl")
+        collector = subprocess.Popen([sys.executable, COLLECTOR, "--port", str(free_port()), "--out", out,
+                                      "--watch-pid", "999999999"], stderr=subprocess.PIPE, text=True)
+        time.sleep(4)
+        alive = collector.poll() is None
+        collector.terminate()
+        self.assertTrue(alive, "it keeps running (until stopped) instead of exiting at once")
+        self.assertIn("not visible here", collector.communicate()[1])
+
     def test_it_exits_once_the_watched_process_has_ended(self):
         out = os.path.join(tempfile.mkdtemp(), "traces.jsonl")
         watched = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])

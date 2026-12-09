@@ -23,6 +23,7 @@ import gzip
 import json
 import os
 import re
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,8 +60,22 @@ def records(body):
                 yield r
 
 
+def visible(pid):
+    try:
+        os.kill(pid, 0)   # signal 0: only checks that the process exists
+    except ProcessLookupError:
+        return False
+    except PermissionError:   # exists, owned by someone else
+        pass
+    return True
+
+
 def serve(port, out_path, watch_pid=None):
     out = open(out_path, "a", buffering=1)
+    if watch_pid is not None and not visible(watch_pid):   # e.g. a container with its own process IDs
+        print(f"trace_collector.py: process {watch_pid} is not visible here; running until stopped "
+              f"(./cleanup.sh stops it)", file=sys.stderr)
+        watch_pid = None
     if watch_pid is not None:   # stop once that process has ended (killing apptainer may not stop this)
         def watch():
             while True:
@@ -92,6 +107,7 @@ def serve(port, out_path, watch_pid=None):
 
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        print(f"trace_collector.py: receiving vLLM's traces on port {port}, writing {out_path}", file=sys.stderr)
     except OSError as e:
         raise SystemExit(f"trace_collector.py: cannot listen on port {port} ({e.strerror}). An earlier collector "
                          f"still running? ./cleanup.sh stops it. Another program on that port? Set "
