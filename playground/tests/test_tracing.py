@@ -4,7 +4,8 @@
 
 - replay/trace_collector.py, fed by the same OpenTelemetry OTLP/HTTP exporter vLLM uses, with spans like
   vLLM's "llm_request" (needs the opentelemetry packages, as in the vLLM container; skipped otherwise);
-- launch_vllm.sh with a stand-in apptainer: VLLM_TRACE=1 adds the trace endpoint (port + 1000) and the
+- launch_vllm.sh with a stand-in apptainer: VLLM_TRACE=1 adds the trace endpoint (port + 20000, or
+  + VLLM_TRACE_PORT_OFFSET) and the
   OTLP protocol, and without it nothing changes.
 """
 import json
@@ -96,8 +97,21 @@ class LaunchTests(unittest.TestCase):
 
     def test_tracing_adds_the_endpoint_and_protocol(self):
         args = self.launch(VLLM_TRACE="1")
-        self.assertEqual(args[args.index("--otlp-traces-endpoint") + 1], "http://127.0.0.1:9100/v1/traces")
+        self.assertEqual(args[args.index("--otlp-traces-endpoint") + 1], "http://127.0.0.1:28100/v1/traces")
         self.assertIn("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf", args)
+        args = self.launch(VLLM_TRACE="1", VLLM_TRACE_PORT_OFFSET="5000")
+        self.assertEqual(args[args.index("--otlp-traces-endpoint") + 1], "http://127.0.0.1:13100/v1/traces")
+
+    def test_a_taken_port_gives_a_clear_message(self):
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            if not HAVE_OTEL:
+                self.skipTest("needs the opentelemetry packages")
+            result = subprocess.run([sys.executable, COLLECTOR, "--port", str(busy.getsockname()[1]), "--out",
+                                     os.path.join(tempfile.mkdtemp(), "t.jsonl")], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("VLLM_TRACE_PORT_OFFSET", result.stderr)
 
     def test_without_it_nothing_changes(self):
         for env in ({}, {"VLLM_TRACE": "0"}):

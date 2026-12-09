@@ -90,7 +90,13 @@ def serve(port, out_path, watch_pid=None):
         def log_message(self, *args):   # (quiet)
             pass
 
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        raise SystemExit(f"trace_collector.py: cannot listen on port {port} ({e.strerror}). An earlier collector "
+                         f"still running? ./cleanup.sh stops it. Another program on that port? Set "
+                         f"VLLM_TRACE_PORT_OFFSET (the same for launch_vllm.sh and run_experiment.sh).")
+    server.serve_forever()
 
 
 if __name__ == "__main__":

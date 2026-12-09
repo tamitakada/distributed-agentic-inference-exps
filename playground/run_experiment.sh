@@ -40,8 +40,9 @@ for instance in "${INSTANCES[@]}"; do
         --vllm-url "http://127.0.0.1:$port" --interval "$SAMPLE_INTERVAL" --out "$OUT/gpu_$port.csv" \
         --watch-pid $$ &
     SAMPLERS+=($!)
-    if [ "$VLLM_TRACE" = 1 ]; then   # (port + 1000: where launch_vllm.sh points the instance's traces)
-        apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/trace_collector.py" --port $((port + 1000)) \
+    if [ "$VLLM_TRACE" = 1 ]; then   # (where launch_vllm.sh points the instance's traces)
+        apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/trace_collector.py" \
+            --port $((port + ${VLLM_TRACE_PORT_OFFSET:-20000})) \
             --out "$OUT/traces_$port.jsonl" --watch-pid $$ &
         SAMPLERS+=($!)
     fi

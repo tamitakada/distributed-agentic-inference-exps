@@ -3,7 +3,7 @@
 # Usage: ./cleanup.sh
 #
 # What it does (only for YOUR processes on THIS node):
-#   1. Stops vLLM servers and their engine/worker processes, gpu_sampler.py, replay.py and the
+#   1. Stops vLLM servers and their engine/worker processes, gpu_sampler.py, trace_collector.py, replay.py and the
 #      launch/run scripts: SIGTERM first, SIGKILL for anything still alive after STOP_TIMEOUT seconds.
 #      Apptainer's own processes (runtime, squashfuse/fuse-overlayfs mounts) are left to exit by
 #      themselves once the programs inside are gone, and only stopped if they do not.
@@ -27,6 +27,7 @@ PATTERNS=(
     "vllm serve"                    # vLLM API server
     "VLLM::"                        # vLLM engine core / worker processes (renamed by vLLM)
     "python3? .*gpu_sampler\.py"
+    "python3? .*trace_collector\.py"
     "python3? .*replay\.py"
     "bash .*launch_vllm\.sh"
     "bash .*run_experiment\.sh"

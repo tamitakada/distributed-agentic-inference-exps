@@ -12,8 +12,9 @@
 #   HF_HOME        if set, it is mounted read-only into the container so the cached model is visible there
 #   VLLM_ARGS      extra flags passed to `vllm serve`, e.g. "--max-num-seqs 16 --enforce-eager"
 #   VLLM_TRACE     1 = vLLM sends a trace of every finished request (its time queued, time to prefill, ...)
-#                  to http://127.0.0.1:<PORT+1000>/v1/traces, where run_experiment.sh (also with
-#                  VLLM_TRACE=1) collects them into OUT_DIR/traces_<PORT>.jsonl (default: 0)
+#                  to http://127.0.0.1:<PORT+VLLM_TRACE_PORT_OFFSET>/v1/traces, where run_experiment.sh (also
+#                  with VLLM_TRACE=1) collects them into OUT_DIR/traces_<PORT>.jsonl (default: 0)
+#   VLLM_TRACE_PORT_OFFSET  trace port = PORT + this; the same for both scripts (default: 20000, e.g. 28100)
 #
 # Shared KV pool (optional; enabled when KV_POOL_BYTES is set). See kvshare/kv_pool.py and kvshare/shared_pool_tier.py.
 #   KV_POOL_BYTES  this instance's room in the shared pool, in bytes (or "unlimited", see below): its own share, which no other instance
@@ -60,7 +61,7 @@ if [ -n "${MAX_MODEL_LEN:-}" ]; then
 fi
 TRACE_ENV=()
 if [ "${VLLM_TRACE:-0}" = 1 ]; then   # per-request traces to replay/trace_collector.py (run_experiment.sh starts it)
-    EXTRA_ARGS+=(--otlp-traces-endpoint "http://127.0.0.1:$((PORT + 1000))/v1/traces")
+    EXTRA_ARGS+=(--otlp-traces-endpoint "http://127.0.0.1:$((PORT + ${VLLM_TRACE_PORT_OFFSET:-20000}))/v1/traces")
     TRACE_ENV=(--env OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf)
 fi
 

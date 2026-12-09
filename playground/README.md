@@ -173,7 +173,7 @@ includes that call), and its plots over time mark it. Spreading the first N star
     ./launch_vllm.sh <UUID> 8100
     ./run_experiment.sh results/run1 <UUID>:8100 -- ...
 
-`launch_vllm.sh` starts vLLM with `--otlp-traces-endpoint http://127.0.0.1:<PORT+1000>/v1/traces` (OpenTelemetry,
+`launch_vllm.sh` starts vLLM with `--otlp-traces-endpoint http://127.0.0.1:<PORT+20000>/v1/traces` (OpenTelemetry,
 built into vLLM); `run_experiment.sh` runs `replay/trace_collector.py` there for the run, which writes
 `traces_<PORT>.jsonl`, one line per finished request: `request_id` (as in `calls.jsonl`, to join on),
 `arrival`, `queue_s` (from entering vLLM's queue until first scheduled: includes waiting for KV room and for
@@ -181,6 +181,8 @@ cached KV to load from the CPU tier or pool), `prefill_s` (first scheduled to fi
 (Unix seconds, the same clock as the other files), `ttft_s`, `decode_s`, `e2e_s` and token counts. vLLM sends
 the traces every 5 s, so the collector only receives them while `run_experiment.sh` runs; requests aborted at
 the end of a run may have none. vLLM's stats logging must be on (the default; not `--disable-log-stats`).
+If that port is taken, set `VLLM_TRACE_PORT_OFFSET` (default 20000) to another value, the same for both
+scripts (and relaunch vLLM); `cleanup.sh` also stops collectors left running.
 
 Overhead: one span per finished request, built in vLLM's API server process and sent in batches from a
 background thread; nothing runs on the GPU or in the scheduler. Expect it to be lost in the noise (tens of
