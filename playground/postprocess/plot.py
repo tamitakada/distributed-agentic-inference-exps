@@ -1,90 +1,50 @@
 import argparse, os
 import pandas as pd
 import matplotlib.pyplot as plt
+import numpy as np
+
+from tables import gen_pow_tables
+from preprocess import *
+
+import math
 
 
-def plot_timeline(events: pd.DataFrame):
-    events = events.sort_values("time")
-    events["time"] -= events["time"].min()
+def plot_avg_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame],
+                 aggregate=False, shade_fst_prefill=True):
     
-    sessions = events["session_id"].unique()
-    colors = plt.get_cmap("tab20").colors
+    axs_lst = None
+    if aggregate:
+        fig, axs = plt.subplots(1, 1, figsize=(10, 6))
+        axs_lst = np.fill(axs, len(calls))
+    elif len(calls.keys()) <= 4:
+        rows = math.ceil(len(calls.keys()) / 2)
+        fig, axs = plt.subplots(rows, 2, figsize=(10, 6))
+        axs_lst = axs.flat
+    else:
+        rows = math.ceil(len(calls.keys()) / 3)
+        fig, axs = plt.subplots(rows, 3, figsize=(10, 6))
+        axs_lst = axs.flat
     
-    for i, sid in enumerate(sessions):
-        prev_inst = None
-        turns = events[(events["session_id"]==sid)&
-                       (events["event"]=="turn_start")]
-        for j, turn in turns.iterrows():
-            turn_events = events[(events["session_id"]==sid)&
-                                 (events["turn"]==turn["turn"])]
-            
-            mig_end = turn_events[turn_events["event"]=="migration_end"]
-            if not mig_end.empty:
-                mig_end = mig_end.iloc[0]
-            
-            turn_end = turn_events[turn_events["event"]=="turn_end"]
-            if not turn_end.empty:
-                turn_end = turn_end.iloc[0]
-            
-            
-            if prev_inst and turn["instance"] != prev_inst:
-                assert((mig_end.empty and turn_end.empty) or
-                       (not mig_end.empty))
-                
-            exec_start = turn["time"]
-            if not mig_end.empty:
-                exec_start = mig_end["time"]
-                plt.barh(i,
-                         mig_end["time"] - turn["time"],
-                         left=turn["time"],
-                         height=0.5,
-                         color=colors[i % len(colors)],
-                         alpha=0.5)
-            
-            if not turn_end.empty:
-                plt.barh(i,
-                         turn_end["time"] - exec_start,
-                         left=exec_start,
-                         height=0.5,
-                         color=colors[i % len(colors)])
-                         
-            else:
-                session_end = turn_events[turn_events["event"]=="session_cut"]
-                plt.barh(i,
-                         session_end["time"] - exec_start,
-                         left=exec_start,
-                         height=0.5,
-                         color=colors[i % len(colors)])
-                         
-            prev_inst = turn["instance"]
+    
+    runs = avg_pow["run"].unique()
+    for c, r, ax in zip(plt.colormaps["tab10"].colors, runs, axs_lst):
+        df = avg_pow[avg_pow["run"]==r]
         
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-
-
-# 450W
-#
-
-
-"""
-At some point 
-
-
-"""
-
-def plot_power(dfs: list[pd.DataFrame]):
-    for (df1, df2) in dfs:
-        true_start = df1["time"].min()
-        df1["time"] -= true_start
-        df2["time"] -= true_start
-        plt.plot(df1["time"], df1["power_w"])
-        plt.plot(df2["time"], df2["power_w"])
+        times = np.repeat(df["time"].to_numpy(), [1] + [2] * (len(df) - 1))
+        pows = np.repeat(df["avg_power_w"].to_numpy(), [2] * (len(df) - 1) + [1])
     
-        peak_power = max(df1["power_w"].max(), df2["power_w"].max())
-        print(peak_power)
-        print(df1["power_w"].mean(), df2["power_w"].mean())
-    
+        ax.plot(times, pows, label=f"{r}", color=c)
+        
+        if shade_fst_prefill:
+            session_starts = calls[r][(calls[r]["turn"]==0)&(calls[r]["call"]==0)]
+            for _, start in session_starts.iterrows():
+                ax.axvspan(start["start_time"], start["start_time"] + start["ttft_s"],
+                            color=c, alpha=0.3)
+        
+        ax.grid(True)
+        ax.legend()
+        
+    # plt.ylim(0, 400)
     plt.tight_layout()
     plt.show()
 
@@ -93,16 +53,18 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     
     ap.add_argument("--path", "-p", nargs="+", required=True)
+    ap.add_argument("--labels", "-l", nargs="+", default=[])
 #    ap.add_argument("--plot-types", "-t", nargs="+", required=True,
 #                    choices=["timeline"])
     
     args = ap.parse_args()
     
-#    if "timeline" in args.plot_types:
-#        df = pd.read_json(os.path.join(args.path[0], "events.jsonl"), lines=True)
-#        plot_timeline(df)
-        
-    dfs = [(pd.read_csv(os.path.join(p, "gpu_8100.csv")),
-            pd.read_csv(os.path.join(p, "gpu_8101.csv"))) for p in args.path]
+    labels = get_labels(args.labels, args.path)
+    events = [pd.read_json(os.path.join(p, "events.jsonl"), lines=True)
+              for p in args.path]
+    starts = get_measurement_start(events)
+    calls = preprocess_calls(starts, args.path, labels)
+    power = preprocess_power(starts, calls, args.path, labels)
     
-    plot_power(dfs)
+    avg_pow = gen_pow_tables(power, False)
+    plot_avg_pow(avg_pow, calls)
