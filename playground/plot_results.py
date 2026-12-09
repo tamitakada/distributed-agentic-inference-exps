@@ -15,7 +15,7 @@ Throughput counts every call's output tokens, including the tokens a call genera
 off (partial calls, e.g. aborted at the end of the run). The latency CDFs only count calls with status
 "ok"; turns with any other call are left out. For a run with a
 measurement_start event (replay.py --warm-start), the CDFs only count calls and turns that started at or
-after it and are not warm-up (calls marked warmup: the first turns of warm-started sessions), and the
+after it and are not warm-up (calls marked warmup: the first call of each warm-started session), and the
 plots over time mark it with a dotted vertical line. Needs matplotlib.
 """
 import argparse

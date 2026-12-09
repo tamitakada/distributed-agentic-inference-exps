@@ -18,13 +18,13 @@ turn (see warm_turn), as in a system that has been running for long: from the st
 of all ages, so the load is roughly flat instead of growing for hours as every session ages from its
 first turn. Each one prefills its context once (nothing of it is cached yet) in its first call: the
 run writes a measurement_start event once every one of them has finished its first call (or ended);
-measure from there. The calls of their first turns are marked warmup: true in calls.jsonl (they may
-run on past measurement_start), so they can be left out wherever they happen.
+measure from there. Their first calls are marked warmup: true in calls.jsonl, so they can be left out
+wherever they happen; their later calls hit the cache like any running session's and count as usual.
 With --sessions FILE, exactly the listed sessions run, in the listed order, each from the turn listed
 for it (default its first; see read_session_list; replay/sample_sessions.py samples such a list), still
 arriving as the Poisson process of --mean-interarrival. No other session starts, even if the list runs
 out before --duration. Sessions with a start turn above 0 are warm-started as with --warm-start (their
-first turn's calls marked warmup, measurement_start once all of them have finished a call); the list is
+first call marked warmup, measurement_start once all of them have finished it); the list is
 refused unless every session can run as given (see sessions_from_list). Not with --slots or --warm-start.
 With one instance (--url once), only --policy sticky.
 The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
@@ -87,8 +87,8 @@ loaded from the shared pool (--on-move wait; this may wait for the emulated netw
 
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, ...
-  calls.jsonl    one line per LLM call: instance, warmup (true for the calls of a --warm-start session's
-                 first turn), moved (true on a call that runs on another instance than the session's
+  calls.jsonl    one line per LLM call: instance, warmup (true for the first call of a warm-started
+                 session, --warm-start or a --sessions start turn), moved (true on a call that runs on another instance than the session's
                  call before it: the first call of a moved turn; with --route-every call also any later
                  call that moved),
                  partial (true for a call that did not finish, e.g. aborted at the end of
@@ -628,7 +628,8 @@ class Replayer:
                     instance = self.router.next_call(tags["session"], previous, call["prompt_tokens"])
                     moved_from = previous if instance != previous else None
             moved = moved_from is not None
-            record = await self.llm_call(call, context, instance, moved, {**tags, "call": i})
+            warmup = tags["warmup"] and i == 0   # (a warm session's first call: its whole context, uncached)
+            record = await self.llm_call(call, context, instance, moved, {**tags, "call": i, "warmup": warmup})
             self.first_call_over(tags["session"])
             if moved:   # find out in the background when the KV was ready here; don't delay the session
                 task = asyncio.create_task(self.migration_end(record, moved_from, tags))

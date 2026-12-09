@@ -34,7 +34,7 @@ actually received:
   - least_loaded and least_context: every placement follows the rule, from what the router saw then
     (calls in flight / active context, recorded with each decision); ties stay put
   - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
-    of them finished its first call; the calls of their first turns are marked warmup
+    of them finished its first call; their first calls (only) are marked warmup
   - finished calls count vLLM's output tokens; a call stopped mid-stream is marked partial and counts the tokens it
     received (the mocks send 1-3 tokens per chunk and log how many they sent)
   - every moved turn has one migration_end: with a pool, at the end of the moved call's wait (the mocks
@@ -412,7 +412,7 @@ def check_warm_start(calls, events, config, slots):
     stream), skip the turns before it and start it at once without moving; later sessions start at turn
     0; the schedule uses the time left from each first turn; measurement_start comes once, when the
     last of the warm sessions finished its first call (or ended); exactly the calls of the warm
-    sessions' first turns are marked warmup."""
+    sessions' first calls (only) are marked warmup."""
     sys.path.insert(0, os.path.dirname(R))
     from replay import start_times, warm_turn
     order = [json.loads(line) for line in open("traces.jsonl")]
@@ -446,9 +446,10 @@ def check_warm_start(calls, events, config, slots):
     marks = [e["time"] for e in events if e["event"] == "measurement_start"]
     check(len(marks) == 1 and abs(marks[0] - max(over)) < 0.05,
           f"measurement_start once, when the last warm session's first call ended ({marks} vs {max(over):.3f})")
-    expected_warmup = {(c["session"], c["turn"], c["call"]) for c in calls if c["session"] < slots and c["turn"] == firsts[c["session"]]}
+    expected_warmup = {(c["session"], c["turn"], c["call"]) for c in calls
+                       if c["session"] < slots and c["turn"] == firsts[c["session"]] and c["agent"] == "main" and c["call"] == 0}
     check({(c["session"], c["turn"], c["call"]) for c in calls if c["warmup"]} == expected_warmup and expected_warmup,
-          f"exactly the {len(expected_warmup)} calls of the warm sessions' first turns are marked warmup")
+          f"exactly the warm sessions' first calls ({len(expected_warmup)}) are marked warmup, not the rest of their first turns")
 
 
 def check_power_cap():
@@ -720,8 +721,8 @@ try:
     check(all((i, int(t)) in turns and not any(sid == i and k < int(t) for sid, k in turns) for i, t in listed),
           "no turn before a session's start turn ran")
     warm = {e["session"] for e in starts if int(dict(listed)[e["session_id"]]) > 0}
-    check(all(c["warmup"] == (c["session"] in warm and c["turn"] == int(dict(listed)[c["session_id"]])) for c in calls),
-          "the calls of warm sessions' first turns (only) are marked warmup")
+    check(all(c["warmup"] == (c["session"] in warm and c["turn"] == int(dict(listed)[c["session_id"]]) and c["call"] == 0)
+              for c in calls), "only the warm sessions' first calls are marked warmup")
     check((any(e["event"] == "measurement_start" for e in events)) == bool(warm), "measurement_start when sessions start warm")
     end = events[-1]
     check(end["reason"] == "all_sessions_finished" and end["sessions_started"] == 5 and elapsed < 60,

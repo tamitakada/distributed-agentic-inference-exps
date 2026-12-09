@@ -5,7 +5,8 @@
 # Example (two instances sharing a KV pool, sessions may move between them):
 #   ./run_experiment.sh results/run1 GPU-aaaa:8100 GPU-bbbb:8101 -- --trace data/traces.jsonl \
 #       --mean-interarrival 60 --duration 3600 --policy threshold --system-prompt data/openhands_system_prompt.txt
-# Outputs in OUT_DIR: replay.py's files, gpu_<PORT>.csv per instance, vllm_<PORT>.log (a copy of each
+# Outputs in OUT_DIR: replay.py's files, gpu_<PORT>.csv per instance, traces_<PORT>.jsonl per instance with
+# VLLM_TRACE=1 (see replay/trace_collector.py), vllm_<PORT>.log (a copy of each
 # instance's log, from its launch to the end of the run), and kv_pool.db (a copy of the shared pool's
 # index: holdings, transfers, waits, loads, evictions) if the instances use a pool. These copies are
 # made even if the replay fails.
@@ -22,6 +23,7 @@ done
 [ ${#INSTANCES[@]} -gt 0 ] || { echo "give at least one DEVICE_UUID:PORT"; exit 1; }
 SIF=${SIF:-$HOME/vllm.sif}
 SAMPLE_INTERVAL=${SAMPLE_INTERVAL:-1.0}  # seconds between GPU samples
+VLLM_TRACE=${VLLM_TRACE:-0}              # 1: collect vLLM's per-request traces (instances launched with VLLM_TRACE=1)
 IDLE_SECONDS=${IDLE_SECONDS:-30}         # idle baseline recorded before and after the replay
 POOL_DB=/dev/shm/${KV_POOL_NAME:-kvpool}.db
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -38,6 +40,11 @@ for instance in "${INSTANCES[@]}"; do
         --vllm-url "http://127.0.0.1:$port" --interval "$SAMPLE_INTERVAL" --out "$OUT/gpu_$port.csv" \
         --watch-pid $$ &
     SAMPLERS+=($!)
+    if [ "$VLLM_TRACE" = 1 ]; then   # (port + 1000: where launch_vllm.sh points the instance's traces)
+        apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/trace_collector.py" --port $((port + 1000)) \
+            --out "$OUT/traces_$port.jsonl" --watch-pid $$ &
+        SAMPLERS+=($!)
+    fi
     URLS+=(--url "http://127.0.0.1:$port")
 done
 trap 'kill "${SAMPLERS[@]}" 2> /dev/null' EXIT
@@ -46,6 +53,7 @@ sleep "$IDLE_SECONDS"
 status=0
 apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/replay.py" "${URLS[@]}" --out-dir "$OUT" "$@" || status=$?
 sleep "$IDLE_SECONDS"
+[ "$VLLM_TRACE" = 1 ] && sleep 6   # (vLLM sends traces in batches, every 5 s)
 
 if [ -f "$POOL_DB" ]; then   # consistent copy of the pool's index for analysis
     apptainer exec "$SIF" python3 -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))" \

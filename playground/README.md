@@ -12,6 +12,7 @@ plot_results.py       decode throughput over time, call/turn latency CDFs, live 
 replay/
   replay.py           the client: Poisson (or --slots) session arrivals, mock harness, routing, per-call logging
   sample_sessions.py  a random session list for replay.py --sessions (n sessions that can run as listed)
+  trace_collector.py  receives vLLM's per-request traces (VLLM_TRACE=1): time queued and prefill time per call
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
   profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
   profile_power.py    offline power profile of an instance (idle, decode, prefill energy), for --policy power_cap
@@ -29,6 +30,7 @@ tests/
   test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
   test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
   test_sessions.py         session lists: --sessions parsing and checks, sample_sessions.py (no GPU)
+  test_tracing.py          VLLM_TRACE: trace_collector.py and launch_vllm.sh's tracing flags (no GPU)
   test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
   test_power_cap.py        power cap schedules and the power_cap policy's decisions (no GPU)
   test_profile_power.py    profile_power.py against a mock server with a known power law (no GPU)
@@ -152,13 +154,37 @@ at once. With `--warm-start`, the first N sessions start part-way through their 
 Nothing of a warm session's earlier context is cached anywhere, so its first call prefills that whole
 context: a burst of prefill and cache misses at the start, which is not what the policies should be judged
 on. The run writes a `measurement_start` event once every warm session has finished its first call (or
-ended): measure from there. The calls of the warm sessions' first turns are marked `warmup: true` in
-`calls.jsonl` (they can run on past `measurement_start`: turns can last many minutes), so leave them out
-too. `plot_results.py` does both: its CDFs only count calls and turns that started at or after
-`measurement_start` and are not warm-up, and its plots over time mark it. Spreading the first N starts with
+ended): measure from there. Those first calls are marked `warmup: true` in `calls.jsonl`, so leave them
+out too; the rest of a warm session's first turn hits the cache like any running session's and counts as
+usual. `plot_results.py` does both: its call CDFs only count calls that started at or after
+`measurement_start` and are not warm-up (its turn CDF leaves out a warm session's first turn, which
+includes that call), and its plots over time mark it. Spreading the first N starts with
 `--mean-interarrival` (e.g. 5 s) keeps the prefill burst manageable.
 
     ... --slots 10 --warm-start --mean-interarrival 5 --duration 900 --seed 0
+
+## Per-request queue and prefill times: `VLLM_TRACE=1`
+
+`calls.jsonl` has when each call was sent and when its first token came back; what happened in between
+(waiting in vLLM's queue, then the prefill) is not visible from the client. With `VLLM_TRACE=1` set for both
+`launch_vllm.sh` and `run_experiment.sh`, vLLM records it for every request:
+
+    export VLLM_TRACE=1
+    ./launch_vllm.sh <UUID> 8100
+    ./run_experiment.sh results/run1 <UUID>:8100 -- ...
+
+`launch_vllm.sh` starts vLLM with `--otlp-traces-endpoint http://127.0.0.1:<PORT+1000>/v1/traces` (OpenTelemetry,
+built into vLLM); `run_experiment.sh` runs `replay/trace_collector.py` there for the run, which writes
+`traces_<PORT>.jsonl`, one line per finished request: `request_id` (as in `calls.jsonl`, to join on),
+`arrival`, `queue_s` (from entering vLLM's queue until first scheduled: includes waiting for KV room and for
+cached KV to load from the CPU tier or pool), `prefill_s` (first scheduled to first token), `prefill_start`
+(Unix seconds, the same clock as the other files), `ttft_s`, `decode_s`, `e2e_s` and token counts. vLLM sends
+the traces every 5 s, so the collector only receives them while `run_experiment.sh` runs; requests aborted at
+the end of a run may have none. vLLM's stats logging must be on (the default; not `--disable-log-stats`).
+
+Overhead: one span per finished request, built in vLLM's API server process and sent in batches from a
+background thread; nothing runs on the GPU or in the scheduler. Expect it to be lost in the noise (tens of
+microseconds of CPU per request). Do not add `--collect-detailed-traces`, which times every model step.
 
 ## A fixed list of sessions: `--sessions FILE`
 
@@ -173,9 +199,9 @@ lines and lines starting with `#` are ignored:
     77b0e1... 0
     c41d08...
 
-A session with a start turn above 0 starts part-way through its life, like a `--warm-start` session: the
-calls of that first turn are marked `warmup`, and the run writes `measurement_start` once every such
-session has finished its first call. Give start turns to the first sessions of the list (as
+A session with a start turn above 0 starts part-way through its life, like a `--warm-start` session: its
+first call is marked `warmup`, and the run writes `measurement_start` once every such session has finished
+its first call. Give start turns to the first sessions of the list (as
 `sample_sessions.py --warm K` does): a late one would hold back `measurement_start` until it arrives.
 
 The run is refused, naming every problem, unless each listed session can run as given: its ID is in the
