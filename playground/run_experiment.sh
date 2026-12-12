@@ -1,34 +1,48 @@
 #!/usr/bin/env bash
 # Run one replay client across one or more running vLLM instances, with a GPU sampler per instance.
-# Usage: ./run_experiment.sh <OUT_DIR> <DEVICE_UUID>:<PORT> [<DEVICE_UUID>:<PORT> ...] -- [replay/replay.py args]
-#   each DEVICE_UUID:PORT is an instance started with launch_vllm.sh (same UUID and port)
-# Example (two instances sharing a KV pool, sessions may move between them):
-#   ./run_experiment.sh results/run1 GPU-aaaa:8100 GPU-bbbb:8101 -- --trace data/traces.jsonl \
-#       --mean-interarrival 60 --duration 3600 --policy threshold --system-prompt data/openhands_system_prompt.txt
+# Usage: ./run_experiment.sh <OUT_DIR> --topology <FILE> -- [replay/replay.py args]
+#        ./run_experiment.sh <OUT_DIR> <DEVICE_UUID>:<PORT> [<DEVICE_UUID>:<PORT> ...] -- [replay/replay.py args]
+#   --topology: the instances started with launch_cluster.sh FILE (replay.py gets --topology FILE: locations,
+#   virtual locations, per-location power caps); otherwise each DEVICE_UUID:PORT is an instance started with
+#   launch_vllm.sh (same UUID and port), each its own location.
+# Example:
+#   ./run_experiment.sh results/run1 --topology topology.json -- --trace data/traces.jsonl \
+#       --mean-interarrival 60 --duration 3600 --policy least_loaded --system-prompt data/openhands_system_prompt.txt
 # Outputs in OUT_DIR: replay.py's files, gpu_<PORT>.csv per instance, traces_<PORT>.jsonl per instance with
 # VLLM_TRACE=1 (see replay/trace_collector.py), vllm_<PORT>.log (a copy of each
 # instance's log, from its launch to the end of the run), and kv_pool.db (a copy of the shared pool's
-# index: holdings, transfers, waits, loads, evictions) if the instances use a pool. These copies are
-# made even if the replay fails.
+# index: holdings, transfers, waits, loads, evictions) if the instances use a pool, topology.json (with
+# --topology) and nvidia_smi_L.txt (which MIG slices share a card: replay/cap_compliance.py counts a card once).
+# These copies are made even if the replay fails.
 set -euo pipefail
 
 OUT=$1
 shift
+SIF=${SIF:-$HOME/vllm.sif}
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 INSTANCES=()
+TOPOLOGY_ARGS=()
+if [ "${1:-}" = --topology ]; then
+    TOPOLOGY=$2
+    shift 2
+    mapfile -t INSTANCES < <(apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/topology.py" instances "$TOPOLOGY" |
+                             awk '{print $1 ":" $2}')
+    TOPOLOGY_ARGS=(--topology "$TOPOLOGY")
+fi
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     INSTANCES+=("$1")
     shift
 done
 [ $# -gt 0 ] && shift   # the "--"
-[ ${#INSTANCES[@]} -gt 0 ] || { echo "give at least one DEVICE_UUID:PORT"; exit 1; }
-SIF=${SIF:-$HOME/vllm.sif}
+[ ${#INSTANCES[@]} -gt 0 ] || { echo "give --topology FILE or at least one DEVICE_UUID:PORT"; exit 1; }
 SAMPLE_INTERVAL=${SAMPLE_INTERVAL:-1.0}  # seconds between GPU samples
 VLLM_TRACE=${VLLM_TRACE:-0}              # 1: collect vLLM's per-request traces (instances launched with VLLM_TRACE=1)
 IDLE_SECONDS=${IDLE_SECONDS:-30}         # idle baseline recorded before and after the replay
 POOL_DB=/dev/shm/${KV_POOL_NAME:-kvpool}.db
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 mkdir -p "$OUT"
+[ -n "${TOPOLOGY:-}" ] && cp "$TOPOLOGY" "$OUT/topology.json"
+(nvidia-smi -L 2> /dev/null || apptainer -q exec --nv "$SIF" nvidia-smi -L) > "$OUT/nvidia_smi_L.txt" || true
 SAMPLERS=()
 URLS=()
 for instance in "${INSTANCES[@]}"; do
@@ -46,7 +60,7 @@ for instance in "${INSTANCES[@]}"; do
             --out "$OUT/traces_$port.jsonl" --watch-pid $$ &
         SAMPLERS+=($!)
     fi
-    URLS+=(--url "http://127.0.0.1:$port")
+    [ -n "${TOPOLOGY:-}" ] || URLS+=(--url "http://127.0.0.1:$port")   # (with a topology, replay.py reads it)
 done
 trap 'kill "${SAMPLERS[@]}" 2> /dev/null' EXIT
 if [ "$VLLM_TRACE" = 1 ]; then   # (each trace collector says on stderr that it is receiving, or why it could not)
@@ -58,7 +72,8 @@ fi
 
 sleep "$IDLE_SECONDS"
 status=0
-apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/replay.py" "${URLS[@]}" --out-dir "$OUT" "$@" || status=$?
+apptainer exec "$SIF" python3 "$SCRIPT_DIR/replay/replay.py" ${URLS[@]+"${URLS[@]}"} \
+    ${TOPOLOGY_ARGS[@]+"${TOPOLOGY_ARGS[@]}"} --out-dir "$OUT" "$@" || status=$?
 sleep "$IDLE_SECONDS"
 [ "$VLLM_TRACE" = 1 ] && sleep 6   # (vLLM sends traces in batches, every 5 s)
 

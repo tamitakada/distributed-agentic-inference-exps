@@ -33,6 +33,9 @@
 #   KV_LINK_LATENCY    seconds per chunk, added after sending                (default: 0)
 #   KV_LINKS           per-direction overrides, JSON keyed by "<site>-><site>", e.g.
 #                      '{"instance-8100->instance-8101": {"bandwidth": 1e8, "latency": 0.1}}'
+#   KV_NETWORK         the whole network as JSON (per-link settings, virtual sites, disk; see replay/topology.py),
+#                      instead of KV_TRANSFER_MODE, KV_LINK_*, KV_LINKS and KV_DISK*. launch_cluster.sh sets it
+#                      from a topology file, with KV_SITE.
 #   Emulated disk per instance (all instances sharing a pool must use the same values):
 #   KV_DISK            1 = each instance keeps its pool holdings on its own emulated disk, of size
 #                      KV_POOL_BYTES (e.g. 1e12), with the timing below; the pool is then index-only
@@ -73,6 +76,12 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
     if [ "${KV_DISK:-0}" = 1 ]; then
         DISK_JSON="{\"read_bandwidth\": ${KV_DISK_READ_BW:-4e9}, \"write_bandwidth\": ${KV_DISK_WRITE_BW:-2e9}, \"latency\": ${KV_DISK_LATENCY:-1e-4}}"
     fi
+    NETWORK_JSON="\"transfer_mode\": \"${KV_TRANSFER_MODE:-instant}\",
+                        \"link_bandwidth\": ${KV_LINK_BANDWIDTH:-null}, \"link_latency\": ${KV_LINK_LATENCY:-0},
+                        \"links\": $LINKS_JSON, \"disk\": $DISK_JSON"
+    if [ -n "${KV_NETWORK:-}" ]; then   # (a topology: launch_cluster.sh)
+        NETWORK_JSON="\"network\": $KV_NETWORK"
+    fi
     : "${KV_CPU_BYTES:?set KV_CPU_BYTES (bytes for the own CPU tier of this instance) when using KV_POOL_BYTES}"
     EXTRA_ARGS+=(--kv-transfer-config "$(cat << JSON
 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both",
@@ -84,9 +93,7 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
                         "pool_name": "${KV_POOL_NAME:-kvpool}", "pool_bytes": $POOL_BYTES_JSON,
                         "site": "${KV_SITE:-instance-$PORT}",
                         "verify_checksums": $([ "${KV_POOL_VERIFY:-0}" = 1 ] && echo true || echo false),
-                        "transfer_mode": "${KV_TRANSFER_MODE:-instant}",
-                        "link_bandwidth": ${KV_LINK_BANDWIDTH:-null}, "link_latency": ${KV_LINK_LATENCY:-0},
-                        "links": $LINKS_JSON, "disk": $DISK_JSON}]}}
+                        $NETWORK_JSON}]}}
 JSON
 )")
 fi

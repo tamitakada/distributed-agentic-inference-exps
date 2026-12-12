@@ -10,12 +10,12 @@ import math
     
 
 def plot_avg_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame],
-                 aggregate=False, shade_fst_prefill=False):
+                 aggregate=True, shade_fst_prefill=False):
     
     axs_lst = None
     if aggregate:
         fig, axs = plt.subplots(1, 1, figsize=(10, 6))
-        axs_lst = np.fill(axs, len(calls))
+        axs_lst = np.repeat(axs, len(calls))
     elif len(calls.keys()) <= 4:
         rows = math.ceil(len(calls.keys()) / 2)
         fig, axs = plt.subplots(rows, 2, figsize=(10, 6))
@@ -35,24 +35,24 @@ def plot_avg_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame],
     
         ax.plot(times, pows, label=f"{r}", color=c)
         
-        axr = ax.twinx()
-        axr.plot(times, toks)
+        # axr = ax.twinx()
+        # axr.plot(times, toks)
         
         if shade_fst_prefill:
             session_starts = calls[r][(calls[r]["turn"]==0)&(calls[r]["call"]==0)]
             for _, start in session_starts.iterrows():
-                ax.axvspan(start["start_time"], start["start_time"] + start["ttft_s"],
+                ax.axvspan(start["prefill_start"], start["start_time"] + start["ttft_s"],
                             color=c, alpha=0.3)
         
         ax.grid(True)
         ax.legend()
-        
-    # plt.ylim(0, 400)
+        ax.set_ylim(0, 800)
     plt.tight_layout()
     plt.show()
     
 
-def analyze_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame], out=False):
+def analyze_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame],
+                sampling_window=30, out=False):
     n_prefills = []
     n_decodes = []
     n_prefill_toks = []
@@ -63,10 +63,10 @@ def analyze_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame], out=False
         call_df = calls[row["run"]]
         call_df["prefill_end"] = call_df["start_time"] + call_df["ttft_s"]
         
-        window_end = row["time"] + 30
+        window_end = row["time"] + sampling_window
         
         prefill_df = call_df[(call_df["prefill_end"] >= row["time"])&\
-                             (call_df["est_prefill_start"] < window_end)]
+                             (call_df["prefill_start"] < window_end)]
         prefill_df["uncached_tokens"] = prefill_df["prompt_tokens"] - \
             prefill_df["cached_tokens"]
         
@@ -106,10 +106,12 @@ if __name__ == "__main__":
     labels = get_labels(args.labels, args.path)
     events = [pd.read_json(os.path.join(p, "events.jsonl"), lines=True)
               for p in args.path]
+
+    
     starts = get_measurement_start(events)
     calls = preprocess_calls(starts, args.path, labels)
     power = preprocess_power(starts, calls, args.path, labels)
     
-    avg_pow = analyze_pow(gen_pow_tables(power, False), calls)
+    avg_pow = analyze_pow(gen_pow_tables(power, False), calls, 60)
     plot_avg_pow(avg_pow, calls)
     # analyze_pow(avg_pow, calls)

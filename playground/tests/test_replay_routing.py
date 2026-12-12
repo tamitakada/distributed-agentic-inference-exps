@@ -7,32 +7,30 @@ replay.py under each policy and on-move setting, and checks the results against 
 actually received:
   - each call reached the instance it logged, with its X-Request-Id; every prompt starts with the
     shared system prompt; no session is replayed twice
-  - routing happens at turn boundaries: every call of a turn runs on the instance
-    of its turn_start event; moved_from is set exactly when that differs from the previous turn's; only
+  - routing happens at the routing points: every call of a turn runs on the instance of its turn_start
+    event (unless --migrate call); moved_from is set exactly when that differs from the previous turn's; only
     the first call of a moved turn is marked 'moved', and with --on-move recompute exactly those calls
-    opt out of loading; sticky never moves
+    opt out of loading
   - the run ends at --duration, or earlier once every session has finished; running out of sessions
     is reported (sessions_exhausted, run_end)
   - every finished turn has a turn_end (same instance, its number of LLM calls, after its last call)
-  - turn_start carries the turn's context (first call's prompt length); sticky places new sessions round
-    robin; adversarial places every session whose peak context is >= --state-threshold on instance 0, smaller
-    ones on instance 1, never moves them (default threshold: the median peak context over the sessions, so
-    half of them are large), and refuses a single instance
-  - tput_opt: every turn's instance follows the rule applied to the estimates it recorded (highest total,
-    ties within 1% to the most even plan, then the smaller backlog, then staying put); it refuses to run without a decode profile
+  - turn_start carries the turn's context (first call's prompt length); round_robin places new sessions round
+    robin and never moves them (--migrate is refused for it)
   - --slots: the first N sessions start Poisson, each later one when a slot frees up by the trace's idle times
     alone (replay.start_times), on time, the same for every policy; live_sessions is recorded right
-  - --route-every call: calls move within turns too; every moved call is marked, has its migration_end (from the
-    session's call before it) and, with --on-move recompute, opts out of loading
+  - least_loaded: every placement follows the rule, from what the router saw then (active sessions, recorded
+    with each decision); ties stay put. Without --migrate it only places (nothing moves); with --migrate turn,
+    sessions move at turn starts only; with --migrate call, also within turns, every moved call marked, with its
+    migration_end (from the session's call before it) and, with --on-move recompute, opting out of loading
   - --sessions (from sample_sessions.py) on one instance: exactly the listed sessions, in order, from their
     start turns, nothing recycled; lists that cannot run as given, and other policies on one instance, refused;
     each run sends its own token IDs (--token-salt), the same calls and lengths, and a given salt repeats them
-  - power_cap (fake power readings): round-robin placement during the warm-up, then placement by power headroom;
-    sessions offloaded only from the instance over its cap, their later calls on the new instance, caps logged;
-    with --placement-only: placement by headroom and no moves
-  - --placement-only: the policy places new sessions (least_context: by its rule) and nothing ever moves
-  - least_loaded and least_context: every placement follows the rule, from what the router saw then
-    (calls in flight / active context, recorded with each decision); ties stay put
+  - --topology (locations A and C with a GPU each, virtual B; the mocks keep a real index-only KV pool as the
+    pool tier would, with the topology's links): instances and locations from the file, per-location caps
+    logged; --virtual-moves: the chosen sessions (the oldest at the location) leave at once or after their call,
+    make no more calls, and their virtual_move matches the pool (every chunk of their last call's context at B,
+    sent over the topology's link or already streamed there over a continuous one; kv_arrived_at = the last
+    arrival); bad orders, and orders without a virtual location, are refused
   - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
     of them finished its first call; their first calls (only) are marked warmup
   - finished calls count vLLM's output tokens; a call stopped mid-stream is marked partial and counts the tokens it
@@ -42,7 +40,7 @@ actually received:
     send time if it did not wait; with recompute or no pool, at the call's first token
 (The mock servers print errors when the replay aborts their streams at its time limit; that is expected.)
 """
-import collections, json, os, random, sqlite3, statistics, subprocess, sys, tempfile, threading, time
+import collections, json, os, random, sqlite3, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = os.path.join(HERE, "..", "replay", "replay.py")
@@ -50,6 +48,19 @@ MOCK = r'''# Mock vLLM: /v1/models, /tokenize, streaming /v1/completions; record
 import asyncio, json, sqlite3, sys, time
 from aiohttp import web
 port = int(sys.argv[1]); log = open(f"received_{port}.jsonl", "a")
+pool = None
+if len(sys.argv) > 3:   # keep a KV pool as vLLM's pool tier would (index-only): see record_context
+    import hashlib; spec = json.loads(sys.argv[3]); sys.path.insert(0, spec["kvshare"])
+    from kv_pool import KVPool, network_config
+    pool = KVPool(spec["name"], {"slot_bytes": 1000, "stores_data": False}, network_config(**spec["network"]))
+    pool.register_site(spec["site"], None)
+async def record_context(rid, tokens):
+    """Store the context's chunks (one per full 16 tokens, keyed by a hash of the whole prefix, like vLLM's
+    block hashes) and, a moment after the response like vLLM, record the request's keys."""
+    keys = [hashlib.sha1(json.dumps(tokens[:16 * (i + 1)]).encode()).digest() for i in range(len(tokens) // 16)]
+    pool.mark_ready(pool.reserve(keys, spec["site"]))
+    await asyncio.sleep(0.2)
+    pool.record_request(spec["site"], f"cmpl-{rid}-0-ab12", keys)
 async def record_wait(rid, first, until):   # like the pool tier: written when the request finishes
     await asyncio.sleep(0.3)
     db = sqlite3.connect("waits.db", timeout=10)
@@ -79,7 +90,8 @@ async def comp(r):
         with open(f"sent_{port}.jsonl", "a") as f: f.write(json.dumps({"request_id": rid, "sent": sent}) + "\n")
     usage = {"prompt_tokens": len(b["prompt"]), "completion_tokens": n}
     await resp.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\ndata: [DONE]\n\n")
-    if wait: asyncio.create_task(record_wait(rid, *wait))
+    if wait and not pool: asyncio.create_task(record_wait(rid, *wait))
+    if pool: asyncio.create_task(record_context(rid, b["prompt"] + [7] * sent))
     return resp
 app = web.Application(); app.router.add_get("/v1/models", models); app.router.add_post("/tokenize", tokenize); app.router.add_post("/v1/completions", comp)
 web.run_app(app, host="127.0.0.1", port=port, print=None)
@@ -130,8 +142,8 @@ def check(cond, msg):
         failures.append(msg)
 
 
-def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db"):
-    for port in PORTS:   # truncate (the mocks keep these files open in append mode)
+def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db", ports=PORTS):
+    for port in ports:   # truncate (the mocks keep these files open in append mode)
         open(f"received_{port}.jsonl", "w").close()
         open(f"sent_{port}.jsonl", "w").close()
     out = f"out_{name}"
@@ -145,7 +157,7 @@ def run(name, urls, *extra, duration=60, interarrival=0.4, kv_pool_db="waits.db"
     calls = [json.loads(l) for l in open(f"{out}/calls.jsonl")]
     events = [json.loads(l) for l in open(f"{out}/events.jsonl")]
     received = {}
-    for port in PORTS:
+    for port in ports:
         for l in open(f"received_{port}.jsonl"):
             r = json.loads(l)
             if r["request_id"]:
@@ -206,60 +218,6 @@ def common(calls, events, received, proc, ports, per_call=False):
     return ok_calls
 
 
-def check_adversarial(calls, events, threshold):
-    sessions = [e for e in events if e["event"] == "session_start"]
-    peaks = {json.loads(l)["session_id"]: max(t["max_context"] for t in json.loads(l)["turns"])
-             for l in open("traces.jsonl")}
-    check(all(e["peak_context_tokens"] == peaks[e["session_id"]] for e in sessions),
-          "session_start's peak_context_tokens is the session's largest context in the trace")
-    wrong = [e for e in sessions if e["instance"] != (0 if e["peak_context_tokens"] >= threshold else 1)]
-    check(not wrong, f"adversarial (threshold {threshold}): every session peaking at >= {threshold} tokens is placed "
-                     f"on instance 0, every smaller one on instance 1" + (f": {wrong[:2]}" if wrong else ""))
-    large = sum(e["instance"] == 0 for e in sessions)
-    check(0 < large < len(sessions), f"both kinds of sessions occurred ({large} large, {len(sessions) - large} small)")
-    home = {e["session"]: e["instance"] for e in sessions}
-    check(not any("moved_from" in e for e in events) and all(c["instance"] == home[c["session"]] for c in calls),
-          "nothing moves: every call runs on its session's instance")
-
-
-def check_tput_opt(events):
-    """Every turn's choice follows the rule, applied to the estimates the router recorded."""
-    starts = sorted((e for e in events if e["event"] == "turn_start"), key=lambda e: e["time"])
-    home, wrong = {}, []
-    for e in starts:
-        plans = e["tput_plans"]
-        totals = [sum(p) for p in plans]
-        tied = [i for i, t in enumerate(totals) if t >= max(totals) * 0.99]
-        waiting = e["tput_waiting_tokens"]
-        expected = min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), waiting[i], i != home.get(e["session"]), i))
-        if e["instance"] != expected or len(plans) != 2 or any(len(p) != 2 for p in plans):
-            wrong.append(e)
-        home[e["session"]] = e["instance"]
-    check(not wrong, f"tput_opt: all {len(starts)} turns (first turns too) went where the rule says, given the recorded "
-                     f"estimates" + (f": {wrong[:2]}" if wrong else ""))
-    # each estimate counts exactly the other sessions in a turn (calls or tool time) on that instance
-    spans = collections.defaultdict(list)   # session -> [(start, end, instance)] of its turns
-    ends = {(e["session"], e["turn"]): e["time"] for e in events if e["event"] == "turn_end"}
-    stop = {e["session"]: e["time"] for e in events if e["event"] in ("session_cut", "session_end")}
-    for e in starts:
-        spans[e["session"]].append((e["time"], ends.get((e["session"], e["turn"]), stop.get(e["session"], 1e20)), e["instance"]))
-    mismatched = []
-    for e in starts:
-        for target, plan in enumerate(e["tput_plans"]):
-            for j, x in enumerate(plan):
-                if j == target:
-                    continue
-                busy_j = any(s != e["session"] and a < e["time"] < b and i == j for s, sp in spans.items() for a, b, i in sp)
-                if (x > 0) != busy_j:
-                    mismatched.append((e["session"], e["turn"], target, j))
-    check(not mismatched, "tput_opt counts every session in a turn (also while it waits on tools), and only those"
-                          + (f": {mismatched[:3]}" if mismatched else ""))
-    busy = [e for e in starts if sum(x > 0 for x in e["tput_plans"][e["instance"]]) > 1]
-    check(len(busy) > 0, f"some decisions were made while the other instance was busy ({len(busy)})")
-    used = {e["instance"] for e in starts}
-    check(used == {0, 1}, "both instances were used")
-
-
 def check_turn_ends(calls, events):
     """Every turn of a finished session has a turn_end after its last call; cut sessions miss at most
     the turn they were cut in."""
@@ -267,6 +225,7 @@ def check_turn_ends(calls, events):
     ends = {(e["session"], e["turn"]): e for e in events if e["event"] == "turn_end"}
     finished = {e["session"] for e in events if e["event"] == "session_end"}
     cut = {e["session"]: e["turn"] for e in events if e["event"] == "session_cut"}
+    left = {e["session"]: e["turn"] for e in events if e["event"] == "virtual_move"}   # (mid-turn: no turn_end)
     per_turn = collections.defaultdict(list)
     for c in calls:
         per_turn[(c["session"], c["turn"])].append(c)
@@ -274,7 +233,7 @@ def check_turn_ends(calls, events):
     for key, start in starts.items():
         end = ends.get(key)
         if end is None:
-            if key[0] in finished or cut.get(key[0]) != key[1]:
+            if key[0] in finished or key[1] not in (cut.get(key[0]), left.get(key[0])):
                 problems.append(f"turn {key} has no turn_end")
             continue
         last = max(c["start_time"] + c["e2e_s"] for c in per_turn[key])
@@ -359,7 +318,7 @@ def check_slots(events, config, proc, slots):
     """--slots: the schedule follows replay.start_times exactly (from the trace and seed only), sessions start on
     time, and the live count, while above `slots` because the mocks' calls take time, is recorded right."""
     sys.path.insert(0, os.path.dirname(R))
-    from replay import idle_time, start_times
+    from replay import start_times
     order = [json.loads(line) for line in open("traces.jsonl")]
     rng = random.Random(config["seed"])
     rng.shuffle(order)
@@ -383,11 +342,11 @@ def check_slots(events, config, proc, slots):
     check(f"at most {most} sessions were live at once ({slots} slots)" in proc.stdout, "the end-of-run summary reports it")
 
 
-def check_least(events, policy):
-    """least_loaded / least_context: every placement follows the rule, from what the router saw then
-    (recorded in session_start / turn_start): the smallest count, ties staying put (a new session: the
+def check_least(events, policy="least_loaded"):
+    """least_loaded: every placement follows the rule, from what the router saw then (recorded in
+    session_start / turn_start): the fewest active sessions, ties staying put (a new session: the
     lowest index)."""
-    key = "active_sessions" if policy == "least_loaded" else "active_context_tokens"
+    key = "active_sessions"
     no_calls = {(e["session"], e["turn"]) for e in events if e["event"] == "turn_end" and e["llm_calls"] == 0}
     home, wrong, checked = {}, [], 0
     for e in sorted((e for e in events if e["event"] in ("session_start", "turn_start")), key=lambda e: e["time"]):
@@ -452,86 +411,122 @@ def check_warm_start(calls, events, config, slots):
           f"exactly the warm sessions' first calls ({len(expected_warmup)}) are marked warmup, not the rest of their first turns")
 
 
-def check_power_cap():
-    """--policy power_cap with fake power readings: instance 0 draws 420 W, instance 1 150 W, both capped at
-    300 W. Two runs:
-      - with --slots 4 --warm-start: the 4 warm sessions are placed round robin; after the warm-up every new
-        session goes to instance 1 (the one with headroom), the monitor moves sessions off instance 0 only, to
-        instance 1 (whole plans that cover the 120 W excess), and a moved session's later calls run there;
-      - with --placement-only: every session goes to instance 1 and nothing is checked or moved.
-    Caps are logged, and the policy refuses to run without caps."""
-    with open("caps.json", "w") as f:
-        json.dump([[[1000, 300]], [[1000, 300]]], f)
-    with open("power_profile.json", "w") as f:   # 10 J per token: any session that prefilled covers the excess
-        json.dump({"prefill": [{"prompt_tokens": 1000, "joules_per_token": 10}], "idle_w": 50,
-                   "decode": [{"batch": 1, "context": 1000, "p50_w": 200}]}, f)
-    stop = threading.Event()
+TOPO_PORTS = [18403, 18404]
 
-    def write_power():   # as gpu_sampler.py would, every 0.2 s
-        with open("power_0.csv", "w") as a, open("power_1.csv", "w") as b:
-            for f in (a, b):
-                f.write("time,power_w\n")
-            while not stop.is_set():
-                a.write(f"{time.time()},420\n"); b.write(f"{time.time()},150\n")
-                a.flush(); b.flush()
-                time.sleep(0.2)
 
-    writer = threading.Thread(target=write_power)
-    writer.start()
+def check_topology():
+    """--topology with locations A (port 18403) and C (18404) and the virtual location B, run with two mocks that
+    keep a real KV pool with the topology's links (A -> B continuous: every chunk A stores is streamed to B; C -> B
+    on demand, 0.1 s per chunk). Per-location caps; at 1.5 s two sessions at A, at 2 s one at C, leave for B."""
+    sys.path.insert(0, os.path.join(os.path.dirname(R), "..", "kvshare"))
+    sys.path.insert(0, os.path.dirname(R))
+    import topology
+    from kv_pool import KVPool
+    topo = {"locations": {"A": {"gpus": [{"id": "GPU-a", "port": TOPO_PORTS[0]}]}, "B": {"gpus": []},
+                          "C": {"gpus": [{"id": "GPU-c", "port": TOPO_PORTS[1]}]}},
+            "wan": {"bandwidth": 20000, "latency": 0.05},
+            "wan_overrides": {"A->B": {"mode": "continuous", "bandwidth": 1e6, "latency": 0.01}}}
+    json.dump(topo, open("topology.json", "w"))
+    json.dump([{"at": 1.5, "from": "A", "to": "B", "sessions": 2}, {"at": 2.0, "from": "C", "to": "B", "sessions": 1}],
+              open("moves.json", "w"))
+    json.dump({"A": [[1, 300], [1, 200]], "C": [[5, 100]]}, open("loc_caps.json", "w"))
+    with open("long_traces.jsonl", "w") as f:   # sessions live longer (think time 1 s), so some are live at 1.5-2 s
+        for line in open("traces.jsonl"):
+            t = json.loads(line)
+            for turn in t["turns"][1:]:
+                turn["think_time"] = 1.0
+            f.write(json.dumps(t) + "\n")
+    name = f"routing_{os.getpid()}"
+    network = topology.network(topology.load("topology.json"))
+    mocks = [subprocess.Popen([sys.executable, "mock_vllm.py", str(g["port"]), "4096", json.dumps(
+                {"name": name, "site": g["site"], "network": network, "kvshare": os.path.join(os.path.dirname(R), "..", "kvshare")})],
+                stderr=subprocess.DEVNULL) for g in topology.instances(topo)]
+    time.sleep(2)
     try:
-        check_power_cap_runs()
+        calls, events, received, proc, _ = run("topology", [], "--topology", "topology.json", "--virtual-moves", "moves.json",
+                                               "--power-caps", "loc_caps.json", "--trace", "long_traces.jsonl",
+                                               kv_pool_db=f"/dev/shm/{name}.db", ports=TOPO_PORTS, duration=60,
+                                               interarrival=0.3)
+        ok = common(calls, events, received, proc, TOPO_PORTS)
+        config = json.load(open("out_topology/config.json"))
+        check([(i["location"], i["site"]) for i in config["instances"]] == [("A", f"A/{TOPO_PORTS[0]}"), ("C", f"C/{TOPO_PORTS[1]}")],
+              "the instances and their locations come from the topology")
+        caps = sorted((e["location"], e["cap_w"]) for e in events if e["event"] == "power_cap")
+        check(caps == [("A", 200.0), ("A", 300.0), ("C", 100.0)], f"each location's caps are logged ({caps})")
+        orders = [e for e in events if e["event"] == "virtual_order"]
+        moves = {e["session"]: e for e in events if e["event"] == "virtual_move"}
+        starts = {e["session"]: e for e in events if e["event"] == "session_start"}
+        ended = {e["session"]: e["time"] for e in events if e["event"] in ("session_end", "session_cut")}
+        check([len(o["chosen"]) for o in orders] == [2, 1], f"each order chose its sessions ({[o['chosen'] for o in orders]})")
+        problems = []
+        for order in orders:
+            location = {"A": 0, "C": 1}[order["from"]]
+            earlier = {s for o in orders if o["time"] < order["time"] for s in o["chosen"]}   # (already leaving)
+            live = sorted(s for s, e in starts.items() if e["time"] <= order["time"] < ended.get(s, 1e18)
+                          and e["instance"] == location and s not in earlier)   # (round_robin: sessions never move)
+            if order["chosen"] != live[:len(order["chosen"])]:
+                problems.append(f"order {order}: chose {order['chosen']}, the oldest live there were {live}")
+            for s in order["chosen"]:
+                if s not in moves:
+                    if s not in ended:
+                        problems.append(f"session {s} was told to leave, but neither left nor ended")
+                    continue
+                move = moves[s]
+                if move["time"] < order["time"] or move["from_location"] != order["from"] or move["to_location"] != "B":
+                    problems.append(f"virtual_move {move} does not follow its order")
+                if any(c["start_time"] > move["time"] for c in calls if c["session"] == s):
+                    problems.append(f"session {s} made calls after it left")
+        check(not problems and len(moves) >= 2, f"the chosen sessions left as ordered and made no more calls ({len(moves)} left)"
+              + (f": {problems[:2]}" if problems else ""))
+        check(set(moves) <= {s for o in orders for s in o["chosen"]}, "no other session left")
+        pool = KVPool(name, layout=None)
+        bad, from_a, from_c = [], 0, 0
+        for s, move in moves.items():
+            last_call = max((c for c in ok if c["session"] == s), key=lambda c: c["start_time"])
+            site, keys = pool.request_keys(move["request_id"])
+            arrived = pool._db().execute(f"SELECT MAX(arrived_at), COUNT(*) FROM virtual_holdings WHERE site = 'B' AND key IN "
+                                         f"({','.join('?' * len(keys))})", keys).fetchone()
+            sent = pool._db().execute("SELECT src, departs_at, visible_at FROM transfers WHERE trigger = ? ORDER BY departs_at",
+                                      (f"leave-s{s}",)).fetchall()
+            if move["request_id"] != last_call["request_id"] or move["chunks"] != len(keys) or move["chunks_missing"] != 0 \
+                    or arrived[1] != len(keys) or abs(arrived[0] - move["kv_arrived_at"]) > 1e-6 \
+                    or abs(move["transfer_s"] - (move["kv_arrived_at"] - move["sent_at"])) > 1e-6 \
+                    or not move["time"] <= move["sent_at"] < move["time"] + 2 or len(sent) != move["chunks_sent"]:
+                bad.append(f"session {s}: {move} vs keys {len(keys)}, arrivals {arrived}, sent {len(sent)}")
+            if move["from_location"] == "A":   # every chunk was streamed to B as A stored it
+                from_a += 1
+                if move["chunks_sent"] != 0 or move["chunks_already_there"] != len(keys) or site != f"A/{TOPO_PORTS[0]}":
+                    bad.append(f"session {s} at A: expected everything already at B: {move}")
+            else:   # sent over C -> B, one chunk at a time: 0.05 s each, + 0.05 s latency; except the chunks of the
+                from_c += 1   # shared system prompt, which A also stored and streamed to B
+                gaps = [b[1] - a[1] for a, b in zip(sent, sent[1:])]
+                if not 0 < move["chunks_sent"] == len(keys) - move["chunks_already_there"] \
+                        or {src for src, _, _ in sent} != {f"C/{TOPO_PORTS[1]}"} or any(abs(g - 0.05) > 1e-6 for g in gaps) \
+                        or abs(move["transfer_s"] - (0.05 * len(sent) + 0.05)) > 0.05:
+                    bad.append(f"session {s} at C: expected {len(keys)} chunks over C->B: {move}, gaps {gaps[:3]}")
+        check(not bad and from_a and from_c, f"each virtual_move matches the pool: its last call's chunks all at B, the last "
+                                             f"arrival logged ({from_a} from A: streamed already; {from_c} from C: sent then, "
+                                             f"but for the shared prefix)"
+              + (f": {bad[:2]}" if bad else ""))
+        print("   " + ", ".join(f"session {s}: {m['chunks']} chunks, last at B {m['transfer_s']:.2f}s after sending"
+                                for s, m in sorted(moves.items())))
     finally:
-        stop.set()
-        writer.join()
+        for m in mocks:
+            m.terminate()
+        for path in [f"/dev/shm/{name}.db", f"/dev/shm/{name}.data", f"/dev/shm/{name}.db-wal", f"/dev/shm/{name}.db-shm"]:
+            if os.path.exists(path):
+                os.remove(path)
 
-
-def check_power_cap_runs():
-    options = ["--policy", "power_cap", "--power-caps", "caps.json", "--power-profile", "power_profile.json",
-               "--power-csv", "power_0.csv", "--power-csv", "power_1.csv", "--power-rank", "prefill",
-               "--power-check-interval", "0.3", "--power-window", "1", "--power-cooldown", "0.6", "--power-delta", "1"]
-    calls, events, received, proc, _ = run("power_cap", PORTS, *options, "--slots", "4", "--warm-start", interarrival=0.3)
-    ok = common(calls, events, received, proc, PORTS, per_call=True)
-    starts = sorted((e for e in events if e["event"] == "session_start"), key=lambda e: e["session"])
-    placements = {e["session"]: e for e in events if e["event"] == "power_place"}
-    check([e["instance"] for e in starts[:4]] == [0, 1, 0, 1] and not set(placements) & {0, 1, 2, 3},
-          "the warm sessions are placed round robin")
-    check(len(placements) == len(starts) - 4 and all(e["instance"] == 1 for e in starts[4:])
-          and all(placements[e["session"]]["instance"] == 1 for e in starts[4:]),
-          f"after the warm-up, every new session goes to the instance with headroom ({len(placements)} placements)")
-    mark = [e["time"] for e in events if e["event"] == "measurement_start"]
-    decisions = [e for e in events if e["event"] == "power_offload"]
-    moves = [(d["time"], m["session"], m["to"]) for d in decisions for m in d["moves"]]
-    check(decisions and mark and all(d["time"] >= mark[0] for d in decisions), "no checks before the warm-up is over")
-    check(decisions and all(d["instance"] == 0 and d["targets"] == [1] and d["power_w"] == 420 and d["cap_w"] == 300
-                            for d in decisions) and moves
-          and all((d["outcome"] == "moved") == bool(d["moves"]) for d in decisions)
-          and all(d["planned_w"] >= 119.5 for d in decisions if d["moves"]),
-          f"only instance 0 (over its cap) offloads, to instance 1, plans that cover the excess "
-          f"({len(decisions)} checks, {len(moves)} sessions moved)")
-    wrong = [c for t, session, to in moves for c in ok
-             if c["session"] == session and c["start_time"] > t + 0.05 and c["instance"] != to]
-    check(not wrong, "after a move, the session's later calls run on its new instance" + (f": {wrong[:1]}" if wrong else ""))
-    check(all(c["instance"] == 1 for c in ok if c["moved"]), "every move went to instance 1")
-    check_migrations(ok, events, received, "loaded", calls)
-    caps = [e for e in events if e["event"] == "power_cap"]
-    check(sorted((e["instance"], e["cap_w"]) for e in caps) == [(0, 300.0), (1, 300.0)], "each instance's cap is logged")
-    config = json.load(open("out_power_cap/config.json"))
-    check(config["power_cap_schedules"] == [[[0.0, 300.0]], [[0.0, 300.0]]], "the cap schedules are in config.json")
-
-    placed_calls, placed_events, placed_received, placed_proc, _ = run(
-        "power_cap_placement", PORTS, *options, "--placement-only", interarrival=0.3)
-    common(placed_calls, placed_events, placed_received, placed_proc, PORTS)
-    placed_starts = [e for e in placed_events if e["event"] == "session_start"]
-    check(placed_starts and all(e["instance"] == 1 for e in placed_starts)
-          and len([e for e in placed_events if e["event"] == "power_place"]) == len(placed_starts),
-          "--placement-only: every session is placed on the instance with headroom")
-    check(not [e for e in placed_events if e["event"] == "power_offload"] and not any(c["moved"] for c in placed_calls),
-          "--placement-only: no checks, no moves")
-
-    refused = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
-                              "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--policy", "power_cap",
-                              "--power-profile", "power_profile.json"], capture_output=True, text=True)
-    check(refused.returncode != 0 and "--power-caps" in refused.stderr, "power_cap without caps is refused")
+    def refused(*extra):
+        return subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival",
+                               "1", "--duration", "5", *extra], capture_output=True, text=True)
+    json.dump([{"at": 1, "from": "A", "to": "C", "sessions": 1}], open("bad_moves.json", "w"))
+    bad = refused("--topology", "topology.json", "--virtual-moves", "bad_moves.json")
+    check(bad.returncode != 0 and "a virtual location" in bad.stdout + bad.stderr, "an order to a location with GPUs is refused")
+    bad = refused("--url", f"http://127.0.0.1:{PORTS[0]}", "--virtual-moves", "moves.json")
+    check(bad.returncode != 0 and "--virtual-moves needs a --topology" in bad.stderr, "--virtual-moves without --topology is refused")
+    bad = refused("--topology", "topology.json", "--url", f"http://127.0.0.1:{PORTS[0]}")
+    check(bad.returncode != 0 and "not both" in bad.stderr, "--topology with --url is refused")
 
 
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
@@ -543,42 +538,53 @@ try:
     ok = common(calls, events, received, proc, PORTS[:1])
     check(all(c["instance"] == 0 and not c["moved"] for c in ok), "one instance: everything on it, nothing moves")
 
-    calls, events, received, proc, _ = run("sticky", PORTS, "--policy", "sticky")
+    calls, events, received, proc, _ = run("round_robin", PORTS)   # (the default policy)
     ok = common(calls, events, received, proc, PORTS)
     starts = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
     check([starts[i] for i in sorted(starts)] == [i % 2 for i in sorted(starts)],
-          "new sessions are placed round robin (0, 1, 0, 1, ...)")
+          "round_robin: new sessions are placed round robin (0, 1, 0, 1, ...)")
     check(all(c["instance"] == starts[c["session"]] for c in ok), "every call stays on its session's instance")
     check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events), "nothing moves")
     check(not any(r["kv"] for r in received.values()), "no request opted out of loading")
+    bad = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
+                          "--duration", "5", *[a for p in PORTS for a in ("--url", f"http://127.0.0.1:{p}")],
+                          "--migrate", "turn"], capture_output=True, text=True)
+    check(bad.returncode != 0 and "round_robin never migrates" in bad.stderr, "round_robin with --migrate is refused")
 
+    print("-- least_loaded: placement only (the default)")
+    calls, events, received, proc, _ = run("place_least_loaded", PORTS, "--policy", "least_loaded", interarrival=0.15)
+    ok = common(calls, events, received, proc, PORTS)
+    home = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
+    check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events)
+          and all(c["instance"] == home[c["session"]] for c in ok),
+          "least_loaded without --migrate: nothing moves, every call runs where its session was placed")
+    check(len(set(home.values())) == 2, "both instances got sessions")
+    check_least([e for e in events if e["event"] == "session_start"])
+
+    print("-- least_loaded --migrate turn")
     for on_move in ["wait", "recompute"]:
-        calls, events, received, proc, _ = run(f"least_{on_move}", PORTS, "--policy", "least_loaded",
+        calls, events, received, proc, _ = run(f"least_{on_move}", PORTS, "--policy", "least_loaded", "--migrate", "turn",
                                                "--on-move", on_move, interarrival=0.15)
         ok = common(calls, events, received, proc, PORTS)
         moved = [c for c in ok if c["moved"]]
-        check(len(moved) > 0, f"sessions moved at turn boundaries ({len(moved)} moved turns)")
+        check(len(moved) > 0 and all(c["call"] == 0 for c in moved),
+              f"sessions moved at turn boundaries only ({len(moved)} moved turns)")
         opted = {c["request_id"] for c in ok if received[c["request_id"]]["kv"] == {"max_load_tokens": 0}}
         expected = {c["request_id"] for c in moved} if on_move == "recompute" else set()
         check(opted == expected, f"on-move {on_move}: {'only the first calls of moved turns' if expected else 'no call'} "
                                  f"opted out of loading")
         check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed", calls)
-        check_least(events, "least_loaded")
+        check_least(events)
 
-    print("-- --placement-only")
-    for policy in ["least_loaded", "least_context"]:
-        calls, events, received, proc, _ = run(f"place_{policy}", PORTS, "--policy", policy, "--placement-only", interarrival=0.15)
-        ok = common(calls, events, received, proc, PORTS)
-        home = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
-        check(not any(c["moved"] for c in ok) and not any("moved_from" in e for e in events)
-              and all(c["instance"] == home[c["session"]] for c in ok),
-              f"{policy} --placement-only: nothing moves, every call runs where its session was placed")
-        check_least([e for e in events if e["event"] == "session_start"], policy)
+    calls, events, received, proc, _ = run("least_no_pool", PORTS, "--policy", "least_loaded", "--migrate", "turn",
+                                           interarrival=0.15, kv_pool_db="no_such_pool.db")
+    ok = common(calls, events, received, proc, PORTS)
+    check_migrations(ok, events, received, "recomputed", calls)
 
-    print("-- --route-every call")
+    print("-- least_loaded --migrate call")
     for on_move in ["wait", "recompute"]:
-        calls, events, received, proc, _ = run(f"per_call_{on_move}", PORTS, "--policy", "least_context",
-                                               "--route-every", "call", "--on-move", on_move, interarrival=0.15)
+        calls, events, received, proc, _ = run(f"per_call_{on_move}", PORTS, "--policy", "least_loaded",
+                                               "--migrate", "call", "--on-move", on_move, interarrival=0.15)
         ok = common(calls, events, received, proc, PORTS, per_call=True)
         within = [c for c in ok if c["moved"] and c["call"] > 0]
         check(len(within) > 0, f"calls moved within turns, not only at turn starts ({len(within)})")
@@ -586,76 +592,9 @@ try:
         expected = {c["request_id"] for c in ok if c["moved"]} if on_move == "recompute" else set()
         check(opted == expected, f"on-move {on_move}: {'exactly the moved calls' if expected else 'no call'} opted out of loading")
         check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed", calls)
-    calls, events, received, proc, _ = run("per_call_placement", PORTS, "--policy", "least_context", "--route-every", "call",
-                                           "--placement-only", interarrival=0.15)
-    ok = common(calls, events, received, proc, PORTS)
-    check(not any(c["moved"] for c in ok), "--route-every call with --placement-only: nothing moves")
 
-    print("-- power_cap")
-    check_power_cap()
-
-    print("-- least_context")
-    calls, events, received, proc, _ = run("least_context", PORTS, "--policy", "least_context", interarrival=0.15)
-    ok = common(calls, events, received, proc, PORTS)
-    check_least(events, "least_context")
-    check(any(c["moved"] for c in ok), f"sessions moved at turn boundaries ({sum(c['moved'] for c in ok)} moved turns)")
-    check_migrations(ok, events, received, "loaded", calls)
-
-    calls, events, received, proc, _ = run("least_no_pool", PORTS, "--policy", "least_loaded", interarrival=0.15,
-                                           kv_pool_db="no_such_pool.db")
-    ok = common(calls, events, received, proc, PORTS)
-    check_migrations(ok, events, received, "recomputed", calls)
-
-    calls, events, received, proc, _ = run("threshold_high", PORTS, "--policy", "threshold", "--move-threshold", "1000",
-                                           interarrival=0.15)
-    ok = common(calls, events, received, proc, PORTS)
-    check(not any(c["moved"] for c in ok), "threshold too high to reach: nothing moves")
-
-    calls, events, received, proc, _ = run("threshold_1", PORTS, "--policy", "threshold", "--move-threshold", "1",
-                                           interarrival=0.1)
-    ok = common(calls, events, received, proc, PORTS)
-    check(any(c["moved"] for c in ok), f"threshold 1 under load: sessions move ({sum(c['moved'] for c in ok)} turns)")
-
-    print("-- adversarial")
-    peaks = sorted(max(t["max_context"] for t in json.loads(line)["turns"]) for line in open("traces.jsonl"))
-    threshold = peaks[2 * len(peaks) // 3]
-    calls, events, received, proc, _ = run("adversarial", PORTS, "--policy", "adversarial",
-                                           "--state-threshold", str(threshold), interarrival=0.15)
-    common(calls, events, received, proc, PORTS)
-    check_adversarial(calls, events, threshold)
-
-    calls, events, received, proc, _ = run("adversarial_default", PORTS, "--policy", "adversarial", interarrival=0.15)
-    ok = common(calls, events, received, proc, PORTS)
-    config = json.load(open("out_adversarial_default/config.json"))
-    check(config["state_threshold"] == int(statistics.median(peaks)),
-          f"default threshold is the median peak context over the sessions ({config['state_threshold']})")
-    large = sum(e["instance"] == 0 for e in events if e["event"] == "session_start")
-    check(large == 6, f"so half of the 12 sessions count as large ({large})")
-    check_adversarial(calls, events, config["state_threshold"])
-
-    single = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_adv_single",
-                             "--mean-interarrival", "1", "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}",
-                             "--policy", "adversarial"], capture_output=True, text=True)
-    check(single.returncode != 0 and "exactly 2 instances" in single.stdout + single.stderr,
-          "adversarial with one instance is refused")
-
-    print("-- tput_opt")
-    with open("profile.json", "w") as f:   # 40 ms + 20 ms x context / 3000 tokens (small: the cache limit matters)
-        json.dump({"model": "m", "c_max": 3000, "t_min_s": 0.04, "t_max_s": 0.06}, f)
-    calls, events, received, proc, _ = run("tput_opt", PORTS, "--policy", "tput_opt", "--decode-profile", "profile.json",
-                                           interarrival=0.1)
-    ok = common(calls, events, received, proc, PORTS)
-    check_tput_opt(events)
-    if any(c["moved"] for c in ok):
-        check_migrations(ok, events, received, "loaded", calls)
-    config = json.load(open("out_tput_opt/config.json"))
-    check(config["decode_profiles"] == [json.load(open("profile.json"))] * 2, "config.json records the profile of each instance")
-    for extra, message in [([], "tput_opt without --decode-profile is refused"),
-                           (["--decode-profile", "profile.json"] * 3, "tput_opt with 3 profiles for 2 instances is refused")]:
-        bad = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "1",
-                              "--duration", "5", "--url", f"http://127.0.0.1:{PORTS[0]}", "--url", f"http://127.0.0.1:{PORTS[1]}",
-                              "--policy", "tput_opt"] + extra, capture_output=True, text=True)
-        check(bad.returncode != 0 and "--decode-profile" in bad.stderr, message)
+    print("-- --topology, per-location caps and --virtual-moves")
+    check_topology()
 
     print("-- trace format")
     with open("old_traces.jsonl", "w") as f:   # built by the old prepare_trace.py (calls carry "subagents")
@@ -671,14 +610,14 @@ try:
 
     print("-- --slots")
     schedules = []
-    for policy in ["sticky", "least_loaded"]:
+    for policy in ["round_robin", "least_loaded"]:
         calls, events, received, proc, _ = run(f"slots_{policy}", PORTS, "--policy", policy, "--slots", "3",
                                                duration=60, interarrival=0.2)
         common(calls, events, received, proc, PORTS)
         check_slots(events, json.load(open(f"out_slots_{policy}/config.json")), proc, slots=3)
         schedules.append([(e["session"], e["slot"], e["scheduled_at"]) for e in events if e["event"] == "session_start"])
     check(sorted(schedules[0]) == sorted(schedules[1]), "both policies got exactly the same arrivals (session, slot, time)")
-    calls, events, received, proc, _ = run("warm", PORTS, "--policy", "least_context", "--slots", "3", "--warm-start",
+    calls, events, received, proc, _ = run("warm", PORTS, "--policy", "least_loaded", "--migrate", "turn", "--slots", "3", "--warm-start",
                                            duration=60, interarrival=0.2)
     common(calls, events, received, proc, PORTS)
     check_warm_start(calls, events, json.load(open("out_warm/config.json")), slots=3)
@@ -767,7 +706,7 @@ try:
     both = refused("--sessions", "sessions.txt", "--slots", "3")
     check(both.returncode != 0 and "not with --slots or --warm-start" in both.stderr, "--sessions with --slots is refused")
     one = refused("--policy", "least_loaded")
-    check(one.returncode != 0 and "only --policy sticky" in one.stderr, "one instance: other policies are refused")
+    check(one.returncode != 0 and "only --policy round_robin" in one.stderr, "one instance: other policies are refused")
 
     with open("long_outputs.jsonl", "w") as f:   # every call generates 1000 tokens (2 s with the mocks)
         for line in open("traces.jsonl"):

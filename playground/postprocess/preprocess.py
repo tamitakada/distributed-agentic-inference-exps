@@ -17,10 +17,20 @@ def get_measurement_start(events: list[pd.DataFrame]):
 def preprocess_calls(starts: list, paths: list[str], labels: list[str]):
     dfs = {}
     for start, label, path in zip(starts, labels, paths):
+        trace = None
+        for log in Path(path).glob("traces_*.jsonl"):
+            df = pd.read_json(log, lines=True)
+            trace = df if not trace else pd.concat(trace, df)
+
         dfs[label] = pd.read_json(os.path.join(path, "calls.jsonl"), lines=True)
+        dfs[label] = dfs[label].merge(trace[["request_id", "queue_s"]], on="request_id", how="left")
+        dfs[label] = dfs[label].merge(trace[["request_id", "prefill_start"]], on="request_id", how="left")
+
+        dfs[label]["prefill_start"] = pd.to_datetime(dfs[label]["prefill_start"], unit="s")
+
         dfs[label] = dfs[label][dfs[label]["start_time"]>=start]
-        dfs[label]["start_time"] = (dfs[label]["start_time"] - start)\
-            .dt.total_seconds()
+        dfs[label]["start_time"] = (dfs[label]["start_time"] - start).dt.total_seconds()
+        dfs[label]["prefill_start"] = (dfs[label]["prefill_start"] - start).dt.total_seconds()
         dfs[label]["end_time"] = dfs[label]["start_time"] + dfs[label]["e2e_s"]
         dfs[label]["turn_id"] = dfs[label]["session_id"] + "," + dfs[label]["turn"].astype(str)
         dfs[label].sort_values("start_time", inplace=True)

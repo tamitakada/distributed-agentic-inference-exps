@@ -46,7 +46,7 @@ def gen_pow_tables(dfs: dict[str, dict[str, pd.DataFrame]], out=True):
     
     for k, d in dfs.items():
         for pid, df in d.items():
-            res = (df.groupby((df["time"] // 30) * 30)["power_w"]
+            res = (df.groupby((df["time"] // 60) * 60)["power_w"]
                 .mean()
                 .rename("avg_power_w")
                 .reset_index())

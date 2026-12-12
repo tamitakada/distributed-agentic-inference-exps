@@ -46,14 +46,23 @@ Optionally, writers record a CRC32 checksum of each chunk, so readers (and `veri
 Network. A site may use a chunk it does not hold only after receiving it over an emulated link
 (src -> dst) with a bandwidth and latency; receiving needs room at dst, which may evict there. A link
 sends one chunk at a time, so transfers queue: a chunk departs when the link is free, takes chunk
-bytes / bandwidth to send, and arrives `latency` seconds later. Modes:
-  instant     no network delay: a site receives a chunk as soon as it looks it up (still a copy:
-              it takes room at that site)
-  continuous  every chunk is sent to every other registered site as soon as its owner starts storing it
-  on_demand   a chunk is sent to a site only when that site looks it up (a request there needs it)
-A site that computes a chunk itself also holds it, even if another site stored it first (with a disk:
-once it has written it, unless it arrives there sooner).
+bytes / bandwidth to send, and arrives `latency` seconds later. Every direction of every pair of sites
+has its own link settings (network_config: a default, and per-direction overrides), with its own mode:
+  continuous  every chunk is sent over the link as soon as its owner starts storing it
+  on_demand   a chunk is sent only when the receiving site looks it up (a request there needs it)
+A link without a bandwidth (type "physical", or the legacy mode "instant") adds no emulated delay:
+a chunk sent over it is there at once, so only the real copies count (into the pool, and out of it
+into the receiver's CPU tier and GPU): the real path between two processes on this node, through host
+memory. A site that computes a chunk itself also holds it, even if another site stored it first (with
+a disk: once it has written it, unless it arrives there sooner).
 
+Virtual sites (network_config(..., virtual=[...])): sites with no GPU and no vLLM instance, that can
+only receive. Chunks are sent to them exactly as to any site (the same links, queues and modes: over a
+continuous link they are streamed there as they are stored), but they have no room limit, no disk and
+keep no bytes (virtual_holdings: only when each chunk arrived), and no site ever receives a chunk from
+one. send_chunks() sends a given list of chunks (a session's KV, see `requests`) to one of them.
+Requests' chunks: when the network has virtual sites, every finished request records the keys of its
+whole context, in order (`requests`, written by the vLLM tier), so a session's KV can be found later.
 Copying a chunk into the pool is an artifact of the emulation (a real site would send it straight
 from its host memory), so it overlaps the emulated transfer instead of preceding it: transfers can
 start as soon as the chunk is handed over, even before it is written, and a chunk is usable at a
@@ -98,6 +107,11 @@ CREATE TABLE IF NOT EXISTS holdings (    -- which site holds which chunk (counts
     pins INTEGER NOT NULL DEFAULT 0,      -- reads in progress at this site: not evictable
     PRIMARY KEY (key, site));
 CREATE INDEX IF NOT EXISTS holdings_by_use ON holdings (site, pins, last_used);
+CREATE TABLE IF NOT EXISTS virtual_holdings (   -- chunks sent to a virtual site (no room, no bytes)
+    key BLOB, site TEXT, arrived_at REAL NOT NULL, PRIMARY KEY (key, site));
+CREATE TABLE IF NOT EXISTS requests (    -- per finished request (only with virtual sites): its context's chunks
+    site TEXT, req_id TEXT, finished_at REAL,
+    keys TEXT);                          -- JSON list of the keys (hex), in token order
 CREATE TABLE IF NOT EXISTS links (src TEXT, dst TEXT, free_at REAL NOT NULL, PRIMARY KEY (src, dst));
 CREATE TABLE IF NOT EXISTS disks (site TEXT PRIMARY KEY, free_at REAL NOT NULL);   -- (emulated disks only)
 CREATE TABLE IF NOT EXISTS disk_ops (    -- log of every emulated disk operation
@@ -122,7 +136,7 @@ CREATE TABLE IF NOT EXISTS loads (       -- per load from the pool (vLLM may spl
     copy_started_at REAL, copied_at REAL, -- the copy pool -> CPU tier ran (NULL: nothing to copy)
     reported_at REAL);                   -- the tier told vLLM it was done (vLLM then copies CPU -> GPU)
 """
-POOL_FORMAT = 9   # bump when SCHEMA changes, so an old pool is rejected instead of misread
+POOL_FORMAT = 10  # bump when SCHEMA changes, so an old pool is rejected instead of misread
 MODES = ("instant", "continuous", "on_demand")
 
 
@@ -130,28 +144,46 @@ def checksum(data):
     return zlib.crc32(data)
 
 
-def network_config(mode="instant", bandwidth=None, latency=0.0, links=None, disk=None):
-    """Validated network settings. bandwidth in bytes/s, latency in seconds; links overrides them
-    per direction: {"siteA->siteB": {"bandwidth": ..., "latency": ...}}. disk: every site's emulated disk,
-    {"read_bandwidth": bytes/s, "write_bandwidth": bytes/s, "latency": s per operation}, or None (no disk)."""
-    if mode not in MODES:
-        raise ValueError(f"unknown transfer mode {mode!r}; choose one of {MODES}")
-    disk_config = {} if disk is None else {"disk": disk_settings(**disk)}
-    if mode == "instant":
-        return {"mode": mode, **disk_config}
-    config = {"mode": mode, "bandwidth": float(bandwidth) if bandwidth is not None else None,
-              "latency": float(latency), "links": {}, **disk_config}
+def network_config(mode="instant", bandwidth=None, latency=0.0, links=None, disk=None, virtual=()):
+    """Validated network settings. The default link: mode, bandwidth (bytes/s) and latency (s); links
+    overrides them per direction, {"siteA->siteB": {"mode": ..., "bandwidth": ..., "latency": ..., "type": ...}}
+    (unset fields: the default's). A link of type "physical", or of mode "instant", has no emulated delay
+    (no bandwidth or latency; "instant" is "on_demand" without delay); any other link needs a positive
+    bandwidth ("type" is then only a label, e.g. "nvlink"). disk: every site's emulated disk,
+    {"read_bandwidth": bytes/s, "write_bandwidth": bytes/s, "latency": s per operation}, or None (no disk).
+    virtual: names of virtual sites (see the module docstring)."""
+    default = link_settings("default", {"mode": mode, "bandwidth": bandwidth, "latency": latency})
+    config = {"default": default, "links": {}, "virtual": sorted(virtual)}
     for name, params in (links or {}).items():
         if "->" not in name:
             raise ValueError(f"link {name!r} must be written as 'src->dst'")
-        config["links"][name] = {"bandwidth": float(params.get("bandwidth", config["bandwidth"] or 0)),
-                                 "latency": float(params.get("latency", config["latency"]))}
-    for name, params in [("default", config)] + list(config["links"].items()):
-        if params["bandwidth"] is None or not params["bandwidth"] > 0:
-            raise ValueError(f"{mode} mode needs a positive bandwidth (bytes/s) for {name}")
-        if params["latency"] < 0:
-            raise ValueError(f"latency must be >= 0 for {name}")
+        delay = {} if params.get("type") == "physical" or params.get("mode") == "instant" else \
+            {"bandwidth": default["bandwidth"], "latency": default["latency"]}
+        inherited = {"mode": default["mode"], **delay}
+        config["links"][name] = link_settings(name, {**inherited, **params})
+    if disk is not None:
+        config["disk"] = disk_settings(**disk)
     return config
+
+
+def link_settings(name, params):
+    """One direction of a link: {"mode": "continuous" | "on_demand", "bandwidth": bytes/s or None (no
+    emulated delay), "latency": s} (and "type", if given)."""
+    mode, kind = params.get("mode") or "on_demand", params.get("type")
+    if mode not in MODES:
+        raise ValueError(f"unknown transfer mode {mode!r} for {name}; choose one of {MODES}")
+    if mode == "instant" or kind == "physical":
+        if kind == "physical" and (params.get("bandwidth") is not None or params.get("latency")):
+            raise ValueError(f"{name}: a physical link has no emulated bandwidth or latency (it uses the real path)")
+        settings = {"mode": "on_demand" if mode == "instant" else mode, "bandwidth": None, "latency": 0.0}
+    else:
+        bandwidth, latency = params.get("bandwidth"), float(params.get("latency") or 0.0)
+        if bandwidth is None or not float(bandwidth) > 0:
+            raise ValueError(f"{mode} mode needs a positive bandwidth (bytes/s) for {name} (or type physical)")
+        if latency < 0:
+            raise ValueError(f"latency must be >= 0 for {name}")
+        settings = {"mode": mode, "bandwidth": float(bandwidth), "latency": latency}
+    return {**settings, **({"type": kind} if kind else {})}
 
 
 def disk_settings(read_bandwidth, write_bandwidth, latency=0.0):
@@ -212,6 +244,7 @@ class KVPool:
         self.slot_bytes = layout["slot_bytes"]
         self.stores_data = layout.get("stores_data", True)   # False: an index-only pool
         self.disk = network.get("disk")                       # None: no emulated disks
+        self.virtual = set(network.get("virtual", ()))        # virtual sites (receive only)
         self._map()
 
     # ---- sites ----
@@ -220,6 +253,8 @@ class KVPool:
         """Join the pool with room for capacity_bytes of chunks at this site (its own host memory or
         disk), or unlimited room (capacity_bytes None; only in an index-only pool). Registering an
         existing site again is fine with the same capacity. Returns the capacity in chunks (None: unlimited)."""
+        if site in self.virtual:
+            raise ValueError(f"{site!r} is a virtual site in this pool's network: it cannot join with an instance")
         if capacity_bytes is None and self.stores_data:
             raise ValueError("unlimited room needs an index-only pool (KV_POOL_BYTES=unlimited on every instance)")
         capacity = None if capacity_bytes is None else int(capacity_bytes) // self.slot_bytes
@@ -262,13 +297,14 @@ class KVPool:
         evicting the owner's least-recently-used holdings if it is out of room. Returns {key: slot}
         for the keys reserved; their data must be written, then mark_ready() or release() called.
         Keys already in the pool are not stored again, but `owner` now holds them too (it has just
-        computed them itself) if it has room. In continuous mode, the reserved chunks start
-        streaming to every other registered site now."""
+        computed them itself) if it has room. The reserved chunks start streaming now to every other
+        site (registered or virtual) whose link from `owner` is continuous."""
         now = self.clock()
         reserved = {}
         with self._transaction() as db:
             self._capacity(db, owner)   # must be registered
             sites = [site for (site,) in db.execute("SELECT site FROM sites WHERE site != ?", (owner,))]
+            sites = [site for site in sites + sorted(self.virtual) if self.link(owner, site)["mode"] == "continuous"]
             for key in dict.fromkeys(keys):
                 if db.execute("SELECT 1 FROM chunks WHERE key = ?", (key,)).fetchone():
                     self._hold(db, key, owner, now)
@@ -286,9 +322,8 @@ class KVPool:
                            (key, slot, owner, now))
                 self._add_holding(db, key, owner, now, self._disk_op(db, key, owner, "write", now, now), now)
                 reserved[key] = slot
-                if self.network["mode"] == "continuous":
-                    for site in sites:
-                        self._send(db, key, site, "stream", now)
+                for site in sites:
+                    self._send(db, key, site, "stream", now)
         return reserved
 
     def mark_ready(self, keys, checksums=None):
@@ -401,16 +436,53 @@ class KVPool:
         owner, ready, arrives_at, ready_at, reserved_at = row
         return owner, bool(ready), arrives_at, ready_at, reserved_at
 
-    def request_transfer(self, key, dst, trigger):
+    def request_transfer(self, key, dst, trigger, on_demand_only=False):
         """Send a chunk to `dst` now unless it is already there or on its way. Works for chunks still
         being written: the emulated transfer overlaps the write. Returns when it arrives over the
-        network (visible_at), or None if the chunk is not in the pool or dst has no room for it."""
+        network (visible_at), or None if the chunk is not in the pool, dst has no room for it, or (with
+        on_demand_only: a lookup) the link it would come over is continuous: it would have been streamed."""
         now = self.clock()
         with self._transaction() as db:
             self._capacity(db, dst)   # must be registered
-            if not db.execute("SELECT 1 FROM chunks WHERE key = ?", (key,)).fetchone():
+            source = self._source(db, key)
+            if source is None:
                 return None
+            if on_demand_only and self.link(source[0], dst)["mode"] == "continuous":
+                there = db.execute("SELECT visible_at FROM holdings WHERE key = ? AND site = ?", (key, dst)).fetchone()
+                return there[0] if there else None
             return self._send(db, key, dst, trigger, now)
+
+    def send_chunks(self, keys, dst, trigger, prefer=None):
+        """Send these chunks to `dst` (meant for virtual sites: a session leaving for one), in order,
+        from `prefer` where it holds them. Chunks already there or on their way are not sent again.
+        Returns (when the last one arrives (None if none is there or on its way), chunks sent now,
+        chunks already there or on their way, chunks not in the pool)."""
+        now = self.clock()
+        last, sent, already, missing = None, 0, 0, 0
+        with self._transaction() as db:
+            for key in keys:
+                table = "virtual_holdings" if dst in self.virtual else "holdings"
+                there = db.execute(f"SELECT arrived_at FROM {table} WHERE key = ? AND site = ?", (key, dst)).fetchone()
+                arrives = there[0] if there else self._send(db, key, dst, trigger, now, prefer)
+                if arrives is None:
+                    missing += 1
+                    continue
+                already, sent = already + bool(there), sent + (not there)
+                last = arrives if last is None else max(last, arrives)
+        return last, sent, already, missing
+
+    def record_request(self, site, req_id, keys):
+        """A finished request's context: its chunk keys, in token order (see `requests`)."""
+        with self._transaction() as db:
+            db.execute("INSERT INTO requests VALUES (?, ?, ?, ?)",
+                       (site, req_id, self.clock(), json.dumps([k.hex() for k in keys])))
+
+    def request_keys(self, req_id_part):
+        """The keys of the latest finished request whose vLLM id contains req_id_part (vLLM wraps the
+        X-Request-Id), and the site it ran at: (site, [keys]), or None."""
+        row = self._db().execute("SELECT site, keys FROM requests WHERE instr(req_id, ?) > 0 "
+                                 "ORDER BY finished_at DESC LIMIT 1", (req_id_part,)).fetchone()
+        return None if row is None else (row[0], [bytes.fromhex(k) for k in json.loads(row[1])])
 
     def read(self, key, site, after):
         """Book reading a chunk from `site`'s disk, once it is usable there (`after`: on the disk and
@@ -421,9 +493,9 @@ class KVPool:
         with self._transaction() as db:
             return self._disk_op(db, key, site, "read", after, now)
 
-    def link_params(self, src, dst):
-        params = self.network["links"].get(f"{src}->{dst}", self.network)
-        return params["bandwidth"], params["latency"]
+    def link(self, src, dst):
+        """The settings of the link src -> dst (see link_settings)."""
+        return self.network["links"].get(f"{src}->{dst}", self.network["default"])
 
     def record_loads(self, rows):
         """rows: (site, req_id, job_id, chunks, loaded, submitted_at, copy_started_at, copied_at, reported_at)"""
@@ -437,31 +509,44 @@ class KVPool:
 
     # ---- helpers ----
 
-    def _send(self, db, key, dst, trigger, now):
+    def _source(self, db, key, prefer=None):
+        """(site, arrived_at) a chunk is sent from: `prefer` if it holds it, else its owner if it still
+        does, else the site that has had it longest; None if no site holds it."""
+        return db.execute("SELECT h.site, h.arrived_at FROM holdings h JOIN chunks c ON c.key = h.key WHERE h.key = ? "
+                          "ORDER BY h.site = ? DESC, h.site = c.owner DESC, h.arrived_at LIMIT 1",
+                          (key, prefer)).fetchone()
+
+    def _send(self, db, key, dst, trigger, now, prefer=None):
         """Queue one chunk on a link to dst, unless dst already holds it (or it is on its way there);
-        returns when it becomes usable at dst (arrived, and with a disk written there), or None if dst
-        has no room. The sender is the chunk's owner if it still holds it, otherwise the site that has
-        had it longest."""
-        existing = db.execute("SELECT visible_at FROM holdings WHERE key = ? AND site = ?", (key, dst)).fetchone()
+        returns when it becomes usable at dst (arrived, and with a disk written there), or None if no
+        site holds it or dst has no room. Sent from _source(prefer). A virtual dst takes no room and
+        has no disk."""
+        virtual = dst in self.virtual
+        existing = db.execute(f"SELECT {'arrived_at FROM virtual_holdings' if virtual else 'visible_at FROM holdings'} "
+                              "WHERE key = ? AND site = ?", (key, dst)).fetchone()
         if existing:
             return existing[0]
-        if not self._make_room(db, dst, now):
+        source = self._source(db, key, prefer)
+        if source is None or not (virtual or self._make_room(db, dst, now)):
             return None
-        src, src_arrived = db.execute(
-            "SELECT h.site, h.arrived_at FROM holdings h JOIN chunks c ON c.key = h.key WHERE h.key = ? "
-            "ORDER BY h.site = c.owner DESC, h.arrived_at LIMIT 1", (key,)).fetchone()
-        if self.network["mode"] == "instant":
-            departs = arrives = now
+        src, src_arrived = source
+        link = self.link(src, dst)
+        departs = max(now, src_arrived)   # (a relaying site must have it first)
+        if link["bandwidth"] is None:     # no emulated delay: the real copies are all there is
+            arrives = departs
         else:
-            bandwidth, latency = self.link_params(src, dst)
             row = db.execute("SELECT free_at FROM links WHERE src = ? AND dst = ?", (src, dst)).fetchone()
-            departs = max(now, row[0] if row else now, src_arrived)   # (a relaying site must have it first)
-            sent = departs + self.slot_bytes / bandwidth
-            arrives = sent + latency
+            departs = max(departs, row[0] if row else now)
+            sent = departs + self.slot_bytes / link["bandwidth"]
+            arrives = sent + link["latency"]
             db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?)", (src, dst, sent))
         ready_at = db.execute("SELECT stored_at FROM chunks WHERE key = ? AND ready = 1", (key,)).fetchone()
-        visible = self._disk_op(db, key, dst, "write", arrives, now)
-        self._add_holding(db, key, dst, arrives, visible, now)
+        if virtual:
+            visible = arrives
+            db.execute("INSERT INTO virtual_holdings VALUES (?, ?, ?)", (key, dst, arrives))
+        else:
+            visible = self._disk_op(db, key, dst, "write", arrives, now)
+            self._add_holding(db, key, dst, arrives, visible, now)
         db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    (key, src, dst, self.slot_bytes, trigger, now, departs, arrives, ready_at[0] if ready_at else None))
         return visible

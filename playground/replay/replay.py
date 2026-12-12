@@ -1,10 +1,10 @@
 """Trace-driven replay of SWE-chat sessions against one or more vLLM instances.
 
 Usage:
-    python3 replay/replay.py --url http://127.0.0.1:8100 [--url http://127.0.0.1:8101 ...] \
+    python3 replay/replay.py (--topology FILE | --url http://127.0.0.1:8100 [--url ...]) \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
-        [--slots N [--warm-start] | --sessions FILE] [--policy sticky|least_loaded|least_context|threshold|
-        adversarial|tput_opt|power_cap] [--on-move wait|recompute] [--system-prompt FILE]
+        [--slots N [--warm-start] | --sessions FILE] [--policy round_robin|least_loaded [--migrate turn|call]]
+        [--on-move wait|recompute] [--virtual-moves FILE] [--power-caps FILE] [--system-prompt FILE]
 
 Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order.
 With --slots N, only the first N sessions start that way, one per slot; after that, each new session
@@ -26,7 +26,7 @@ arriving as the Poisson process of --mean-interarrival. No other session starts,
 out before --duration. Sessions with a start turn above 0 are warm-started as with --warm-start (their
 first call marked warmup, measurement_start once all of them have finished it); the list is
 refused unless every session can run as given (see sessions_from_list). Not with --slots or --warm-start.
-With one instance (--url once), only --policy sticky.
+With one instance, only --policy round_robin.
 The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
 Each session replays its turns:
@@ -42,54 +42,44 @@ starts with that text's tokens (prompt lengths stay as recorded), so sessions sh
 e.g. to fit long sessions into a small GPU; timing and session structure are unchanged.
 --max-context N samples only sessions that fit entirely within N tokens, so none get clipped.
 
-Routing (with several --url) happens at turn boundaries: the policy picks the instance for a session's
-first turn, and again at the start of every later turn, for the whole turn (all its LLM calls). With
---placement-only, the policy only picks the first turn's instance, and every later turn stays there
-(no moves): the same placement rule, without migration. With --route-every call, the policy also picks
-the instance for every later call within a turn (the session may move between any two calls), from the
-same measures; the session is taken out of them while it decides, as between turns.
+Instances and locations. With --topology FILE (replay/topology.py; launch_cluster.sh starts its instances),
+the instances are the topology's GPUs, in file order, grouped by location; with --url, each instance is its
+own location, named after its port. A location without GPUs (--topology only) is virtual: sessions are never
+placed there, but --virtual-moves can send them there (below).
+
+Routing. The policy places each new session (its first turn) on an instance. By default that is all:
+every session stays where it was placed. With --migrate turn, a policy that can migrate (least_loaded)
+picks the instance again at the start of every later turn, for the whole turn; with --migrate call,
+also for every later call within a turn (the session may move between any two calls).
+  round_robin   new sessions: round robin over the instances. Never migrates.
+  least_loaded  new sessions, and with --migrate every routing point: the instance with the fewest active
+                sessions (in a turn: an LLM call, waiting for one, or on a tool call; not while waiting
+                for the user's next turn). Ties: stay put; for a new session, the lowest index. At a
+                routing point within a turn, the session itself is not counted while deciding.
 A turn's "context" is the prompt length of its first LLM call: the session's state (KV) the turn
 starts from.
-  sticky        first turn: round robin over the instances; then stay on the session's instance
-  least_loaded  every turn (the first too): the instance with the fewest active sessions (in a turn:
-                an LLM call or a tool call; not waiting for the user's next turn). Ties: stay put;
-                for a first turn, the lowest index
-  power_cap     new sessions: the instance with the most power headroom under its cap (round robin
-                during the warm-up); each session stays on its instance (turns and calls) until
-                PowerMonitor moves it off an instance whose power is over its cap (with
-                --placement-only: never). See PowerMonitor; needs --power-caps or --power-cap-random
-                and --power-profile
-  least_context every turn (the first too): the instance with the least active context: the sum of
-                the contexts of its active sessions (ties: stay put; for a first turn, the lowest index).
-                Like least_loaded, but it knows how big each session is, not only how many there are
-  threshold     first turn: as least_loaded; then stay, unless another instance has at least
-                --move-threshold fewer calls in progress
-  adversarial   (exactly 2 instances) a session whose peak context (the largest context any of its
-                calls reaches, known from the trace) is at least --state-threshold tokens runs on the
-                first --url, a smaller one on the second, for its whole life (never moves): large-state
-                sessions pile up on one instance, small ones on the other. Default threshold: the
-                median peak context over the sessions that can be sampled (after --token-scale and
-                --max-context), so about half the sessions count as large.
-  tput_opt      every turn (the first too): for each instance, estimate every instance's decode
-                throughput if the turn ran there (its sessions in a turn, plus the turn as a new
-                sequence with its context; see decode_throughput) and pick the plan with the highest
-                total; plans within 1% of the best are tied, and then the one whose instances'
-                throughputs are most even wins, then the one whose instance has the least context
-                waiting (sequences that do not fit in its KV cache), then staying put. Every session in
-                a turn counts as a sequence, also while it waits on tool calls; sessions between turns
-                (think time) do not. Its context: prompt plus tokens generated so far while a call runs,
-                its latest context (last prompt + output) while it waits on tools. Move cost is not
-                considered. Needs --decode-profile (from replay/profile_decode.py, run offline against
-                an instance like the real ones).
 A turn on another instance than the session's previous turn "moves" the session. Its KV is then
 loaded from the shared pool (--on-move wait; this may wait for the emulated network) or recomputed
 (--on-move recompute) by the turn's first call; the turn's later calls find it on their instance.
+
+Virtual moves (--virtual-moves FILE, with --topology and a shared pool): a JSON list of orders,
+[{"at": seconds after the start, "from": "A", "to": "B", "sessions": N}, ...]: at that time, the N
+sessions running at location A that started first (live, not already leaving) are told to leave for the
+virtual location B. Each leaves at once if it is idle (think or tool time), else as soon as its LLM
+call in progress is over: its KV (the context of its last finished call, as the pool recorded it) is sent
+to B through the shared pool, exactly as to a real location over the topology's link (chunks already
+streamed there over a continuous link are not sent again), and the session ends there: no more turns.
+A virtual_move event records when the last chunk arrives (kv_arrived_at).
+
+Power caps (--power-caps FILE or --power-cap-random): a cap per location (not per instance) over time,
+logged as power_cap events (location, cap_w) and in config.json; no policy acts on them. Compliance is
+the aggregate mean power of all the location's GPUs over a window: replay/cap_compliance.py.
 
 Outputs in --out-dir:
   config.json    run arguments, model, max_model_len, ...
   calls.jsonl    one line per LLM call: instance, warmup (true for the first call of a warm-started
                  session, --warm-start or a --sessions start turn), moved (true on a call that runs on another instance than the session's
-                 call before it: the first call of a moved turn; with --route-every call also any later
+                 call before it: the first call of a moved turn; with --migrate call also any later
                  call that moved),
                  partial (true for a call that did not finish, e.g. aborted at the end of
                  the run: its output_tokens are the tokens it generated until then, counted as they
@@ -100,15 +90,16 @@ Outputs in --out-dir:
                  the run's start; with --warm-start also first_turn) / turn_start (instance,
                  context_tokens; moved_from on a move). Both also record what the router saw just
                  before placing the turn, per instance: calls_in_flight, active_sessions and
-                 active_context_tokens (the sum of the contexts of its active sessions, see
-                 Router.turn_started); tput_opt: tput_plans, the estimated tok/s of
-                 every instance under each plan, plan i = the turn runs on instance i, and
-                 tput_waiting_tokens, the context waiting at instance i under plan i) /
+                 active_context_tokens (the sum of the contexts of its active sessions) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
-                 session_clipped / session_cut; per run: measurement_start (--warm-start) /
-                 power_cap (instance, cap_w: when each instance's cap step begins; with power caps) /
-                 power_place, power_offload (power_cap: see PowerMonitor) / sessions_exhausted / run_end
-
+                 session_clipped / session_cut / virtual_move (from_instance, from_location, to_location,
+                 request_id: its last call, chunks of its KV: sent now, already there or on their way,
+                 missing from the pool; sent_at: when its chunks were sent (after `time` by the wait for
+                 vLLM to record its last call, at most 2 s); kv_arrived_at: when the last chunk is at the
+                 virtual location; transfer_s: from sent_at to then, negative if all was there already);
+                 per run: measurement_start (--warm-start) /
+                 power_cap (location, cap_w: when each location's cap step begins) / virtual_order (an
+                 order of --virtual-moves and the sessions it chose) / sessions_exhausted / run_end
 migration_end, one per move (per moved call: turn and call say which): `time` is when the session's KV
 became usable at the new instance.
   kv "loaded" (--on-move wait with a shared pool): the end of the moved call's wait for the pool/network
@@ -119,9 +110,6 @@ became usable at the new instance.
 """
 import argparse
 import asyncio
-import bisect
-import collections
-import csv
 import heapq
 import json
 import math
@@ -129,12 +117,16 @@ import os
 import random
 import shutil
 import sqlite3
-import statistics
+import sys
 import time
 import urllib.parse
 import uuid
 
 import aiohttp
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kvshare"))
+import topology  # noqa: E402
 
 VOCAB = (1000, 100_000)   # random prompt tokens come from this ID range (stays clear of special tokens)
 
@@ -193,206 +185,66 @@ class Context:
         self.tokens = self.tokens + token_ids + self.random_tokens(missing)
 
 
-TIE = 0.01   # tput_opt: plans whose total throughput is within 1% of the best count as tied
-
-
 class Router:
-    """Chooses the instance (index into the --url list) for each session turn."""
+    """Picks the instance (index into the instance list) for each session: see "Routing" in the module
+    docstring. A session is active on an instance from the moment one of its turns is routed there until
+    that turn's last call and tool time are done: while its calls run, wait in vLLM's queue, wait for KV
+    to arrive, or wait on tools. Between turns (user think time) it is not active."""
 
-    def __init__(self, num_instances, policy, move_threshold=2, state_threshold=0, profiles=None,
-                 placement_only=False):
-        self.policy, self.move_threshold, self.state_threshold = policy, move_threshold, state_threshold
-        self.placement_only = placement_only                # the policy places new sessions; they never move
-        self.profiles = profiles                            # tput_opt: decode profile per instance
-        self.assigned = [set() for _ in range(num_instances)]   # active sessions, per instance they are on
-        self.active = [{} for _ in range(num_instances)]    # active sessions (see turn_started): session ->
-                                                            #   context tokens, oldest turn first
-        self.calls = [0] * num_instances                    # LLM calls in progress (threshold)
-        self.started = 0                                    # sessions started so far (for round robin)
-        self.last_plans = None                              # tput_opt: estimated tok/s of each plan
-        self.last_waiting = None                            # tput_opt: waiting context of each plan's target
-        self.pinned = {}                                    # power_cap: session -> the instance it runs on
-        self.prefills = collections.defaultdict(collections.deque)   # session -> (time, uncached tokens) per call
-        self.turn_ended_at = {}                             # session -> (time, context) of its last turn's end
-        self.placer = None                                  # power_cap: PowerMonitor.place (None: round robin)
-
-    @property
-    def in_flight(self):
-        return self.calls
+    def __init__(self, num_instances, policy="round_robin", migrate=None):
+        self.policy, self.migrate = policy, migrate   # migrate: None (placement only), "turn" or "call"
+        self.active = [{} for _ in range(num_instances)]   # per instance: its active sessions -> context tokens
+        self.calls = [0] * num_instances                   # per instance: LLM calls in progress
+        self.started = 0                                   # sessions placed so far (round robin)
 
     @property
     def active_sessions(self):
-        """Per instance, how many sessions are active there (in a turn: see turn_started)."""
         return [len(sessions) for sessions in self.active]
 
     @property
     def active_context(self):
-        """Per instance, the sum of the contexts (tokens) of its active sessions."""
         return [sum(sessions.values()) for sessions in self.active]
 
-    @staticmethod
-    def least(counts, home=None):
-        """The instance with the smallest count; ties: `home`, then the lowest index."""
+    def least(self, home=None):
+        """The instance with the fewest active sessions; ties: `home`, then the lowest index."""
+        counts = self.active_sessions
         return min(range(len(counts)), key=lambda i: (counts[i], i != home, i))
 
-    # ---- sessions ----
-
-    def start_session(self, session, peak_context, context):
-        """Instance for a new session's first turn. peak_context: the session's largest context;
-        context: its first turn's context (both in tokens)."""
-        placed = self.placer(session, context) if self.policy == "power_cap" and self.placer else None
-        if placed is not None:
-            instance = placed
-        elif self.policy in ("sticky", "power_cap"):
-            instance = self.started % len(self.assigned)
-        elif self.policy == "adversarial":
-            instance = 0 if peak_context >= self.state_threshold else 1   # large: first --url, small: second
-        elif self.policy == "tput_opt":
-            instance = self.best_throughput(None, context)
-        elif self.policy == "least_context":
-            instance = self.least(self.active_context)
-        else:   # least_loaded, threshold
-            instance = self.least(self.active_sessions)
+    def place(self):
+        """The instance for a new session's first turn."""
+        instance = self.started % len(self.active) if self.policy == "round_robin" else self.least()
         self.started += 1
-        self.assigned[instance].add(session)
-        self.pinned[session] = instance
         return instance
 
-    def next_turn(self, session, home, context):
-        """Instance for a session's next turn. home: where its previous turn ran (where its KV is);
-        context: the turn's context in tokens."""
-        instance = self.target(session, home, context)
-        self.assigned[home].discard(session)
-        self.assigned[instance].add(session)
-        return instance
-
-    def next_call(self, session, home, context):
-        """--route-every call: the instance for a call within a turn (not its first). home: where the
-        session's call before ran; context: the call's prompt length. The session is active on `home`:
-        it is taken out while the policy decides (as between turns), then put back where the call goes
-        (in its place if it stays)."""
-        entries = self.active[home]
-        order, state = list(entries), entries.pop(session, context)
-        instance = self.target(session, home, context)
-        if instance == home:
-            self.active[home] = {s: (state if s == session else entries[s]) for s in order}
-        else:
-            self.active[instance][session] = state
-            self.assigned[home].discard(session)
-            self.assigned[instance].add(session)
-        return instance
-
-    def end_session(self, session, instance):
-        self.assigned[instance].discard(session)
-        self.active[instance].pop(session, None)   # (if it ended mid-turn: cut or failed)
-        for state in (self.pinned, self.prefills, self.turn_ended_at):
-            state.pop(session, None)
-
-    def target(self, session, home, context):
-        """power_cap: where the session is pinned (it moves only when PowerMonitor moves it); other
-        policies: their choice."""
-        if self.policy == "power_cap":
-            return self.pinned.get(session, home)
-        return self.choose(home, context)
-
-    def pin(self, session, instance):
-        """power_cap: the session's later calls (and turns) go to `instance`."""
-        for sessions in self.assigned:
-            sessions.discard(session)
-        self.assigned[instance].add(session)
-        self.pinned[session] = instance
-
-    def choose(self, home, context):
-        if self.policy in ("sticky", "adversarial", "power_cap") or self.placement_only:
+    def route(self, session, home, at):
+        """The instance for a session's next turn (at="turn") or its next call within a turn (at="call").
+        home: where it ran last (where its KV is). Stays there unless the policy migrates at this point."""
+        if self.policy == "round_robin" or self.migrate is None or (at == "call" and self.migrate == "turn"):
             return home
-        if self.policy == "tput_opt":
-            return self.best_throughput(home, context)
-        if self.policy == "least_context":
-            return self.least(self.active_context, home)
-        if self.policy == "least_loaded":
-            return self.least(self.active_sessions, home)
-        best = self.least(self.in_flight, home)   # threshold
-        return best if self.in_flight[home] - self.in_flight[best] >= self.move_threshold else home
-
-    # ---- turns and calls in progress ----
-    # A session is active on an instance from the moment one of its turns is routed there until that
-    # turn's last call and tool time are done: while its calls run, wait in vLLM's queue, wait for KV
-    # to arrive, or wait on tools (it keeps its latest context, last prompt + output, as it will decode
-    # again soon). Between turns (user think time) it is not active.
+        context = self.active[home].pop(session, None)   # (between calls: not counted while deciding)
+        instance = self.least(home)
+        if context is not None:
+            self.active[instance][session] = context
+        return instance
 
     def turn_started(self, session, instance, context):
         self.active[instance][session] = context
 
-    def turn_ended(self, session, instance, now=None):
-        context = self.active[instance].pop(session, None)
-        if context is not None:
-            self.turn_ended_at[session] = (time.time() if now is None else now, context)
+    def turn_ended(self, session, instance):
+        self.active[instance].pop(session, None)
+
+    def end_session(self, session, instance):
+        self.active[instance].pop(session, None)   # (if it ended mid-turn: cut, failed or left)
 
     def call_started(self, instance, session, prompt_tokens):
         self.calls[instance] += 1
-        self.active[instance][session] = prompt_tokens   # (keeps the session's place: oldest turn first)
+        self.active[instance][session] = prompt_tokens
 
     def call_progress(self, instance, session, new_tokens):
         self.active[instance][session] += new_tokens
 
-    def call_finished(self, instance, session):
-        self.calls[instance] -= 1   # the session stays in the estimate until its turn ends
-
-    def prefill_done(self, session, uncached_tokens, now=None):
-        """power_cap: a call of the session prefilled this many uncached prompt tokens (kept 10 minutes)."""
-        now = time.time() if now is None else now
-        history = self.prefills[session]
-        history.append((now, uncached_tokens))
-        while history and now - history[0][0] > 600:
-            history.popleft()
-
-    # ---- tput_opt ----
-
-    def best_throughput(self, home, context):
-        """The instance whose plan "the new turn runs here" gives the highest total estimated decode
-        throughput (every session in a turn counts as one sequence with its latest context); plans within TIE of the best are tied, then the one whose instances' throughputs
-        are most even wins, then the one whose target has the least context waiting (calls in progress
-        that do not fit in its KV cache, the new turn included), then staying on `home`, then the
-        lowest index. (The backlog tie-break matters once caches are full: then no plan gains anything,
-        and without it every new session would go to the same instance.)"""
-        plans, waiting = [], []
-        for target in range(len(self.active)):
-            plans.append([decode_throughput(self.profiles[i],
-                                            list(self.active[i].values()) + ([context] if i == target else []))
-                          for i in range(len(self.active))])
-            waiting.append(waiting_context(self.profiles[target], list(self.active[target].values()) + [context]))
-        totals = [sum(plan) for plan in plans]
-        tied = [i for i, total in enumerate(totals) if total >= max(totals) * (1 - TIE)]
-        self.last_plans, self.last_waiting = plans, waiting
-        return min(tied, key=lambda i: (max(plans[i]) - min(plans[i]), waiting[i], i != home, i))
-
-
-def running(profile, contexts):
-    """The sequences (contexts in tokens, oldest first) that fit in the KV cache, first come, first
-    served: the rest wait. Returns (how many run, their context tokens)."""
-    batch = context_sum = 0
-    for c in contexts:
-        if context_sum + c > profile["c_max"]:
-            break
-        batch, context_sum = batch + 1, context_sum + c
-    return batch, context_sum
-
-
-def waiting_context(profile, contexts):
-    """Context tokens of the sequences that wait because they do not fit in the KV cache."""
-    return sum(contexts) - running(profile, contexts)[1]
-
-
-def decode_throughput(profile, contexts):
-    """Estimated decode tokens/s of one instance whose sessions in a turn have these contexts (in
-    tokens, oldest first). Each step makes one token per sequence and takes
-    T(C) = t_min + (t_max - t_min) * C / c_max for C context tokens in the batch (from
-    replay/profile_decode.py). Sequences that do not fit in c_max wait (first come, first served)."""
-    batch, context_sum = running(profile, contexts)
-    if batch == 0:
-        return 0.0
-    step = profile["t_min_s"] + (profile["t_max_s"] - profile["t_min_s"]) * context_sum / profile["c_max"]
-    return batch / step
+    def call_finished(self, instance):
+        self.calls[instance] -= 1   # (the session stays active until its turn ends)
 
 
 def peak_context(trace):
@@ -533,23 +385,32 @@ def timing_metrics(t_send, token_times, usage, received):
     return m
 
 
+class SessionLeft(Exception):
+    """A session left for a virtual location (--virtual-moves): it has no more turns."""
+
+
 class Replayer:
     def __init__(self, http, urls, model, max_model_len, cache_reported, router, on_move, shared_prefix,
-                 out_dir, kv_pool_db):
+                 out_dir, kv_pool_db, locations=None):
         self.http, self.urls, self.model, self.max_model_len = http, urls, model, max_model_len
+        self.locations = locations or [str(urllib.parse.urlparse(u).port) for u in urls]   # per instance
         self.cache_reported = cache_reported   # does this vLLM report cached tokens when streaming?
         self.router, self.on_move, self.shared_prefix = router, on_move, shared_prefix
         self.calls = JsonlLog(f"{out_dir}/calls.jsonl")
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
         self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
-        self.route_every = "turn"          # or "call": route every call within a turn too
         self.background = set()            # migration_end lookups still running
+        self.instance_of = {}              # live session -> the instance it is on
+        self.last_request = {}             # session -> request_id of its last finished call
+        self.leaving = {}                  # session -> the virtual location it was told to leave for
+        self.told = {}                     # session -> asyncio.Event, set when it is told to leave
+        self.pool = None                   # the shared pool (opened at the first virtual move)
         self.live = self.max_live = 0      # sessions running now / at most
         self.warming = set()               # --warm-start: sessions whose first call has not finished yet
 
     def router_load(self):
         """What the router saw when it placed a turn (recorded with the decision), per instance."""
-        return {"calls_in_flight": list(self.router.in_flight), "active_context_tokens": self.router.active_context,
+        return {"calls_in_flight": list(self.router.calls), "active_context_tokens": self.router.active_context,
                 "active_sessions": self.router.active_sessions}
 
     def first_call_over(self, index):
@@ -564,11 +425,8 @@ class Replayer:
         warm = index in self.warming
         self.live += 1
         self.max_live = max(self.max_live, self.live)
-        # where the session's turns run (and its KV is)
-        first = turn_context(trace["turns"][first_turn]) if trace["turns"] else 0
         seen = self.router_load()
-        instance = self.router.start_session(index, peak_context(trace), first)
-        plans, waiting = self.router.last_plans, self.router.last_waiting   # tput_opt: the decision's estimates
+        instance = self.instance_of[index] = self.router.place()
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
                           peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live, **seen,
                           **({"slot": slot, "scheduled_at": round(scheduled_at, 3)} if slot is not None else {}),
@@ -579,26 +437,23 @@ class Replayer:
                 if turn < first_turn:   # (--warm-start: the session's life before the run)
                     continue
                 if turn > first_turn:   # (a session's first turn starts at once)
-                    await asyncio.sleep(t["think_time"])
+                    await self.wait(index, t["think_time"])
+                    await self.leave_if_told(index, instance, {**tags, "turn": turn})
                 if t["max_context"] > self.max_model_len:
                     self.events.write(event="session_clipped", time=time.time(), turn=turn,
                                       needed_context=t["max_context"], max_model_len=self.max_model_len, **tags)
                     return
                 previous = instance
                 if turn > first_turn:
-                    plans, seen = None, self.router_load()
+                    seen = self.router_load()
                     if t["calls"]:   # (a turn without LLM calls has nothing to place)
-                        instance = self.router.next_turn(index, previous, turn_context(t))
-                        plans, waiting = self.router.last_plans, self.router.last_waiting
+                        instance = self.instance_of[index] = self.router.route(index, previous, "turn")
                 moved_from = previous if instance != previous else None
                 if t["calls"]:
                     self.router.turn_started(index, instance, turn_context(t))
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
                                   context_tokens=turn_context(t), **seen,
-                                  **({"tput_plans": [[round(x, 3) for x in plan] for plan in plans],
-                                      "tput_waiting_tokens": waiting}
-                                     if self.router.policy == "tput_opt" and plans else {}),
                                   **({"moved_from": moved_from} if moved_from is not None else {}), **tags)
                 llm_calls, instance = await self.agent(t["calls"], context, rng, instance, moved_from,
                                                        {**tags, "turn": turn, "agent": "main",
@@ -607,35 +462,39 @@ class Replayer:
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
             self.events.write(event="session_end", time=time.time(), **tags)
+        except SessionLeft:   # (virtual_move written)
+            pass
         except asyncio.CancelledError:   # replay time limit reached
             self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
             raise
         finally:
             self.first_call_over(index)
             self.live -= 1
-            self.router.end_session(index, instance)
+            self.router.end_session(index, self.instance_of.pop(index))
+            self.told.pop(index, None)
 
     async def agent(self, calls, context, rng, instance, moved_from, tags):
         """Replay one agent loop on `instance`: LLM call, then its tool time (idle), repeat.
-        moved_from: the instance the session just moved from (its KV is there) or None. With
-        --route-every call, each later call is routed too. Returns the number of LLM calls made and
-        the instance of the last one."""
+        moved_from: the instance the session just moved from (its KV is there) or None. Each later call
+        is a routing point too (see Router.route). Returns the number of LLM calls made and the instance
+        of the last one."""
         for i, call in enumerate(calls):
             if i > 0:
-                moved_from = None
-                if self.route_every == "call" or self.router.policy == "power_cap":
-                    previous = instance
-                    instance = self.router.next_call(tags["session"], previous, call["prompt_tokens"])
-                    moved_from = previous if instance != previous else None
+                await self.leave_if_told(tags["session"], instance, {**tags, "call": i})
+                previous = instance
+                instance = self.instance_of[tags["session"]] = self.router.route(tags["session"], previous, "call")
+                moved_from = previous if instance != previous else None
             moved = moved_from is not None
             warmup = tags["warmup"] and i == 0   # (a warm session's first call: its whole context, uncached)
             record = await self.llm_call(call, context, instance, moved, {**tags, "call": i, "warmup": warmup})
             self.first_call_over(tags["session"])
+            if record["status"] == "ok":
+                self.last_request[tags["session"]] = record["request_id"]
             if moved:   # find out in the background when the KV was ready here; don't delay the session
                 task = asyncio.create_task(self.migration_end(record, moved_from, tags))
                 self.background.add(task)
                 task.add_done_callback(self.background.discard)
-            await asyncio.sleep(call["tool_idle"])
+            await self.wait(tags["session"], call["tool_idle"])
         return len(calls), instance
 
     async def migration_end(self, record, moved_from, tags):
@@ -662,6 +521,49 @@ class Replayer:
             else:   # did not wait: the KV was ready (or not needed) when the call was sent
                 event.update(time=record["start_time"], kv_wait_s=0.0, chunks_waited=0)
         self.events.write(**event)
+
+    async def wait(self, session, seconds):
+        """Idle (think or tool time) for `seconds`, or until the session is told to leave."""
+        try:
+            await asyncio.wait_for(self.told.setdefault(session, asyncio.Event()).wait(), seconds)
+        except TimeoutError:
+            pass
+
+    async def leave_if_told(self, session, instance, tags):
+        """At a routing point: if the session was told to leave for a virtual location (--virtual-moves),
+        send its KV there, write virtual_move, and end the session (SessionLeft)."""
+        to = self.leaving.get(session)
+        if to is None:
+            return
+        now = time.time()
+        event = {"event": "virtual_move", "time": now, "from_instance": instance,
+                 "from_location": self.locations[instance], "to_location": to,
+                 "request_id": self.last_request.get(session), "chunks": None, "chunks_sent": None,
+                 "chunks_already_there": None, "chunks_missing": None, "sent_at": None, "kv_arrived_at": None,
+                 "transfer_s": None}
+        found = None
+        if event["request_id"] is not None:
+            for _ in range(20):   # vLLM records a request's chunks once it has finished: allow it up to 2 s
+                found = await asyncio.to_thread(self.open_pool().request_keys, event["request_id"])
+                if found:
+                    break
+                await asyncio.sleep(0.1)
+        if found:
+            site, keys = found
+            sent_at = time.time()
+            last, sent, already, missing = await asyncio.to_thread(self.pool.send_chunks, keys, to,
+                                                                   f"leave-s{session}", site)
+            event.update(chunks=len(keys), chunks_sent=sent, chunks_already_there=already, chunks_missing=missing,
+                         sent_at=sent_at, kv_arrived_at=last, transfer_s=None if last is None else last - sent_at)
+        self.events.write(**event, **{k: v for k, v in tags.items() if k not in ("agent", "warmup")})
+        raise SessionLeft
+
+    def open_pool(self):
+        if self.pool is None:
+            from kv_pool import KVPool
+            directory, name = os.path.split(self.kv_pool_db)
+            self.pool = KVPool(name.removesuffix(".db"), layout=None, directory=directory)
+        return self.pool
 
     async def llm_call(self, call, context, instance, moved, tags):
         n_out = call["output_tokens"]
@@ -701,369 +603,83 @@ class Replayer:
             record["status"] = "error"
             record["error"] = str(e)[:500]
         finally:
-            self.router.call_finished(instance, tags["session"])
+            self.router.call_finished(instance)
             record.update(timing_metrics(t_send, token_times, usage,   # (chunks, if the server sent no token ids)
                                          len(output_ids) or len(token_times)))
             record["partial"] = record["status"] != "ok"   # output_tokens: what it generated before it stopped
             if self.cache_reported and usage and record["cached_tokens"] is None:   # vLLM omits zero hits
                 record["cached_tokens"], record["cache_hit_rate"] = 0, 0.0
-            if record["prompt_tokens"]:   # (power_cap: the session's prefill rate)
-                self.router.prefill_done(tags["session"], record["prompt_tokens"] - (record["cached_tokens"] or 0))
             self.calls.write(**record)
         context.append_output(output_ids[:n_out], n_out)
         return record
 
 
-# ---- power caps (--power-caps / --power-cap-random) and --policy power_cap ----
+# ---- power caps and virtual moves ----
 
-def power_cap_schedule(num_instances, duration, seed, steps_file=None, base=250.0, flex=(0.0, 200.0),
+def power_cap_schedule(locations, duration, seed, steps_file=None, base=250.0, flex=(0.0, 200.0),
                        step_seconds=(600.0, 900.0)):
-    """Each instance's power cap over the run: a list of (start_s, cap_w) steps (start_s from the run's
-    start). From steps_file (JSON: one list per --url, in order, of [duration_s, cap_w] steps; the last
-    cap holds after them), or random: steps whose duration is drawn uniformly from step_seconds, each
-    with a cap of base + a headroom drawn uniformly from flex (a baseline that is always available plus
-    flexible load that a curtailment can take away), from a random stream of its own per instance
-    (the same caps for every policy). The caps only inform the power_cap policy and the logs."""
+    """Each location's power cap over the run: {location: [(start_s, cap_w), ...]} (start_s from the run's
+    start). From steps_file (JSON: {location: [[duration_s, cap_w], ...]}, the last cap holding after them;
+    locations left out have no cap), or random: for every location, steps whose duration is drawn uniformly
+    from step_seconds, each with a cap of base + a headroom drawn uniformly from flex (a baseline that is
+    always available plus flexible load that a curtailment can take away), from a random stream of its
+    own per location (the same caps for every policy)."""
     if steps_file:
         with open(steps_file) as f:
             given = json.load(f)
-        if len(given) != num_instances or not all(given):
-            raise SystemExit(f"{steps_file}: needs one non-empty list of [duration_s, cap_w] steps per --url "
-                             f"({num_instances})")
-        schedules = []
-        for steps in given:
-            t, schedule = 0.0, []
+        if not isinstance(given, dict) or set(given) - set(locations) or not all(given.values()):
+            raise SystemExit(f"{steps_file}: needs {{location: non-empty list of [duration_s, cap_w] steps}} for "
+                             f"locations with GPUs, out of {locations}")
+        schedules = {}
+        for location, steps in given.items():
+            t, schedules[location] = 0.0, []
             for seconds, cap in steps:
                 if seconds <= 0:
                     raise SystemExit(f"{steps_file}: step durations must be positive")
-                schedule.append((t, float(cap)))
+                schedules[location].append((t, float(cap)))
                 t += float(seconds)
-            schedules.append(schedule)
         return schedules
-    schedules = []
-    for instance in range(num_instances):
-        rng = random.Random(f"{seed}-power-cap-{instance}")
-        t, schedule = 0.0, []
+    schedules = {}
+    for location in locations:
+        rng, t, schedules[location] = random.Random(f"{seed}-power-cap-{location}"), 0.0, []
         while t < duration:
-            schedule.append((round(t, 3), round(base + rng.uniform(*flex), 1)))
+            schedules[location].append((round(t, 3), round(base + rng.uniform(*flex), 1)))
             t += rng.uniform(*step_seconds)
-        schedules.append(schedule)
     return schedules
 
 
-def cap_at(schedule, t):
-    """The cap in force `t` seconds into the run."""
-    cap = schedule[0][1]
-    for start, value in schedule:
-        if start > t:
-            break
-        cap = value
-    return cap
-
-
-def recent_means(path, since):
-    """Mean of each column of a gpu_sampler.py CSV over its samples taken at or after `since`
-    ({column: mean}, None for a column without values); None if there are no samples."""
-    try:
-        with open(path) as f:
-            rows = [r for r in csv.DictReader(f) if r.get("power_w") and float(r["time"]) >= since]
-    except FileNotFoundError:
-        return None
-    if not rows:
-        return None
-    means = {}
-    for column in rows[0]:
-        values = [float(r[column]) for r in rows if r.get(column)]
-        means[column] = statistics.mean(values) if values else None
-    return means
-
-
-def recent_power(path, since):
-    """Mean power (W) of a gpu_sampler.py CSV's samples taken at or after `since`; None if there are none."""
-    means = recent_means(path, since)
-    return means["power_w"] if means else None
-
-
-def interpolate(points, x):
-    """y at x on the line through the (x, y) points, held beyond the first and last."""
-    points = sorted(points)
-    if x <= points[0][0]:
-        return points[0][1]
-    for (x0, y0), (x1, y1) in zip(points, points[1:]):
-        if x <= x1:
-            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-    return points[-1][1]
-
-
-def prefill_joules(profile, tokens):
-    """Joules per uncached prompt token, above decoding, for a prompt of `tokens` uncached tokens: the
-    power profile's measurements, interpolated linearly (and held beyond its shortest and longest)."""
-    return interpolate([(p["prompt_tokens"], p["joules_per_token"]) for p in profile["prefill"]], tokens)
-
-
-def power_model(profile):
-    """What power_cap uses from a power profile (replay/profile_power.py). Its model of an instance's
-    power: idle_w with nothing running; otherwise floor_w (decoding, whatever the batch: on the cards
-    profiled so far, decode power barely depends on it) plus its prefill power, up to peak_w (prefill is
-    compute bound: more prefill at once takes longer, it does not draw more).
-      floor_w  the median decode P50 (the profile's decode_floor_w without decode measurements)
-      prefill  joules per uncached prompt token above floor_w, per prompt length: from each measurement's
-               energy, (energy_j - floor_w x seconds) / tokens (its joules_per_token if it has no energy)
-      peak_w   the highest mean power while prefilling (None: no limit)
-      idle_w, c_max (KV cache size in tokens) as in the profile (None if missing)"""
-    decode = [p["p50_w"] for p in profile.get("decode", [])]
-    floor = statistics.median(decode) if decode else profile.get("decode_floor_w")
-    prefill = []
-    for p in profile["prefill"]:
-        joules = p["joules_per_token"]
-        if floor is not None and "energy_j" in p:
-            joules = (p["energy_j"] - floor * p["seconds"]) / p["tokens"]
-        prefill.append({"prompt_tokens": p["prompt_tokens"], "joules_per_token": max(0.0, joules)})
-    peaks = [p["mean_w"] for p in profile["prefill"] if "mean_w" in p]
-    return {"idle_w": profile.get("idle_w"), "floor_w": floor, "peak_w": max(peaks) if peaks else None,
-            "prefill": prefill, "c_max": profile.get("c_max")}
-
-
-class PowerMonitor:
-    """--policy power_cap: places new sessions and (unless --placement-only) moves sessions off instances
-    over their power caps. Every session runs on the instance it is pinned to, turns and calls alike,
-    until it is moved. Power model: see power_model. Estimates:
-      - a session's prefill power: its uncached prompt tokens per second over the last RATE_WINDOW
-        seconds x the profile's joules per uncached token (at its mean uncached tokens per call);
-      - an instance's power: its mean power over the last `window` seconds (from its gpu_sampler CSV),
-        plus the first prefill of each session placed there that has not finished a call yet (its
-        first turn's context, all uncached, over RATE_WINDOW); at least floor_w if no session is in a
-        turn there (it will start decoding).
-      - an instance's room, in tokens: none if requests wait there (one or more on average over the
-        window) or its KV cache use is at least `target_max_kv` percent; otherwise up to that percent
-        of its KV cache (the profile's c_max; unlimited without it).
-
-    Placement (once `ready()`; before that, and without power readings, round robin): a new session
-    goes to the instance with room for its first turn's context and the most headroom (cap minus
-    estimated power with this session's first prefill added); if none has room, the one with the most
-    headroom. Each placement writes a power_place event.
-
-    Moves (not with --placement-only; nothing before `ready()`). Every `interval` seconds, for each
-    instance (unless it moved sessions less than `cooldown` seconds ago) whose mean power over the last
-    `window` seconds is above its cap:
-      - targets: the other instances under their caps with room (none: nothing moves);
-      - candidates: its sessions in a turn and those whose last turn ended at most `delta` seconds ago,
-        except sessions moved less than `cooldown` seconds ago;
-      - prefill plan: candidates whose prefill power is at least `min_move_w`, in the order of `rank`:
-        "prefill" (most prefill power first), "context" (smallest context first) or "binned" (contexts
-        binned at `bins` tokens: smallest bin first, then most prefill power first), until their prefill
-        power covers the excess (counted up to peak_w - floor_w: no more prefill can be taken away than
-        the instance can draw), or `max_moves` sessions (None: no limit);
-      - if that is not enough and the cap is below floor_w (nothing can run there), emptying plan: every
-        candidate, provided every session in a turn there is one; it brings the instance to idle_w,
-        which meets any cap above that;
-      - each moved session goes to the next target, round robin, with room left for its context (its
-        context then counts against that room); a prefill plan skips a session that fits nowhere, an
-        emptying plan needs them all to fit;
-      - if the plan covers the excess, its sessions move; if not, nothing moves.
-    Every check of an instance over its cap writes a power_offload event: its power, cap, excess,
-    targets and their room, the plan (kind, sessions with their target and prefill power, the estimate),
-    and the outcome: "moved", "no_target" or "not_enough". A moved session's next call goes to its new
-    instance (a move, with migration_end, as for any policy)."""
-    RATE_WINDOW = 60.0
-
-    def __init__(self, router, schedules, start, power_csvs, profiles, events, rank="binned",
-                 bins=(32_000, 64_000, 128_000), delta=60.0, cooldown=60.0, window=30.0, interval=5.0,
-                 min_move_w=0.5, max_moves=None, target_max_kv=90.0, ready=lambda: True):
-        self.router, self.schedules, self.start, self.power_csvs = router, schedules, start, power_csvs
-        self.models, self.events = [power_model(p) for p in profiles], events
-        self.rank, self.bins = rank, sorted(bins)
-        self.delta, self.cooldown, self.window, self.interval = delta, cooldown, window, interval
-        self.min_move_w, self.max_moves, self.target_max_kv, self.ready = min_move_w, max_moves, target_max_kv, ready
-        self.quiet_until = [0.0] * len(power_csvs)   # per instance: not checked again before
-        self.moved_at = {}                           # session -> when it was last moved
-        self.placed = {}                             # session -> (time, context of its first turn)
-        self.turn = 0                                # round robin over target instances
-        router.placer = self.place
-
-    # ---- estimates ----
-
-    def readings(self, now):
-        """Per instance: its CSV means over the window (None without samples), and its cap now."""
-        return ([recent_means(path, now - self.window) for path in self.power_csvs],
-                [cap_at(schedule, now - self.start) for schedule in self.schedules])
-
-    def prefill_watts(self, instance, tokens):
-        """Power of prefilling these uncached token counts (one per call) over RATE_WINDOW seconds."""
-        if not tokens or sum(tokens) <= 0:
-            return 0.0
-        return sum(tokens) / self.RATE_WINDOW * prefill_joules(self.models[instance], statistics.mean(tokens))
-
-    def session_watts(self, instance, session, now):
-        return self.prefill_watts(instance, [n for t, n in self.router.prefills.get(session, ())
-                                             if now - t <= self.RATE_WINDOW])
-
-    def running(self, instance):
-        """Its sessions in a turn."""
-        return [s for s in self.router.active[instance] if self.router.pinned.get(s) == instance]
-
-    def estimate(self, instance, means, now):
-        """Estimated power of the instance (W): see the class docstring."""
-        model = self.models[instance]
-        power = means["power_w"]
-        for session, (placed_at, context) in self.placed.items():
-            if self.router.pinned.get(session) == instance and now - placed_at <= self.RATE_WINDOW \
-                    and not self.router.prefills.get(session):
-                power += self.prefill_watts(instance, [context])
-        if not self.running(instance) and model["floor_w"] is not None:
-            power = max(power, model["floor_w"])   # (it will start decoding)
-        return power
-
-    def room(self, target, means):
-        """Tokens the target can still take (0: none): see the class docstring."""
-        kv, waiting = means.get("kv_cache_usage_pct"), means.get("requests_waiting")
-        if waiting is not None and waiting >= 1 or kv is not None and kv >= self.target_max_kv:
-            return 0.0
-        c_max = self.models[target]["c_max"]
-        return math.inf if kv is None or not c_max else (self.target_max_kv - kv) / 100 * c_max
-
-    # ---- placement ----
-
-    def place(self, session, context, now=None):
-        """Instance for a new session, or None for round robin (before ready(), or a missing reading)."""
-        now = time.time() if now is None else now
-        means, caps = self.readings(now)
-        if not self.ready() or any(m is None for m in means):
-            return None
-        options = []
-        for i, m in enumerate(means):
-            power = self.estimate(i, m, now) + self.prefill_watts(i, [context])
-            options.append({"instance": i, "estimate_w": round(power, 1), "cap_w": caps[i],
-                            "headroom_w": round(caps[i] - power, 1), "fits": self.room(i, m) >= context})
-        best = max(options, key=lambda o: (o["fits"], o["headroom_w"], -o["instance"]))["instance"]
-        self.placed = {s: p for s, p in self.placed.items() if now - p[0] <= self.RATE_WINDOW}
-        self.placed[session] = (now, context)
-        self.events.write(event="power_place", time=now, session=session, context_tokens=context,
-                          instance=best, options=options)
-        return best
-
-    # ---- moves ----
-
-    def candidates(self, instance, now):
-        """{session: context tokens} of the instance's active sessions and recently ended turns."""
-        here = {s: c for s, c in self.router.active[instance].items() if self.router.pinned.get(s) == instance}
-        for session, (ended, context) in self.router.turn_ended_at.items():
-            if session not in here and now - ended <= self.delta and self.router.pinned.get(session) == instance \
-                    and not any(session in a for a in self.router.active):
-                here[session] = context
-        return here
-
-    def order(self, sessions, watts):
-        if self.rank == "prefill":
-            key = lambda s: (-watts[s], s)
-        elif self.rank == "context":
-            key = lambda s: (sessions[s], s)
-        else:
-            key = lambda s: (bisect.bisect_right(self.bins, sessions[s]), -watts[s], s)
-        return sorted(sessions, key=key)
-
-    def fit(self, context, room, turn):
-        """The next target, round robin from `turn`, with room for `context` tokens: (target, next turn),
-        or None."""
-        targets = list(room)
-        for k in range(len(targets)):
-            to = targets[(turn + k) % len(targets)]
-            if room[to] >= context:
-                return to, turn + k + 1
-        return None
-
-    def plan(self, instance, sessions, power, cap, room, now):
-        """(kind, moves, estimated W saved, round robin turn after it); see the class docstring."""
-        model = self.models[instance]
-        watts = {s: self.session_watts(instance, s, now) for s in sessions}
-        most = math.inf if model["peak_w"] is None or model["floor_w"] is None else model["peak_w"] - model["floor_w"]
-        excess, left, turn, moves, saved = power - cap, dict(room), self.turn, [], 0.0
-        for session in self.order(sessions, watts):
-            if saved >= excess or (self.max_moves is not None and len(moves) >= self.max_moves):
-                break
-            fit = self.fit(sessions[session], left, turn) if watts[session] >= self.min_move_w else None
-            if fit is None:
-                continue
-            (to, turn), left[fit[0]] = fit, left[fit[0]] - sessions[session]
-            moves.append({"session": session, "to": to, "context_tokens": sessions[session],
-                          "prefill_w": round(watts[session], 1)})
-            saved = min(most, saved + watts[session])
-        if saved >= excess or model["floor_w"] is None or model["idle_w"] is None or cap >= model["floor_w"]:
-            return "prefill", moves, saved, turn
-        everyone = self.order(sessions, watts)       # emptying plan
-        if not set(self.running(instance)) <= set(sessions) or \
-                (self.max_moves is not None and len(everyone) > self.max_moves):
-            return "prefill", moves, saved, turn
-        left, turn, empty = dict(room), self.turn, []
-        for session in everyone:
-            fit = self.fit(sessions[session], left, turn)
-            if fit is None:
-                return "prefill", moves, saved, self.turn
-            (to, turn), left[fit[0]] = fit, left[fit[0]] - sessions[session]
-            empty.append({"session": session, "to": to, "context_tokens": sessions[session],
-                          "prefill_w": round(watts[session], 1)})
-        return "empty", empty, power - model["idle_w"], turn
-
-    def check(self, now):
-        if not self.ready():
-            return
-        means, caps = self.readings(now)
-        for instance in range(len(means)):
-            if now < self.quiet_until[instance] or means[instance] is None or means[instance]["power_w"] <= caps[instance]:
-                continue
-            power = means[instance]["power_w"]
-            room = {j: self.room(j, means[j]) for j in range(len(means)) if j != instance and means[j] is not None
-                    and means[j]["power_w"] < caps[j]}
-            room = {j: r for j, r in room.items() if r > 0}
-            kind, plan, saved, turn = "prefill", [], 0.0, self.turn
-            if room:
-                sessions = self.candidates(instance, now)
-                sessions = {s: c for s, c in sessions.items() if now - self.moved_at.get(s, -math.inf) >= self.cooldown}
-                kind, plan, saved, turn = self.plan(instance, sessions, power, caps[instance], room, now)
-            outcome = "no_target" if not room else "moved" if plan and saved >= power - caps[instance] else "not_enough"
-            if outcome == "moved":
-                for move in plan:
-                    self.router.pin(move["session"], move["to"])
-                    self.moved_at[move["session"]] = now
-                self.quiet_until[instance] = now + self.cooldown
-                self.turn = turn
-            self.events.write(event="power_offload", time=now, instance=instance, power_w=round(power, 1),
-                              cap_w=caps[instance], excess_w=round(power - caps[instance], 1), targets=list(room),
-                              target_room_tokens={j: (None if r == math.inf else round(r)) for j, r in room.items()},
-                              outcome=outcome, plan_kind=kind, plan=plan, planned_w=round(saved, 1),
-                              moves=plan if outcome == "moved" else [])
-
-    async def run(self):
-        while True:
-            await asyncio.sleep(self.interval)
-            self.check(time.time())
-
-
 async def log_power_caps(events, schedules, start, duration):
-    """Write a power_cap event (instance, cap_w) when each step of each instance's cap begins."""
-    steps = sorted((t, i, cap) for i, schedule in enumerate(schedules) for t, cap in schedule if t < duration)
-    for t, instance, cap in steps:
+    """Write a power_cap event (location, cap_w) when each step of each location's cap begins."""
+    steps = sorted((t, location, cap) for location, schedule in schedules.items() for t, cap in schedule if t < duration)
+    for t, location, cap in steps:
         await asyncio.sleep(max(0.0, start + t - time.time()))
-        events.write(event="power_cap", time=time.time(), instance=instance, cap_w=cap)
+        events.write(event="power_cap", time=time.time(), location=location, cap_w=cap)
 
 
-def load_power_profile(path):
+def read_virtual_moves(path, topo):
+    """--virtual-moves FILE: [{"at", "from", "to", "sessions"}], checked against the topology."""
     with open(path) as f:
-        profile = json.load(f)
-    if not profile.get("prefill"):
-        raise SystemExit(f"{path} has no prefill measurements (make it with replay/profile_power.py)")
-    return profile
+        orders = json.load(f)
+    physical, virtual = {g["location"] for g in topology.instances(topo)}, set(topology.virtual_locations(topo))
+    for order in orders:
+        if set(order) != {"at", "from", "to", "sessions"} or order["from"] not in physical \
+                or order["to"] not in virtual or order["sessions"] < 1 or order["at"] < 0:
+            raise SystemExit(f"{path}: each order is {{\"at\": s, \"from\": a location with GPUs {sorted(physical)}, "
+                             f"\"to\": a virtual location {sorted(virtual)}, \"sessions\": N >= 1}}; got {order}")
+    return sorted(orders, key=lambda o: o["at"])
 
 
-def load_profile(path, model):
-    with open(path) as f:
-        profile = json.load(f)
-    missing = {"c_max", "t_min_s", "t_max_s"} - profile.keys()
-    if missing:
-        raise SystemExit(f"{path} is not a decode profile (missing {sorted(missing)}); make one with replay/profile_decode.py")
-    if profile.get("model") != model:
-        print(f"WARNING: {path} was profiled with model {profile.get('model')!r}, the instances serve {model!r}")
-    return profile
+async def order_virtual_moves(replayer, orders, start):
+    """At each order's time, tell its sessions to leave (see "Virtual moves" in the module docstring)."""
+    for order in orders:
+        await asyncio.sleep(max(0.0, start + order["at"] - time.time()))
+        here = sorted(s for s, i in replayer.instance_of.items()
+                      if replayer.locations[i] == order["from"] and s not in replayer.leaving)
+        chosen = here[:order["sessions"]]
+        for session in chosen:
+            replayer.leaving[session] = order["to"]
+            replayer.told.setdefault(session, asyncio.Event()).set()   # (wakes it if it is idle)
+        replayer.events.write(event="virtual_order", time=time.time(), **order, chosen=chosen)
 
 
 def read_wait(db_path, request_id):
@@ -1139,50 +755,33 @@ async def main(args):
                 shared_prefix = await tokenize(http, args.url[0], model, f.read())
             print(f"shared system prompt: {len(shared_prefix)} tokens")
 
-        peaks = [peak_context(t) * args.token_scale for t in traces]   # of the sessions that can be sampled
-        if args.state_threshold is None:
-            args.state_threshold = int(statistics.median(peaks))
-        if args.policy == "adversarial":
-            large = sum(p >= args.state_threshold for p in peaks)
-            print(f"adversarial: sessions peaking at {args.state_threshold} tokens or more ({large} of {len(peaks)} "
-                  f"in the trace) run on {args.url[0]}, the others on {args.url[1]}")
-
-        profiles = None
-        if args.policy == "tput_opt":
-            profiles = [load_profile(path, model) for path in args.decode_profile]
-            profiles = profiles * len(args.url) if len(profiles) == 1 else profiles
-            for url, prof in zip(args.url, profiles):
-                print(f"tput_opt: {url}: step {prof['t_min_s'] * 1000:.1f} ms + "
-                      f"{(prof['t_max_s'] - prof['t_min_s']) * 1000:.1f} ms x context / {prof['c_max']} tokens")
-
+        instances = topology.instances(args.topo) if args.topo else \
+            [{"location": str(urllib.parse.urlparse(u).port), "url": u} for u in args.url]
+        locations = [i["location"] for i in instances]
         caps = None
         if args.power_caps or args.power_cap_random:
-            caps = power_cap_schedule(len(args.url), args.duration, args.seed, args.power_caps, args.power_cap_base,
-                                      tuple(args.power_cap_flex), tuple(args.power_cap_step_seconds))
-        power_profiles = None
-        if args.policy == "power_cap":
-            power_profiles = [load_power_profile(path) for path in args.power_profile]
-            power_profiles = power_profiles * len(args.url) if len(power_profiles) == 1 else power_profiles
-        power_csvs = args.power_csv or [os.path.join(args.out_dir, f"gpu_{urllib.parse.urlparse(u).port}.csv")
-                                        for u in args.url]
+            caps = power_cap_schedule(sorted(set(locations)), args.duration, args.seed, args.power_caps,
+                                      args.power_cap_base, tuple(args.power_cap_flex), tuple(args.power_cap_step_seconds))
 
         if args.token_salt is None:   # a new one per run: no two runs send the same tokens (see --token-salt)
             args.token_salt = uuid.uuid4().hex[:12]
         start = time.time()
         with open(f"{args.out_dir}/config.json", "w") as f:
-            json.dump({**vars(args), "model": model, "decode_profiles": profiles, "power_cap_schedules": caps,
-                       "power_profiles": power_profiles, "power_csvs": power_csvs, "max_model_len": max_model_len,
-                       "cached_tokens_reported": cache_reported, "system_prompt_tokens": len(shared_prefix),
-                       "sessions_available": len(traces), "start_time": start}, f, indent=2)
+            json.dump({**{k: v for k, v in vars(args).items() if k not in ("topo", "orders")}, "model": model, "instances": instances,
+                       "topology_config": args.topo, "virtual_moves_orders": args.orders, "power_cap_schedules": caps,
+                       "max_model_len": max_model_len, "cached_tokens_reported": cache_reported,
+                       "system_prompt_tokens": len(shared_prefix), "sessions_available": len(traces),
+                       "start_time": start}, f, indent=2)
 
-        router = Router(len(args.url), args.policy, args.move_threshold, args.state_threshold, profiles,
-                        args.placement_only)
+        router = Router(len(args.url), args.policy, args.migrate)
         kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
-        if len(args.url) > 1 and kv_pool_db is None:
+        if len(args.url) > 1 and kv_pool_db is None and args.migrate:
             print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
+        if args.orders and kv_pool_db is None:
+            raise SystemExit(f"--virtual-moves sends sessions' KV through the shared pool, but there is none at "
+                             f"{args.kv_pool_db} (launch the instances with KV_POOL_BYTES set)")
         replayer = Replayer(http, args.url, model, max_model_len, cache_reported, router, args.on_move,
-                            shared_prefix, args.out_dir, kv_pool_db)
-        replayer.route_every = args.route_every
+                            shared_prefix, args.out_dir, kv_pool_db, locations)
         rng = random.Random(args.seed)
         if listed:   # --sessions: exactly these, in this order, from their start turns; never any other
             order, first_turns = sessions_from_list(listed, all_traces, traces, max_model_len, args.token_scale)
@@ -1208,14 +807,8 @@ async def main(args):
         background = []   # (cancelled when the run ends)
         if caps is not None:
             background.append(asyncio.create_task(log_power_caps(replayer.events, caps, start, args.duration)))
-        if args.policy == "power_cap":
-            monitor = PowerMonitor(router, caps, start, power_csvs, power_profiles, replayer.events,
-                                   args.power_rank, args.power_bins, args.power_delta, args.power_cooldown,
-                                   args.power_window, args.power_check_interval, args.power_min_move_w,
-                                   args.power_max_moves, args.power_target_max_kv,
-                                   ready=lambda: not replayer.warming)
-            if not args.placement_only:   # (placement only: it places new sessions, and never moves one)
-                background.append(asyncio.create_task(monitor.run()))
+        if args.orders:
+            background.append(asyncio.create_task(order_virtual_moves(replayer, args.orders, start)))
         tasks, exhausted = [], False
         try:
             async with asyncio.timeout(args.duration):
@@ -1254,8 +847,10 @@ async def main(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--url", required=True, action="append",
-                   help="vLLM base URL, e.g. http://127.0.0.1:8100; repeat for several instances")
+    p.add_argument("--topology", help="topology file (replay/topology.py): the instances are its GPUs, grouped by "
+                                      "location; not with --url")
+    p.add_argument("--url", action="append", default=[],
+                   help="vLLM base URL, e.g. http://127.0.0.1:8100; repeat for several instances (each its own location)")
     p.add_argument("--trace", required=True, help="traces.jsonl from traces/prepare_trace.py")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mean-interarrival", type=float, required=True,
@@ -1285,63 +880,25 @@ if __name__ == "__main__":
                         "fits in this many tokens, e.g. the server's max model len")
     p.add_argument("--system-prompt", help="text file whose tokens start every agent's context "
                                            "(e.g. from traces/fetch_openhands_prompt.py)")
-    p.add_argument("--policy", choices=["sticky", "least_loaded", "least_context", "threshold", "adversarial", "tput_opt",
-                                        "power_cap"],
-                   default="sticky")
-    p.add_argument("--route-every", choices=["turn", "call"], default="turn",
-                   help="routing points: the start of every turn (default), or every LLM call (a session may "
-                        "move between any two calls of a turn)")
-    p.add_argument("--placement-only", action="store_true",
-                   help="the policy only places each session's first turn; its later turns stay on that instance "
-                        "(no moves). For least_loaded, least_context, threshold, tput_opt and power_cap (which then only "
-                        "places new sessions by power headroom)")
-    p.add_argument("--move-threshold", type=int, default=2,
-                   help="threshold policy: move when another instance has this many fewer calls in progress")
-    p.add_argument("--state-threshold", type=int, default=None,
-                   help="adversarial policy: sessions whose peak context is at least this many tokens (after "
-                        "--token-scale) run on the first --url, the others on the second (default: the median "
-                        "peak context of the sessions that can be sampled)")
-    p.add_argument("--decode-profile", action="append", default=[],
-                   help="tput_opt policy: decode profile (JSON from replay/profile_decode.py); give it once for "
-                        "all instances, or once per --url, in the same order")
-    g = p.add_argument_group("power caps (logged with any policy; --policy power_cap acts on them)")
-    g.add_argument("--power-caps", help="JSON file: one list per --url of [duration_s, cap_w] steps (the last cap "
-                                        "holds after them)")
+    p.add_argument("--policy", choices=["round_robin", "least_loaded"], default="round_robin",
+                   help="places each new session (see Routing above; default round_robin)")
+    p.add_argument("--migrate", choices=["turn", "call"],
+                   help="let the policy move sessions: at the start of every turn, or also between calls within a "
+                        "turn (default: never; only least_loaded migrates)")
+    p.add_argument("--virtual-moves", metavar="FILE",
+                   help="JSON list of orders [{\"at\": s, \"from\": location, \"to\": virtual location, \"sessions\": N}] "
+                        "(see Virtual moves above; needs --topology and a shared pool)")
+    g = p.add_argument_group("power caps, per location (logged; see replay/cap_compliance.py)")
+    g.add_argument("--power-caps", help="JSON file: {location: [[duration_s, cap_w], ...]} (the last cap holds after "
+                                        "them; without --topology, a location is an instance's port)")
     g.add_argument("--power-cap-random", action="store_true",
-                   help="random caps instead: per instance, steps of --power-cap-step-seconds, each with a cap of "
+                   help="random caps instead: per location, steps of --power-cap-step-seconds, each with a cap of "
                         "--power-cap-base + a headroom drawn from --power-cap-flex (seeded by --seed)")
     g.add_argument("--power-cap-base", type=float, default=250.0, help="W always available (default 250)")
     g.add_argument("--power-cap-flex", type=float, nargs=2, default=[0.0, 200.0], metavar=("MIN", "MAX"),
                    help="flexible headroom above the base, W (default 0 200)")
     g.add_argument("--power-cap-step-seconds", type=float, nargs=2, default=[600.0, 900.0], metavar=("MIN", "MAX"),
                    help="duration of each cap step, s (default 600 900)")
-    g.add_argument("--power-profile", action="append", default=[],
-                   help="power_cap: power profile from replay/profile_power.py, once (all instances) or once per --url")
-    g.add_argument("--power-csv", action="append", default=[],
-                   help="power_cap: each instance's gpu_sampler CSV, once per --url "
-                        "(default: OUT_DIR/gpu_<PORT>.csv, as run_experiment.sh writes them)")
-    g.add_argument("--power-rank", choices=["prefill", "context", "binned"], default="binned",
-                   help="power_cap: order of offloading: most prefill power, smallest context, or smallest context "
-                        "bin then most prefill power (default binned)")
-    g.add_argument("--power-bins", type=lambda v: [int(x) for x in v.split(",")], default=[32_000, 64_000, 128_000],
-                   help="power_cap: context bin edges in tokens (default 32000,64000,128000)")
-    g.add_argument("--power-delta", type=float, default=60.0,
-                   help="power_cap: sessions whose last turn ended this recently (s) count as active (default 60)")
-    g.add_argument("--power-cooldown", type=float, default=60.0,
-                   help="power_cap: after offloading, an instance is not checked, and a moved session not moved, "
-                        "again for this long (s, default 60)")
-    g.add_argument("--power-window", type=float, default=30.0, help="power_cap: power averaged over this long (s, default 30)")
-    g.add_argument("--power-min-move-w", type=float, default=0.5,
-                   help="power_cap: a session whose estimated prefill power is below this (W) is not moved, but "
-                        "to empty an instance (default 0.5)")
-    g.add_argument("--power-max-moves", type=int, default=None,
-                   help="power_cap: at most this many sessions moved per decision (default: no limit; a cap below "
-                        "the decode floor can only be met by emptying the instance)")
-    g.add_argument("--power-target-max-kv", type=float, default=90.0,
-                   help="power_cap: never move onto an instance with requests waiting, or past this KV cache use "
-                        "(%%: its mean over --power-window plus the contexts moved there, out of the profile's c_max; "
-                        "default 90)")
-    g.add_argument("--power-check-interval", type=float, default=5.0, help="power_cap: seconds between checks (default 5)")
     p.add_argument("--on-move", choices=["wait", "recompute"], default="wait",
                    help="when a session moves: load its KV from the shared pool, or recompute it")
     p.add_argument("--kv-pool-db", default=f"/dev/shm/{os.environ.get('KV_POOL_NAME', 'kvpool')}.db",
@@ -1354,20 +911,19 @@ if __name__ == "__main__":
         p.error("--warm-start needs --slots (it warm-starts the first N sessions)")
     if args.sessions and (args.slots is not None or args.warm_start):
         p.error("--sessions sets the sessions and their start turns: not with --slots or --warm-start")
-    if args.policy == "adversarial" and len(args.url) != 2:
-        p.error("--policy adversarial needs exactly 2 instances (--url twice)")
-    if args.policy == "tput_opt" and len(args.decode_profile) not in (1, len(args.url)):
-        p.error("--policy tput_opt needs --decode-profile once (all instances) or once per --url")
+    if bool(args.topology) == bool(args.url):
+        p.error("give --topology FILE or --url (once or more), not both")
+    args.topo = topology.load(args.topology) if args.topology else None
+    if args.topo:
+        args.url = [g["url"] for g in topology.instances(args.topo)]
     if args.power_caps and args.power_cap_random:
         p.error("give --power-caps or --power-cap-random, not both")
-    if args.policy == "power_cap":
-        if not (args.power_caps or args.power_cap_random):
-            p.error("--policy power_cap needs --power-caps FILE or --power-cap-random")
-        if len(args.power_profile) not in (1, len(args.url)):
-            p.error("--policy power_cap needs --power-profile once (all instances) or once per --url")
-    if args.power_csv and len(args.power_csv) != len(args.url):
-        p.error("--power-csv: once per --url")
-    if len(args.url) == 1 and args.policy != "sticky":
-        p.error(f"one instance (--url once): only --policy sticky (with nowhere else to go, {args.policy} could "
+    if args.migrate and args.policy == "round_robin":
+        p.error("round_robin never migrates: --migrate needs --policy least_loaded")
+    if args.virtual_moves and not (args.topo and topology.virtual_locations(args.topo)):
+        p.error("--virtual-moves needs a --topology with a virtual location (one without GPUs)")
+    args.orders = read_virtual_moves(args.virtual_moves, args.topo) if args.virtual_moves else []
+    if len(args.url) == 1 and args.policy != "round_robin":
+        p.error(f"one instance: only --policy round_robin (with nowhere else to go, {args.policy} could "
                 f"only make the same choice)")
     asyncio.run(main(args))

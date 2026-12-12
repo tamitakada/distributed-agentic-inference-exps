@@ -1,0 +1,9 @@
+{"transfer_mode": "on_demand",
+ "locations": {
+    "A": {"gpus": [{"id": "MIG-aaaa", "port": 8100}, {"id": "MIG-bbbb", "port": 8101}],
+          "link": {"type": "physical"}},
+    "B": {"gpus": []},
+    "C": {"gpus": [{"id": "MIG-cccc", "port": 8102}]}},
+ "wan": {"bandwidth": 1.25e9, "latency": 0.03},
+ "wan_overrides": {"A->C": {"bandwidth": 6e8, "latency": 0.08},
+                   "A->B": {"bandwidth": 1.25e9, "latency": 0.03, "mode": "continuous"}}}

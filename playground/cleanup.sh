@@ -30,6 +30,7 @@ PATTERNS=(
     "python3? .*trace_collector\.py"
     "python3? .*replay\.py"
     "bash .*launch_vllm\.sh"
+    "bash .*launch_cluster\.sh"
     "bash .*run_experiment\.sh"
 )
 

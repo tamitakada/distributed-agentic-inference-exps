@@ -1,11 +1,12 @@
 # SWE-chat trace replay on vLLM
 
-Run every command from this folder (the project root).
+Run every command from this folder (the project root). For a one-page list of every setting, config file and argument, see REFERENCE.md.
 
 ```
 launch_vllm.sh        start one vLLM instance on one GPU or MIG slice (via Apptainer), wait until ready
-run_experiment.sh     run one replay client across one or more instances, with a GPU sampler per instance,
-                      idle-power baselines before and after, and a copy of the KV pool's records
+launch_cluster.sh     start every GPU of a topology file (locations, links, virtual locations), sharing one pool
+run_experiment.sh     run one replay client across one or more instances (or a topology), with a GPU sampler
+                      per instance, idle-power baselines before and after, and a copy of the KV pool's records
 cleanup.sh            stop every experiment process on this node, clear leftover shared memory, check that
                       the devices you launched on are free again
 plot_results.py       decode throughput over time, call/turn latency CDFs, live sessions (needs matplotlib)
@@ -14,10 +15,15 @@ replay/
   sample_sessions.py  a random session list for replay.py --sessions (n sessions that can run as listed)
   trace_collector.py  receives vLLM's per-request traces (VLLM_TRACE=1): time queued and prefill time per call
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
-  profile_decode.py   offline decode-speed profile of an instance, for --policy tput_opt
-  profile_power.py    offline power profile of an instance (idle, decode, prefill energy), for --policy power_cap
+  topology.py         topology files: validation, sites, the link of every direction (used by the scripts)
+  cap_compliance.py   per-location power-cap compliance of a run (aggregate mean power per window)
+  calibrate.py        measures this node's real copy paths (GPU <-> host, host <-> pool, disk, GPU <-> GPU)
 examples/
-  caps_200_400.json   power caps for two instances: 200/400 W for 10 minutes, then swapped (--power-caps)
+  topology.json       two GPUs at A, one at C, virtual B; A -> B continuous
+  virtual_moves.json  orders for --virtual-moves
+  caps_per_location.json  power caps per location of examples/topology.json (--power-caps)
+  caps_200_400.json   power caps for two instances without a topology (locations = ports 8100, 8101):
+                      200/400 W for 10 minutes, then swapped
 traces/
   prepare_trace.py    SWE-chat parquet -> traces.jsonl (token counts, tool idle, think times)
   fetch_openhands_prompt.py   OpenHands' system prompt (release 1.6.0), for --system-prompt
@@ -26,20 +32,19 @@ kvshare/              loaded by vLLM (launch_vllm.sh puts this folder on its Pyt
   shared_pool_tier.py vLLM secondary tier storing/loading KV chunks in that pool
 tests/
   test_kv_pool_unit.py     unit tests (no GPU): pool, per-site capacity, emulated network, tier, stress
-  test_replay_routing.py   routing tests (no GPU, mock servers)
-  test_tput_opt.py         tput_opt's estimate and decision rule (no GPU)
+  test_replay_routing.py   routing, --topology and --virtual-moves tests (no GPU, mock servers)
+  test_topology.py         topology.py, cap_compliance.py, launch_cluster.sh/run_experiment.sh --topology,
+                           calibrate.py (no GPU)
   test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
   test_sessions.py         session lists: --sessions parsing and checks, sample_sessions.py (no GPU)
   test_tracing.py          VLLM_TRACE: trace_collector.py and launch_vllm.sh's tracing flags (no GPU)
-  test_profile_decode.py   profile_decode.py against a mock server with a known step time (no GPU)
-  test_power_cap.py        power cap schedules and the power_cap policy's decisions (no GPU)
-  test_profile_power.py    profile_power.py against a mock server with a known power law (no GPU)
   test_kv_pool.sh          end-to-end, one instance (step 1)      + check_kv_pool.py (shared helpers)
   test_kv_share.sh/.py     end-to-end, two instances sharing a pool (step 2)
   test_kv_network.sh/.py   end-to-end, emulated network (step 3)
   test_kv_capacity.sh/.py  end-to-end, each instance's own room in the pool (static split)
   test_kv_unlimited.sh/.py end-to-end, the unlimited index-only pool (KV_POOL_BYTES=unlimited)
   test_kv_disk.sh/.py      end-to-end, emulated disks (KV_DISK=1)
+  test_kv_topology.sh/.py  end-to-end, a topology with a virtual location (launch_cluster.sh)
   run_tests.sbatch         all of the above as one Slurm batch job: sbatch tests/run_tests.sbatch
 data/                 inputs: SWE-chat parquet files, traces.jsonl, openhands_system_prompt.txt
 logs/                 created by launch_vllm.sh: vLLM logs, PID and device files
@@ -75,8 +80,13 @@ apptainer exec "$SIF" python3 traces/fetch_openhands_prompt.py --out data/openha
 wait
 #    ... or one client routing sessions across both (start them with a shared KV pool, see below)
 ./run_experiment.sh results/shared <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
-    --mean-interarrival 30 --duration 3600 --policy threshold --on-move wait \
+    --mean-interarrival 30 --duration 3600 --policy least_loaded --migrate turn --on-move wait \
     --system-prompt data/openhands_system_prompt.txt
+#    ... or a topology: locations, links and virtual locations in one file (see "Topologies")
+KV_POOL_BYTES=$((64 * 2**30)) KV_CPU_BYTES=$((64 * 2**30)) ./launch_cluster.sh examples/topology.json
+./run_experiment.sh results/topo --topology examples/topology.json -- --trace data/traces.jsonl \
+    --mean-interarrival 30 --duration 3600 --policy least_loaded --virtual-moves examples/virtual_moves.json \
+    --power-caps examples/caps_per_location.json
 
 # 5. Stop everything (servers, engine processes, samplers, clients) before the next launch
 ./cleanup.sh
@@ -98,11 +108,16 @@ wait
   saw per instance just before placing the turn), `migration_end` (one per moved call, see Routing),
   `turn_end` (`turn`, `instance`, `llm_calls`, `duration_s`; written once the turn's last call
   and its tool time are done), then one of `session_end`, `session_clipped`
-  (`turn` and the context it needed vs. `max_model_len`) or `session_cut` (stopped by the time limit).
-  Per run: `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
+  (`turn` and the context it needed vs. `max_model_len`), `session_cut` (stopped by the time limit) or
+  `virtual_move` (it left for a virtual location, see "Topologies").
+  Per run: `power_cap` (`location`, `cap_w`), `virtual_order` (an order of `--virtual-moves` and the sessions
+  it `chose`), `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
   `duration` or `all_sessions_finished`; `sessions_started`, `sessions_available`, `sessions_exhausted`,
   `sessions_cut`, `sessions_failed`).
-- `config.json`: arguments, model, `max_model_len`, number of sessions available.
+- `config.json`: arguments, model, `max_model_len`, number of sessions available, `instances` (per instance:
+  its URL and location; with a topology also its GPU and site), `topology_config`, `power_cap_schedules`.
+- `topology.json` (with `--topology`) and `nvidia_smi_L.txt` (which MIG slices share a card), from
+  `run_experiment.sh`.
 - `gpu_<PORT>.csv`, one per instance: one row per second.
   - From the GPU: `power_w`, `energy_j` (cumulative), `gpu_util_pct`, `sm_clock_mhz`, `temp_c`. For a MIG slice
     these describe the whole card (assumes the other slice is idle), and `gpu_util_pct` is usually empty.
@@ -113,7 +128,7 @@ wait
   when streaming. If false, `cached_tokens` in `calls.jsonl` is empty; use the prefix-cache counters instead.
 
 - `kv_pool.db`: a copy of the shared KV pool's index at the end of the run (holdings, transfers, waits, loads,
-  evictions), if a pool was used.
+  evictions; with virtual locations also `virtual_holdings` and `requests`), if a pool was used.
 - `vllm_<PORT>.log`: a copy of each instance's vLLM log, from its launch to the end of the run.
 
 All timestamps are Unix wall-clock seconds, so the files can be joined.
@@ -228,96 +243,36 @@ its own token IDs (`--token-salt`), so nothing cached by an earlier run is ever 
 `gpu_<PORT>.csv` (preemptions, prefix-cache queries and hits) keep counting across runs: take differences
 within a run. `kv_pool.db` also keeps the earlier runs' entries.
 
-With one instance (`--url` once, or one `DEVICE_UUID:PORT` for `run_experiment.sh`), only `--policy sticky`
+With one instance (`--url` once, or one `DEVICE_UUID:PORT` for `run_experiment.sh`), only `--policy round_robin`
 (the default) runs: every other policy could only make the same choice. A shared KV pool is not needed.
 
-## Power caps and `--policy power_cap`
+## Power caps, per location
 
-**Caps.** Each instance can be given a time-varying power cap. It changes nothing in the system; it is
-logged, and `--policy power_cap` acts on it. Either from a file, one list per `--url` of `[duration_s,
-cap_w]` steps (the last cap holds after them):
+Each location can be given a time-varying power cap. It changes nothing in the system (no policy acts on
+it); it is logged, and its compliance measured. Either from a file, per location a list of `[duration_s,
+cap_w]` steps (the last cap holds after them; a location left out has no cap):
 
-    [[[600, 450], [300, 250], [600, 400]], [[900, 450], [600, 300]]]      # --power-caps caps.json
+    {"A": [[600, 500], [600, 300]], "C": [[600, 250], [600, 400]]}      # --power-caps caps.json
 
-or random (`--power-cap-random`): per instance, steps lasting `--power-cap-step-seconds MIN MAX` (default
-600 900 s: real caps hold for hours; 10 to 15 minutes keeps a few steps in a short run), each with a cap of `--power-cap-base` (default 250 W, always available) plus a flexible
-headroom drawn from `--power-cap-flex MIN MAX` (default 0 200 W; a curtailment takes it away), from a
-random stream of their own (seeded by `--seed`: the same caps for every policy). `config.json` has the
-schedules (`power_cap_schedules`), and a `power_cap` event marks when each step begins.
-`plot_results.py` draws each instance's power against its cap (`power_<run>.png`).
+or random (`--power-cap-random`): per location, steps lasting `--power-cap-step-seconds MIN MAX` (default
+600 900 s), each with a cap of `--power-cap-base` (default 250 W, always available) plus a flexible headroom
+drawn from `--power-cap-flex MIN MAX` (default 0 200 W; a curtailment takes it away), from a random stream
+of their own (seeded by `--seed`: the same caps for every policy). Without `--topology`, each instance is its
+own location, named after its port (`examples/caps_200_400.json`). `config.json` has the schedules
+(`power_cap_schedules`), and a `power_cap` event (`location`, `cap_w`) marks when each step begins.
 
-**Power profile.** `replay/profile_power.py` measures, on one instance (best alone on its card: NVML
-measures the whole card, not one MIG slice; about 10 minutes):
+**Compliance** is the aggregate mean power of all the location's GPUs over a window (default 60 s):
 
-    apptainer exec --nv "$SIF" python3 replay/profile_power.py --url http://127.0.0.1:8100 \
-        --device-uuid MIG-xxxx --out data/power_profile.json
+    python3 replay/cap_compliance.py results/run1 [--window 60]
 
-idle power; decode power (P50, P90) by batch size and context (prompts cached first, so only decoding);
-and, from the card's energy counter, the energy of prefilling uncached prompts of several lengths:
-joules per uncached token above the decode floor (the lowest decode P50).
-
-**Power model.** From the profile: an instance draws idle power with nothing running; otherwise the
-decode floor (the median decode P50: decode power barely depends on batch or context) plus its prefill
-power, up to the prefill peak (the highest mean power while prefilling: prefill is compute bound, so more
-prefill at once takes longer but draws no more). Prefill energy per uncached token is taken above that
-floor, from each prefill measurement's energy.
-
-**Estimates** (from `gpu_<PORT>.csv`, which `run_experiment.sh`'s samplers write, over the last
-`--power-window` s, default 30):
-
-- a session's prefill power: its uncached prompt tokens per second over the last 60 s x the profile's
-  joules per uncached token (at its mean uncached tokens per call);
-- an instance's power: its measured mean power, plus the first prefill of each session just placed there
-  that has not finished a call yet (its first turn's context, all uncached, over 60 s), and at least the
-  decode floor if no session is in a turn there (it will start decoding);
-- an instance's room, in tokens: none if requests wait there (one or more on average) or its KV cache
-  use is at least `--power-target-max-kv` % (default 90); otherwise up to that share of its KV cache (the
-  profile's `c_max`).
-
-**Placement.** A new session goes to the instance with room for its first turn's context and the most
-headroom: its cap minus its estimated power with this session's first prefill added (if none has room,
-the most headroom). During the warm-up (with `--warm-start`) sessions are placed round robin. Each
-placement writes a `power_place` event with every instance's estimate, headroom and room.
-
-**Moves** (not with `--placement-only`, which keeps the placement and never moves a session). Each
-session runs on the instance it is pinned to, turns and calls alike, until it is moved. Every
-`--power-check-interval` s (default 5), once the measurement has started, for each instance whose mean
-power is above its cap:
-
-- targets: the other instances under their caps with room. None: nothing moves;
-- candidates: its sessions in a turn and those whose last turn ended at most `--power-delta` s ago
-  (default 60), except sessions moved within `--power-cooldown` s (default 60);
-- prefill plan: candidates with at least `--power-min-move-w` W of prefill power (default 0.5), in the
-  order of `--power-rank` (`prefill`: most prefill power first; `context`: smallest context first;
-  `binned`, the default: contexts binned at `--power-bins`, default 32000,64000,128000 tokens, smallest
-  bin first, most prefill power first within a bin), until their prefill power covers the excess over
-  the cap (counted up to peak - floor), or `--power-max-moves` sessions (default: no limit);
-- emptying plan, if that is not enough and the cap is below the decode floor (nothing can run there):
-  every candidate, provided every session in a turn there is one. It brings the instance to idle power,
-  so it meets any cap above that;
-- each moved session goes to the next target, round robin, with room left for its context (which then
-  counts against that room); a prefill plan skips a session that fits nowhere, an emptying plan needs
-  them all to fit;
-- if the plan covers the excess, its sessions move and the instance is not checked again for
-  `--power-cooldown` s; if it does not, nothing moves.
-
-Each check of an instance over its cap writes a `power_offload` event: its power, cap, excess, targets
-and their room (`target_room_tokens`), `plan_kind` (`prefill` or `empty`), the `plan` (each session's
-target and `prefill_w`), `planned_w`, the `outcome` (`moved`, `no_target` or `not_enough`) and the
-sessions moved (`moves`). A moved session's next call goes to its new instance: a move like any other
-(`moved`, `migration_end`).
-
-    ./run_experiment.sh results/pc <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
-        --policy power_cap --power-caps examples/caps_200_400.json --power-profile data/power_profile.json \
-        --slots 13 --warm-start ...
-    # the same with --placement-only: placement by headroom, no moves
-
-Power is the whole card's: run each instance alone on its own card, or the readings mix instances.
-
-Example: `examples/caps_200_400.json` swaps the instances' caps after 10 minutes (instance 0: 200 W then
-400 W; instance 1: 400 W then 200 W). A 200 W cap is below the decode floor, so power_cap can only meet
-it by moving every session in a turn off that instance; new sessions are still placed round robin, so it
-keeps having to.
+For each window (consecutive from the run's start, the clock of the cap steps) and location: each card's
+mean power over its samples in the window (`gpu_<PORT>.csv`), summed over the location's cards; compliant
+if that is at most the cap (a window that straddles two cap steps is held to the lower one). It writes
+`cap_compliance.csv` (also marking windows before `measurement_start`) and prints, per location, the share
+of windows within the cap and the largest excess. MIG slices report their whole card's power (NVML cannot
+measure a slice): slices of one card at the same location count that card once (`run_experiment.sh` saves
+`nvidia_smi_L.txt`, which says which slices share a card), and work on the card's other slices (someone
+else's, too) counts. `plot_results.py` draws each location's power against its cap (`power_<run>.png`).
 
 ## Modeling decisions
 
@@ -442,6 +397,8 @@ later. Until then the lookup answers "retry later": vLLM holds that request and 
     KV_TRANSFER_MODE=on_demand    a chunk is sent when a request at another site needs it
 A chunk is sent by the site that stored it, or, if that site has evicted it, by another site holding it.
     KV_LINK_BANDWIDTH=<bytes/s>   KV_LINK_LATENCY=<s>   KV_LINKS='{"instance-8100->instance-8101": {...}}'
+These variables give every link the same mode. For a mode per link, links without emulated delay
+(`physical`) and virtual sites, use a topology file and launch_cluster.sh (see "Topologies").
 
 Copying a chunk into the pool is an artifact of the emulation (a real site would send it straight from
 host memory), so it overlaps the emulated transfer: a transfer can start as soon as vLLM hands the chunk
@@ -475,31 +432,113 @@ Tests:
     apptainer exec "$SIF" python3 tests/test_kv_pool_unit.py -v          # no GPU, seconds
     KV_CPU_BYTES=... KV_POOL_BYTES=... MODEL=... ./tests/test_kv_network.sh <UUID_A> 8100 <UUID_B> 8101
 
+## Topologies: locations, links and virtual locations
+
+A topology file groups the node's GPUs into locations and says how every two of them are connected
+(`replay/topology.py` has the format; `examples/topology.json`):
+
+```json
+{"transfer_mode": "on_demand",
+ "locations": {
+    "A": {"gpus": [{"id": "MIG-aaaa", "port": 8100}, {"id": "MIG-bbbb", "port": 8101}],
+          "link": {"type": "physical"}},
+    "B": {"gpus": []},
+    "C": {"gpus": [{"id": "MIG-cccc", "port": 8102}]}},
+ "wan": {"bandwidth": 1.25e9, "latency": 0.03},
+ "wan_overrides": {"A->C": {"bandwidth": 6e8, "latency": 0.08},
+                   "A->B": {"bandwidth": 1.25e9, "latency": 0.03, "mode": "continuous"}},
+ "disk": {"read_bandwidth": 4e9, "write_bandwidth": 2e9, "latency": 1e-4}}
+```
+
+    python3 replay/topology.py show examples/topology.json   # every site and link
+    KV_POOL_BYTES=... KV_CPU_BYTES=... ./launch_cluster.sh examples/topology.json
+    ./run_experiment.sh results/topo --topology examples/topology.json -- <replay.py args>
+
+Every GPU is one vLLM instance and one site of the shared pool, named `<location>/<port>`; all of them run on
+this node (the pool lives in `/dev/shm`). `launch_cluster.sh` starts them all at once with the same settings
+(`SIF`, `MODEL`, `VLLM_ARGS`, `KV_POOL_BYTES`, `KV_CPU_BYTES`, ...; each its own `KV_SITE`, and the whole network
+as `KV_NETWORK`). The links, one per direction between every two sites:
+
+- two GPUs at the same location: the location's `link` (default `{"type": "physical"}`);
+- between locations: `wan_overrides["X->Y"]` for that direction, otherwise `wan`;
+- each link may set its own `mode` (`continuous`: every chunk is streamed over it as it is stored;
+  `on_demand`: sent when a request at the other end looks it up); otherwise `transfer_mode` (default
+  `on_demand`).
+
+**Virtual locations** (no GPUs, like B): sessions are never placed there. `--virtual-moves FILE` sends
+sessions there at given times, for good:
+
+    [{"at": 900, "from": "A", "to": "B", "sessions": 2}, {"at": 1800, "from": "C", "to": "B", "sessions": 1}]
+
+At `at` seconds, the `sessions` oldest sessions running at `from` are told to leave (`virtual_order`). Each
+leaves at once if it is idle (think or tool time), else when its LLM call in progress is over: its KV, the
+context of its last finished call (every chunk key vLLM used for it, which the pool tier records when a
+request finishes, in token order), is sent from its GPU's site to the virtual location, exactly as to a real
+location: over the topology's link, queued one chunk at a time, and only the chunks not there yet (over a
+continuous link most of them were streamed there as they were stored, and chunks shared with other
+sessions, e.g. the system prompt, may already be there). The virtual location has no room limit, no disk, and
+keeps no bytes (only when each chunk arrived: `virtual_holdings`); nothing is ever sent from it. The session
+then ends (no more turns), and `virtual_move` records `kv_arrived_at`, when its last chunk is there
+(`chunks_sent`, `chunks_already_there`, `chunks_missing`: not in the pool any more; `transfer_s` from sending to
+the last arrival, negative if it was all there already). The transfers are in `kv_pool.db` (`transfers`,
+trigger `leave-s<session>`). No policy moves sessions to a virtual location by itself yet: the orders do.
+
+### How accurate are the transfer times?
+
+What is real and what is emulated, for a chunk going from the GPU of site X to the GPU of site Y:
+
+| step | |
+|---|---|
+| GPU -> host memory at X (vLLM's CPU tier) | real copy (PCIe, or the MIG slice's share of it) |
+| host memory -> shared pool | real copy, overlapped with the wire below (a real sender sends from host memory) |
+| the wire X -> Y | `physical` link: nothing added, the pool copy *is* the path. Emulated link: chunk bytes / bandwidth, one chunk at a time per direction, + latency |
+| disk at Y (with `disk`) | emulated: written as it arrives, read on each load, one operation at a time |
+| shared pool -> host memory at Y -> GPU | real copies |
+
+So a `physical` link is the real path between two processes on this node, through host memory: use it for
+GPUs that really share a host, whatever locations they are in. An emulated link stands for a network
+between two hosts' memories; the GPU <-> host copies at both ends are real and come on top, as they would
+in a real deployment with host-staged transfers. To set emulated links and disks from measurements of
+this node, `replay/calibrate.py` times each real path per chunk (median over many copies):
+
+    apptainer exec --nv "$SIF" python3 replay/calibrate.py --device-uuid MIG-aaaa --device-uuid MIG-bbbb \
+        --disk-dir /scratch/$USER --pool kvpool --out data/calibration.json
+
+`host_to_pool`/`pool_to_host` (what a `physical` link costs per chunk), `gpu_to_host`/`host_to_gpu` per device,
+`disk_write`/`disk_read` (with O_DIRECT; `suggested_topology_disk` is ready to paste as the topology's
+`disk`), and `gpu_to_gpu` between whole GPUs that can reach each other directly (NVLink or PCIe peer to peer).
+
+Limits, so they are not mistaken for measurements:
+
+- **Direct GPU-to-GPU paths are not used.** The pool always goes through host memory. An `nvlink` link in a
+  topology is an emulated link (its `type` is only a label): its time is chunk / bandwidth + latency between
+  the two hosts' memories, *plus* the real GPU -> host and host -> GPU copies, so it is slower than a real
+  NVLink transfer (which would skip both) by about two PCIe copies per chunk (`gpu_to_host` + `host_to_gpu`
+  from calibrate.py). Using a real NVLink path would need a GPU-to-GPU transfer in vLLM (its NIXL-based
+  connector), not this pool.
+- **MIG slices cannot reach each other directly at all** (no peer access between MIG instances), so
+  between slices the real path is the host one, which `physical` measures exactly.
+- Any locations may share a card or node: what is emulated is decided by the topology alone, and the real
+  copies are those of the node, whatever locations the GPUs are in. Real copies compete for the node's
+  PCIe and memory bandwidth like any real traffic; the emulated wires do not compete with each other except
+  on the same directed link.
+- Emulated disks keep no bytes (index-only pool, as with `KV_DISK=1`); their timing comes from the settings,
+  which calibrate.py can measure.
+
 ## Routing sessions across instances (step 4)
 
-With several `--url`s, one `replay/replay.py` client spreads sessions over the instances, routing at turn
-boundaries. The policy picks the instance for a session's first turn, and again at the start of every
-later turn, for that whole turn (all its LLM calls). A turn's context is the prompt
-length of its first call (`context_tokens` in `turn_start`): the session state the turn starts from.
+With several instances (several `--url`s, or a `--topology`), one `replay/replay.py` client spreads
+sessions over them. The policy places each new session (its first turn). By default that is all: every
+session stays where it was placed. Migration has to be asked for: with `--migrate turn`, a policy that can
+migrate picks the instance again at the start of every later turn, for that whole turn (all its LLM
+calls); with `--migrate call`, also before every later call within a turn (the session may move between any
+two calls). A turn's context is the prompt length of its first call (`context_tokens` in `turn_start`):
+the session state the turn starts from.
 
-    --policy sticky         first turn round robin over the instances; then stay (never moves)
-    --policy least_loaded   every turn (the first too) goes to the instance with the fewest active
-                            sessions (ties: stay put; a new session: the lowest index)
-    --policy least_context  every turn (the first too) goes to the instance with the least active
-                            context: the sum of the contexts of its active sessions (ties: stay put; a
-                            new session: the lowest index). Like least_loaded, but it knows how big
-                            each session is, not only how many there are
-    --policy threshold      first turn as least_loaded; then stay, unless another instance has at
-                            least --move-threshold (default 2) fewer LLM calls in progress
-    --policy adversarial    exactly 2 instances: a session whose peak context (the largest context any of
-                            its calls reaches, known from the trace) is at least --state-threshold tokens
-                            runs on the first --url, a smaller one on the second, for its whole life (it
-                            never moves), so large-state sessions pile up on one instance and small ones on
-                            the other. Default threshold: the median peak context over the sessions that can
-                            be sampled (after --token-scale/--max-context), so about half the sessions count
-                            as large; it is printed (with how many sessions are large) and in config.json.
-    --policy tput_opt       every turn (the first too) goes where the estimated total decode throughput of all
-                            instances is highest (details below); needs --decode-profile.
+    --policy round_robin    new sessions round robin over the instances (default). Never migrates
+                            (--migrate is refused)
+    --policy least_loaded   new sessions, and with --migrate every routing point: the instance with the
+                            fewest active sessions (ties: stay put; a new session: the lowest index)
 
 A session is *active* on an instance from the moment one of its turns is routed there until that turn's
 last call and tool time are done: while its calls run, wait in vLLM's queue, wait for their KV, or wait on
@@ -507,47 +546,13 @@ tool calls (it will decode again soon). Sessions between turns (think time) are 
 `session_start` and `turn_start` records what the router saw just before placing the turn, per instance:
 `calls_in_flight`, `active_sessions` and `active_context_tokens` (the sum of its active sessions'
 contexts). Only what the router can see as it happens: it is never told that a session has ended, and a
-session waiting for its user's next turn counts nowhere.
+session waiting for its user's next turn counts nowhere. At a routing point within a turn, the session
+itself is not counted while the policy decides. With `--migrate call`, each moved call is marked `moved`,
+gets its own `migration_end` (with `turn` and `call`), and with `--on-move recompute` opts out of loading;
+`turn_end`'s instance is then the instance of the turn's last call.
 
-`--route-every call` makes every LLM call a routing point, not only the start of each turn: before each
-later call of a turn, the policy picks the instance again (from the same measures, with the session itself
-taken out while it decides, as between turns), so a session can move between any two calls. Each moved call
-is marked `moved`, gets its own `migration_end` (with `turn` and `call`), and with `--on-move recompute`
-opts out of loading. `turn_end`'s instance is then the instance of the turn's last call. With sticky,
-adversarial or `--placement-only`, nothing moves either way.
-
-`--placement-only` (with least_loaded, least_context, threshold, tput_opt or power_cap) keeps the policy's placement of
-each session's first turn and turns migration off: every later turn stays on that instance. It separates
-the effect of placing sessions well from the effect of moving them. (least_loaded, least_context and
-tput_opt place new sessions by the same rule as any turn.)
-
-tput_opt estimates an instance's decode throughput from its active sessions. A session's context is its prompt plus the
-tokens generated so far while a call runs, and its latest context (last prompt + output) while it waits on
-tools. Each decode step makes one token per running sequence and takes
-`T(C) = t_min + (t_max - t_min) * C / c_max` for `C` context tokens in the batch, so the instance makes
-`B / T(C)` tokens/s with `B` sequences; sequences beyond the KV cache capacity `c_max` wait (first come, first
-served) and add nothing. For a new turn with context `c`, plan `i` adds a sequence of `c` tokens to instance
-`i`; the plan with the highest total wins, plans within 1% of the best count as tied and then the one whose
-instances' throughputs are most even wins (5 + 5 over 7 + 3), then the one whose instance has the least
-context waiting (calls in progress that do not fit in its KV cache, the new turn included), then staying on
-the session's instance. The backlog rule matters once every cache is full: then no plan gains anything, and
-without it all new sessions would go to the same instance. The cost of moving is not considered. Each
-`turn_start` records `tput_plans`, the estimated tokens/s of every instance under each plan (plan `i` = the
-turn runs on instance `i`), and `tput_waiting_tokens`, the context waiting at instance `i` under plan `i`.
-
-`c_max`, `t_min` and `t_max` come from an offline profile of an instance like the ones in the experiment
-(same model, GPU/slice and vLLM settings). Start it with launch_vllm.sh, then:
-
-    apptainer exec "$SIF" python3 replay/profile_decode.py --url http://127.0.0.1:8100 --out data/decode_profile.json
-
-It reads `c_max` from the instance's log (logs/vllm_<PORT>.log), measures the time per decode step at a few
-batch fills (25-90% of `c_max`, 4 sequences each, plus one short sequence), fits the straight line and writes
-the JSON (with the measured points and the fit's R^2; it warns if the line fits poorly). A few minutes. Then:
-
-    ./run_experiment.sh results/tput1 <UUID-0>:8100 <UUID-1>:8101 -- --trace data/traces.jsonl \
-        --policy tput_opt --decode-profile data/decode_profile.json ...
-
-One `--decode-profile` applies to every instance; with different hardware, give one per `--url`, in order.
+Sessions are never placed on a virtual location (see "Topologies"); they only go there with
+`--virtual-moves`.
 
 A turn on another instance than the session's previous turn "moves" the session (`moved_from` in its
 `turn_start` event, `moved` on the turn's first call). With `--on-move wait` that first call loads the
@@ -571,7 +576,7 @@ session has started and finished. If the trace runs out before `--duration`, no 
 that is reported on screen and in `events.jsonl` (`sessions_exhausted`, `run_end`). Runs start empty, so
 leave out a warm-up period when analyzing.
 
-Test (no GPU, about a minute): `apptainer exec "$SIF" python3 tests/test_replay_routing.py`
+Test (no GPU, a few minutes): `apptainer exec "$SIF" python3 tests/test_replay_routing.py`
 
 `--system-prompt FILE` tokenizes the file with the served model and puts it at the start of every agent's
 context (lengths stay as recorded), so sessions share that prefix, in the GPU cache and in the pool.

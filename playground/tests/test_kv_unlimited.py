@@ -49,7 +49,7 @@ def main():
     args = p.parse_args()
     db = args.pool_db
     layout = json.loads(query(db, "SELECT value FROM meta WHERE name = 'layout'")[0][0])
-    network = json.loads(query(db, "SELECT value FROM meta WHERE name = 'network'")[0][0])
+    network = json.loads(query(db, "SELECT value FROM meta WHERE name = 'network'")[0][0])["default"]   # (no per-link settings here)
 
     print("-- the pool")
     check(layout.get("stores_data") is False, "the pool is index-only (stores_data false)")

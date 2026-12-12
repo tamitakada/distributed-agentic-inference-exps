@@ -9,8 +9,9 @@ Writes to --out:
   turn_cdf.png     CDF of per-turn LLM latency: the sum of the end-to-end latencies of a turn's calls
                    (tool and think time come from the trace, so they are left out)
   live_sessions.png  sessions running at each session start (with --slots: how far above the slots)
-  power_<name>.png   for each folder with power caps: each instance's power (averaged over --bin seconds,
-                     from gpu_<PORT>.csv) and its cap over time, with the sessions power_cap moved
+  power_<name>.png   for each folder with power caps: each location's power (its GPUs' aggregate mean over
+                     --bin seconds, as replay/cap_compliance.py computes it) and its cap over time, with the
+                     sessions moved away to a virtual location
 Throughput counts every call's output tokens, including the tokens a call generated before it was cut
 off (partial calls, e.g. aborted at the end of the run). The latency CDFs only count calls with status
 "ok"; turns with any other call are left out. For a run with a
@@ -20,13 +21,16 @@ plots over time mark it with a dotted vertical line. Needs matplotlib.
 """
 import argparse
 import collections
-import csv
 import json
 import os
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "replay"))
+from cap_compliance import compliance  # noqa: E402
 
 
 def load(folder):
@@ -146,25 +150,25 @@ def main():
         schedules = config.get("power_cap_schedules")
         if not schedules:
             continue
-        ports = [url.rsplit(":", 1)[-1] for url in config["url"]]
-        fig, axes = plt.subplots(len(ports), 1, figsize=(9, 2.6 * len(ports)), sharex=True, squeeze=False)
-        for i, (ax, port) in enumerate(zip(axes[:, 0], ports)):
-            bins = collections.defaultdict(list)
-            path = os.path.join(folder, f"gpu_{port}.csv")
-            if os.path.exists(path):
-                for row in csv.DictReader(open(path)):
-                    if row["power_w"]:
-                        bins[int((float(row["time"]) - start) // args.bin)].append(float(row["power_w"]))
-            xs = sorted(b for b in bins if b >= 0)
-            ax.plot([b * args.bin for b in xs], [sum(bins[b]) / len(bins[b]) for b in xs], label="power")
-            steps = schedules[i] + [[config["duration"], schedules[i][-1][1]]]
-            ax.step([t for t, _ in steps], [c for _, c in steps], where="post", color="red", label="cap")
+        windows = compliance(folder, args.bin)   # (each location's power, its cards counted once)
+        locations = sorted({w["location"] for w in windows})
+        if not locations:
+            print(f"{name}: no power samples (gpu_<PORT>.csv) to plot against the caps")
+            continue
+        fig, axes = plt.subplots(len(locations), 1, figsize=(9, 2.6 * len(locations)), sharex=True, squeeze=False)
+        for ax, location in zip(axes[:, 0], locations):
+            mine = [w for w in windows if w["location"] == location]
+            ax.plot([w["window_start_s"] for w in mine], [w["power_w"] for w in mine], label="power")
+            if schedules.get(location):
+                steps = schedules[location] + [[config["duration"], schedules[location][-1][1]]]
+                ax.step([t for t, _ in steps], [c for _, c in steps], where="post", color="red", label="cap")
             for e in events:
-                if e["event"] == "power_offload" and e["instance"] == i and e["moves"]:
+                if e["event"] == "virtual_move" and e["from_location"] == location:
                     ax.axvline(e["time"] - start, color="gray", linestyle=":", linewidth=1)
-            ax.set(ylabel="W", title=f"instance {i} (port {port})")
+            ax.set(ylabel="W", title=f"location {location}")
         axes[0, 0].legend()
-        axes[-1, 0].set(xlabel=f"time since start (s); power averaged over {args.bin:g} s; dotted: sessions offloaded")
+        axes[-1, 0].set(xlabel=f"time since start (s); power averaged over {args.bin:g} s; dotted: sessions moved to "
+                               f"a virtual location")
         fig.tight_layout()
         fig.savefig(os.path.join(args.out, f"power_{name}.png"), dpi=150)
         plt.close(fig)

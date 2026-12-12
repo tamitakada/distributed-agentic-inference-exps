@@ -18,17 +18,19 @@ arrived AND has been written to the pool (the copy overlaps the emulated transfe
 Until then the lookup answers RETRY: vLLM holds the request (and keeps serving others) and asks
 again on its next step. This includes chunks whose store is still in progress (reserved, not yet
 written), in every mode, so a request waits for them instead of recomputing; after store_timeout
-seconds a store still not written counts as missing. In on_demand and instant mode, the first lookup
-of a chunk this site does not hold sends it here (on_demand: over the link, even if it is still
-being written; instant: at once). In continuous mode, chunks are only received as they are stored,
-so a chunk this site does not hold (it had no room for it, or evicted it) is a miss. If this site
-has no room to receive a chunk (everything it holds is being read or written), it is a miss too.
+seconds a store still not written counts as missing. If the link the chunk would come over is
+on_demand, the first lookup of a chunk this site does not hold sends it here (over the link, even if
+it is still being written; at once over a link without emulated delay). Over a continuous link,
+chunks are only received as they are stored, so a chunk this site does not hold (it had no room for
+it, or evicted it) is a miss. If this site has no room to receive a chunk (everything it holds is
+being read or written), it is a miss too.
 With emulated disks (see kv_pool.py), a usable chunk must also be read from this site's disk before
 it is a HIT: the first lookup books the read and answers RETRY until it is done. Each lookup that finds
 the chunk usable books a new read (vLLM only asks this tier after its own CPU tier missed, so each one
 is a real read from disk). Requests looking up a chunk while its read is in progress share that read.
 Each request's waiting time is recorded in the pool's `waits` table when the request finishes, and the
-timing of every load (handed over, copied, reported done to vLLM) in its `loads` table.
+timing of every load (handed over, copied, reported done to vLLM) in its `loads` table. When the
+network has virtual sites, each finished request's context (its chunk keys) goes to `requests`.
 
 Config (one entry of "secondary_tiers" in kv_connector_extra_config):
     {"type": "SharedPoolTier", "module_path": "shared_pool_tier",
@@ -38,6 +40,8 @@ Config (one entry of "secondary_tiers" in kv_connector_extra_config):
      "link_bandwidth": <bytes/s>, "link_latency": <s>, "links": {"siteA->siteB": {...}, ...},
      "disk": null | {"read_bandwidth": <bytes/s>, "write_bandwidth": <bytes/s>, "latency": <s>},
      "store_timeout": 30}
+or, instead of transfer_mode, link_bandwidth, link_latency, links and disk, "network": the arguments
+of kv_pool.network_config (per-link settings and virtual sites; replay/topology.py makes them).
 pool_bytes is this site's room in the pool (required); sites may have different sizes, and the pool
 holds their sum. The pool is index-only (no KV bytes kept) when pool_bytes is "unlimited" (unlimited
 room, nothing evicted) or when "disk" is set (pool_bytes is then the size of this site's emulated disk;
@@ -86,13 +90,15 @@ class SharedPoolTier(SecondaryTierManager):
     def __init__(self, offloading_spec, primary_kv_view, tier_type, pool_bytes=None, pool_name="kvpool",
                  site=None, copy_threads=4, verify_checksums=False, transfer_mode="instant",
                  link_bandwidth=None, link_latency=0.0, links=None, disk=None, store_timeout=30.0,
-                 backpressure_detector=None):
+                 network=None, backpressure_detector=None):
         super().__init__(offloading_spec=offloading_spec, primary_kv_view=primary_kv_view,
                          tier_type=tier_type, backpressure_detector=backpressure_detector)
         # primary CPU tier as (num_chunks, chunk_bytes) bytes; chunk i is row i
         self.primary = np.asarray(primary_kv_view).view(np.uint8)
         self.site = site or offloading_spec.config.engine_id
-        network = network_config(transfer_mode, link_bandwidth, link_latency, links, disk)
+        network = network_config(**network) if network else \
+            network_config(transfer_mode, link_bandwidth, link_latency, links, disk)
+        disk = network.get("disk")
         if pool_bytes is None:
             raise ValueError("SharedPoolTier needs pool_bytes: this site's room in the shared pool")
         unlimited = pool_bytes == "unlimited"
@@ -103,7 +109,6 @@ class SharedPoolTier(SecondaryTierManager):
         layout = {**chunk_layout(offloading_spec, self.block_size_bytes), "stores_data": not index_only}
         self.pool = KVPool(pool_name, layout, network)
         self.pool.register_site(self.site, None if unlimited else pool_bytes)
-        self.mode = network["mode"]
         self.verify_checksums = bool(verify_checksums)
         self.store_timeout = float(store_timeout)
         self.copier = ThreadPoolExecutor(int(copy_threads), thread_name_prefix="kvpool-copy")
@@ -129,10 +134,9 @@ class SharedPoolTier(SecondaryTierManager):
             if not ready and now - reserved_at > self.store_timeout:
                 return LookupResult.MISS   # a store that never completed
             if arrives_at is None:   # held only by other sites and not sent here
-                if self.mode == "continuous":
-                    return LookupResult.MISS
-                arrives_at = self.pool.request_transfer(key, self.site, trigger=req_context.req_id)
-                if arrives_at is None:   # gone meanwhile, or no room here
+                arrives_at = self.pool.request_transfer(key, self.site, trigger=req_context.req_id,
+                                                        on_demand_only=True)
+                if arrives_at is None:   # gone meanwhile, no room here, or a continuous link (not streamed)
                     return LookupResult.MISS
             if not ready:   # still being written: wait for the store (and the network)
                 self._waiting(req_context.req_id, key, now, max(arrives_at, now))
@@ -153,6 +157,9 @@ class SharedPoolTier(SecondaryTierManager):
         keys.add(key)
 
     def on_request_finished(self, req_context):
+        if self.pool.virtual:   # (so a session's KV can be sent to a virtual site: kv_pool.send_chunks)
+            positions = getattr(req_context, "_offload_key_positions", {})   # vLLM: every key of the request
+            self.pool.record_request(self.site, req_context.req_id, sorted(positions, key=positions.get))
         waited = self.waits.pop(req_context.req_id, None)
         if waited is not None:
             first, until, keys = waited

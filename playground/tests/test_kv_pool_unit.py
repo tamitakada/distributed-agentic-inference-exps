@@ -10,6 +10,7 @@ Time-dependent behavior (link transfers) uses a fake clock, so the expected time
   DiskTests         emulated disks: write on store and on arrival, reads, one queue per disk
   ScaleTests        operations stay fast in a large pool (they run on vLLM's scheduler thread)
   NetworkTests      link timing and queueing, the three modes, who sends a chunk
+  LinkTests         per-link modes, links without emulated delay (physical), virtual sites, requests' chunks
   StressTests       random operations on several sites (and several processes), checking after every
                     step that the bookkeeping is consistent and every chunk still has its own bytes
   TierTests         the vLLM tier (lookups, RETRY/HIT/MISS, loads, waits) on top of the pool
@@ -724,7 +725,17 @@ class NetworkTests(PoolTestCase):
                     dict(mode="on_demand", bandwidth=1, links={"A->B": {"bandwidth": -5}})]:
             with self.assertRaises(ValueError, msg=bad):
                 network_config(**bad)
-        self.assertEqual(network_config("instant", bandwidth=5), {"mode": "instant"})   # unused settings ignored
+        self.assertEqual(network_config("instant", bandwidth=5)["default"],   # instant: no delay, settings ignored
+                         {"mode": "on_demand", "bandwidth": None, "latency": 0.0})
+        with self.assertRaisesRegex(ValueError, "physical"):
+            network_config("on_demand", 1, links={"A->B": {"type": "physical", "bandwidth": 5}})
+        net = network_config("continuous", 100, 0.5, links={"A->B": {"bandwidth": 7}, "B->A": {"type": "physical"},
+                                                            "A->C": {"mode": "on_demand", "type": "nvlink"}})
+        self.assertEqual(net["links"]["A->B"], {"mode": "continuous", "bandwidth": 7.0, "latency": 0.5})  # inherits
+        self.assertEqual(net["links"]["B->A"], {"mode": "continuous", "bandwidth": None, "latency": 0.0,
+                                                "type": "physical"})
+        self.assertEqual(net["links"]["A->C"], {"mode": "on_demand", "bandwidth": 100.0, "latency": 0.5,
+                                                "type": "nvlink"})
 
     def test_different_network_settings_are_rejected(self):
         self.pool(network=self.net(bandwidth=1000))
@@ -971,6 +982,83 @@ class StressTests(PoolTestCase):
         self.check_contents(pool)
 
 
+class LinkTests(PoolTestCase):
+    """Per-link modes, links without emulated delay, virtual sites, requests' chunks."""
+
+    def test_each_link_has_its_own_mode_and_timing(self):
+        clock = FakeClock()
+        net = network_config("on_demand", SLOT, 0.5, links={"A->B": {"mode": "continuous", "bandwidth": SLOT / 2},
+                                                             "A->C": {"type": "physical"}})
+        pool = self.pool(sites={"A": 5, "B": 5, "C": 5, "D": 5}, network=net, clock=clock)
+        self.store(pool, [b"k"], "A")                                     # streamed only over the continuous link
+        self.assertEqual(self.transfers(pool), [(b"k", "A", "B", "stream", 0.0, 0.0, 2.5)])   # 2 s + 0.5 s
+        clock.t = 1.0
+        self.assertEqual(pool.request_transfer(b"k", "B", "req", on_demand_only=True), 2.5)   # on its way already
+        self.assertEqual(pool.request_transfer(b"k", "C", "req", on_demand_only=True), 1.0)  # physical: at once
+        self.assertEqual(pool.request_transfer(b"k", "D", "req", on_demand_only=True), 2.5)  # default: 1 s + 0.5 s
+        self.assertEqual(pool.link("A", "D"), {"mode": "on_demand", "bandwidth": SLOT, "latency": 0.5})
+
+    def test_a_lookup_over_a_continuous_link_never_requests_a_send(self):
+        net = network_config("continuous", SLOT, 0.0)
+        pool = self.pool(sites={"A": 5}, network=net)
+        self.store(pool, [b"k"], "A")
+        pool.register_site("B", 5 * SLOT)                                 # joined later: never streamed
+        self.assertIsNone(pool.request_transfer(b"k", "B", "req", on_demand_only=True))
+        self.assertEqual(self.held(pool, "B"), set())
+        self.assertEqual(pool.request_transfer(b"k", "B", "push"), 1.0)   # (an explicit push still works)
+
+    def test_virtual_sites_receive_like_any_site_but_take_no_room(self):
+        clock = FakeClock()
+        net = network_config("on_demand", SLOT, 0.5, virtual=["V"])
+        pool = self.pool(sites={"A": 2}, network=net, clock=clock)
+        keys = [b"k1", b"k2", b"k3"]
+        self.store(pool, keys[:2], "A")
+        self.store(pool, keys[2:], "A")                                   # evicts k1 at A (room for 2)
+        last, sent, already, missing = pool.send_chunks(keys, "V", "session-7", prefer="A")
+        self.assertEqual((last, sent, already, missing), (2.5, 2, 0, 1))  # k1 is gone; k2, k3: one link, queued
+        self.assertEqual(pool.send_chunks(keys[1:], "V", "again"), (2.5, 0, 2, 0))   # nothing sent twice
+        self.assertEqual(pool.stats()["sites"].keys(), {"A"})             # V is no registered site
+        self.assertEqual(pool.check(), [])
+        rows = pool._db().execute("SELECT key, site, arrived_at FROM virtual_holdings ORDER BY arrived_at").fetchall()
+        self.assertEqual(rows, [(b"k2", "V", 1.5), (b"k3", "V", 2.5)])
+        self.assertEqual(pool._db().execute("SELECT COUNT(*) FROM disk_ops").fetchone()[0], 0)
+        with self.assertRaisesRegex(ValueError, "virtual"):
+            pool.register_site("V", SLOT)
+
+    def test_continuous_links_stream_to_virtual_sites_and_nothing_comes_back(self):
+        clock = FakeClock()
+        net = network_config("continuous", SLOT, 0.0, virtual=["V"], disk={"read_bandwidth": SLOT,
+                                                                            "write_bandwidth": SLOT, "latency": 0})
+        pool = self.pool(sites={"A": 1, "B": 5}, network=net, clock=clock, layout={"slot_bytes": SLOT,
+                                                                                   "stores_data": False})
+        pool.mark_ready(pool.reserve([b"k1"], "A"))                       # streamed to B and V (index-only: no bytes)
+        self.assertEqual({(d, v) for _, _, d, _, _, _, v in self.transfers(pool)}, {("B", 1.0), ("V", 1.0)})
+        clock.t = 5.0
+        pool.mark_ready(pool.reserve([b"k2"], "A"))                       # A evicts k1; V keeps it
+        self.assertEqual(pool.send_chunks([b"k1", b"k2"], "V", "leave", prefer="A"), (6.0, 0, 2, 0))
+        pool._db().execute("DELETE FROM holdings WHERE site = 'B'")      # only V has k1 now (as if B evicted it)
+        self.assertIsNone(pool.request_transfer(b"k1", "A", "req"))     # a virtual site never sends
+        self.assertEqual(pool._db().execute("SELECT COUNT(*) FROM disk_ops WHERE site = 'V'").fetchone()[0], 0)
+
+    def test_send_prefers_the_given_source(self):
+        clock = FakeClock()
+        net = network_config("on_demand", SLOT, 0.0, links={"B->V": {"bandwidth": SLOT * 10}}, virtual=["V"])
+        pool = self.pool(sites={"A": 5, "B": 5}, network=net, clock=clock)
+        self.store(pool, [b"k"], "A")
+        pool.request_transfer(b"k", "B", "req")                           # B has it at 1.0
+        clock.t = 2.0
+        self.assertEqual(pool.send_chunks([b"k"], "V", "leave", prefer="B")[0], 2.1)   # from B, its fast link
+        self.assertEqual(self.transfers(pool)[-1][1], "B")
+
+    def test_requests_record_their_keys_in_order(self):
+        pool = self.pool(sites={"A": 5}, network=network_config("on_demand", SLOT, 0.0, virtual=["V"]))
+        pool.record_request("A", "cmpl-s1-t0-main-c0-abc-0-1234", [b"\x01", b"\x02"])
+        pool.clock.t = 1.0
+        pool.record_request("A", "cmpl-s1-t0-main-c0-abc-0-9999", [b"\x01", b"\x02", b"\x03"])  # same id, later
+        self.assertEqual(pool.request_keys("s1-t0-main-c0-abc"), ("A", [b"\x01", b"\x02", b"\x03"]))
+        self.assertIsNone(pool.request_keys("nope"))
+
+
 def fake_spec(engine_id="engine"):
     ns = types.SimpleNamespace
     return ns(config=ns(engine_id=engine_id, canonical_layout=False, kv_cache_layout="LBHNC",
@@ -1021,6 +1109,30 @@ class TierTests(PoolTestCase):
 
     def lookup(self, tier, key, req="req"):
         return tier.lookup(key, self.ReqContext(req_id=req))
+
+    def test_link_modes_per_direction_through_the_tier(self):
+        network = {"mode": "on_demand", "bandwidth": SLOT, "latency": 0.0,
+                   "links": {"A->B": {"type": "physical"}, "A->C": {"mode": "continuous"}}}
+        a, b, c = (self.tier(s, network=network) for s in "ABC")
+        self.store(a, [b"k"], [0])
+        self.assertEqual(self.lookup(b, b"k"), self.R.HIT)        # physical: no emulated delay
+        self.clock.t += 0.5
+        self.assertEqual(self.lookup(c, b"k"), self.R.RETRY)      # streamed: arrives at +1 s
+        self.clock.t += 0.6
+        self.assertEqual(self.lookup(c, b"k"), self.R.HIT)
+
+    def test_finished_requests_record_their_context_only_with_virtual_sites(self):
+        plain = self.tier("A")
+        ctx = self.ReqContext(req_id="cmpl-x-0-ab")
+        ctx.set_offload_key_position(b"k2", 32)
+        ctx.set_offload_key_position(b"k1", 16)
+        plain.on_request_finished(ctx)
+        self.assertEqual(plain.pool._db().execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+        self.tearDown()
+        self.setUp()
+        tier = self.tier("A", network={"mode": "on_demand", "bandwidth": SLOT, "virtual": ["V"]})
+        tier.on_request_finished(ctx)
+        self.assertEqual(tier.pool.request_keys("cmpl-x"), ("A", [b"k1", b"k2"]))   # in token order
 
     def test_pool_bytes_is_required(self):
         with self.assertRaisesRegex(ValueError, "pool_bytes"):
