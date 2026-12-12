@@ -203,6 +203,31 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("4 sites: set KV_POOL_BYTES", result.stdout)
         self.assertFalse([r for r in self.records() if "serve" in r])
 
+    def test_settings_a_topology_would_ignore_are_refused(self):
+        for setting in [{"KV_DISK": "1"}, {"KV_TRANSFER_MODE": "continuous"}, {"KV_LINK_BANDWIDTH": "1e9"}]:
+            result = subprocess.run(["bash", os.path.join(ROOT, "launch_cluster.sh"), self.topology], cwd=self.work,
+                                    env={**self.env, **setting}, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"{next(iter(setting))} is set, but the topology sets the whole network", result.stdout)
+        self.assertFalse([r for r in self.records() if "serve" in r])
+        for env in [{"KV_NETWORK": "{}", "KV_DISK": "1"}, {"KV_DISK": "yes"}]:   # launch_vllm.sh alone too
+            result = subprocess.run(["bash", os.path.join(ROOT, "launch_vllm.sh"), "GPU-x", "8100"], cwd=self.work,
+                                    env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("KV_DISK", result.stdout)
+        self.assertFalse([r for r in self.records() if "serve" in r])
+
+    def test_a_disk_in_the_topology_reaches_every_instance(self):
+        path = write(os.path.join(self.work, "disk.json"), {**TOPO, "disk": {"read_bandwidth": 4e9, "write_bandwidth": 2e9,
+                                                                           "latency": 1e-4}})
+        subprocess.run(["bash", os.path.join(ROOT, "launch_cluster.sh"), path], cwd=self.work, env=self.env,
+                       capture_output=True, text=True, timeout=120)
+        tiers = [json.loads(r[r.index("--kv-transfer-config") + 1])["kv_connector_extra_config"]["secondary_tiers"][0]
+                 for r in self.records() if "serve" in r]
+        self.assertEqual(len(tiers), 3)
+        self.assertTrue(all(t["network"]["disk"] == {"read_bandwidth": 4e9, "write_bandwidth": 2e9, "latency": 1e-4}
+                            for t in tiers))
+
     def test_run_experiment_with_a_topology(self):
         out = os.path.join(self.work, "results")
         subprocess.run(["bash", os.path.join(ROOT, "run_experiment.sh"), out, "--topology", self.topology, "--",

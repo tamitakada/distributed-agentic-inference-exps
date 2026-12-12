@@ -674,8 +674,10 @@ class KVPool:
         missing = size - stat.st_blocks * 512
         if free.f_bavail * free.f_frsize < missing:
             raise ValueError(f"pool of {size / 2**30:.1f} GiB does not fit in {directory} "
-                             f"({free.f_bavail * free.f_frsize / 2**30:.1f} GiB free); lower the sites' "
-                             f"capacities (KV_POOL_BYTES) or request more memory for the job")
+                             f"({free.f_bavail * free.f_frsize / 2**30:.1f} GiB free). This pool keeps the KV bytes "
+                             f"in memory because it has no emulated disk; with one (KV_DISK=1, or \"disk\" in the "
+                             f"topology file with launch_cluster.sh) or with KV_POOL_BYTES=unlimited it keeps none. "
+                             f"Otherwise lower the sites' capacities (KV_POOL_BYTES) or request more memory for the job")
         fd = os.open(self.data_path, os.O_RDWR)
         try:
             os.ftruncate(fd, size)

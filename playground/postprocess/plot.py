@@ -32,6 +32,8 @@ def plot_avg_pow(avg_pow: pd.DataFrame, calls: dict[str, pd.DataFrame],
         times = np.repeat(df["time"].to_numpy(), [1] + [2] * (len(df) - 1))
         pows = np.repeat(df["avg_power_w"].to_numpy(), [2] * (len(df) - 1) + [1])
         toks = np.repeat(df["max_prefill_tokens"].to_numpy(), [2] * (len(df) - 1) + [1])
+
+        print("MEAN POW: ", df["avg_power_w"].max())
     
         ax.plot(times, pows, label=f"{r}", color=c)
         

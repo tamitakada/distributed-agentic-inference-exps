@@ -27,12 +27,12 @@ export KV_POOL_BYTES=$((64 * 2**30)) KV_CPU_BYTES=$((64 * 2**30)) KV_TRANSFER_MO
 ./run_experiment.sh results/ll MIG-aaaa:8100 MIG-bbbb:8101 -- --trace data/traces.jsonl \
     --mean-interarrival 30 --duration 3600 --policy least_loaded --migrate turn --on-move wait
 
-# 2c. A topology: locations, per-link settings, a virtual location, per-location caps
+# 2c. A topology: locations, per-link settings, a virtual location, per-location caps, draining to it
 export KV_POOL_BYTES=$((64 * 2**30)) KV_CPU_BYTES=$((64 * 2**30))
 ./launch_cluster.sh examples/topology.json
 VLLM_TRACE=1 ./run_experiment.sh results/topo --topology examples/topology.json -- --trace data/traces.jsonl \
-    --sessions data/sessions.txt --mean-interarrival 30 --duration 3600 --policy least_loaded \
-    --virtual-moves examples/virtual_moves.json --power-caps examples/caps_per_location.json
+    --sessions data/sessions.txt --mean-interarrival 30 --duration 3600 --policy power_drain --migrate call \
+    --power-caps examples/caps_per_location.json
 #    (VLLM_TRACE=1 must also be set when launching, for per-request traces)
 
 # 3. Analysis
@@ -67,12 +67,12 @@ Shared KV pool (off unless `KV_POOL_BYTES` is set; launch_cluster.sh requires it
 | `KV_POOL_NAME` | `kvpool` | pool name (`/dev/shm/<name>.db/.data`); also read by run_experiment.sh, cleanup.sh, replay.py |
 | `KV_SITE` | `instance-<PORT>` | this instance's site name (launch_cluster.sh sets `<location>/<port>`) |
 | `KV_POOL_VERIFY` | `0` | `1`: checksum every chunk (testing) |
-| `KV_NETWORK` | unset | whole network as JSON (set by launch_cluster.sh from the topology); replaces everything below |
+| `KV_NETWORK` | unset | whole network as JSON (set by launch_cluster.sh from the topology); replaces everything below, so setting any of those too is refused (with a topology, the disk goes in its `"disk"` entry) |
 | `KV_TRANSFER_MODE` | `instant` | `instant` \| `on_demand` \| `continuous`, the same for every link |
 | `KV_LINK_BANDWIDTH` | — | bytes/s per direction (required unless `instant`) |
 | `KV_LINK_LATENCY` | `0` | seconds per chunk |
 | `KV_LINKS` | `{}` | per-direction overrides, `{"instance-8100->instance-8101": {"bandwidth": 1e8, "latency": 0.1}}` |
-| `KV_DISK` | `0` | `1`: emulated disk per instance of size `KV_POOL_BYTES` (index-only pool) |
+| `KV_DISK` | `0` | `1`: emulated disk per instance of size `KV_POOL_BYTES` (index-only pool: no bytes in `/dev/shm`). Without a disk (or `unlimited`), the pool keeps real bytes and needs `KV_POOL_BYTES` per instance free in `/dev/shm` |
 | `KV_DISK_READ_BW` / `KV_DISK_WRITE_BW` / `KV_DISK_LATENCY` | `4e9` / `2e9` / `1e-4` | disk timing |
 
 ### run_experiment.sh
@@ -130,14 +130,6 @@ allowed) or `{"bandwidth": bytes/s (required, > 0), "latency": s (default 0), "t
 Either kind may set `"mode": "continuous" | "on_demand"`. Sites are `<location>/<port>` for GPUs and
 `<location>` for virtual locations. Check a file: `python3 replay/topology.py show FILE`.
 
-### Virtual moves (`--virtual-moves`; example `examples/virtual_moves.json`)
-
-```json
-[{"at": 900, "from": "A", "to": "B", "sessions": 2}]
-```
-A list; every key **required**: `at` (s after the run's start, ≥ 0), `from` (a location with GPUs), `to` (a
-virtual location), `sessions` (≥ 1; the oldest live sessions at `from`). Needs `--topology` and a pool.
-
 ### Power caps (`--power-caps`; examples `examples/caps_per_location.json`, `examples/caps_200_400.json`)
 
 ```json
@@ -159,7 +151,11 @@ subclass of `policies.Router` decorated with `@register`:
 | `route_call(self, session, call, state)` | no (default: stay) | each later call in a turn (with `--migrate call`) → same |
 | `add_arguments(cls, parser)` (classmethod) | no | the policy's own command-line options |
 
-`self.args`: all arguments; `self.rng`: seeded random stream. Everything `session`, `turn`, `call` and `state`
+`self.args`: all arguments; `self.rng`: seeded random stream; `state.leave(session, location)`: send a session to a
+virtual location, its KV copying there from now on (needs `--migrate`).
+
+Built-in: `round_robin`, `least_loaded`, `power_drain` (needs `--migrate call` and power caps; options
+`--drain-to LOCATION`, `--drain-idle-w W`; see its docstring). Everything `session`, `turn`, `call` and `state`
 hold is listed in `replay/policies/__init__.py` and README.md ("Writing a policy").
 
 ### Session list (`--sessions`; made by `replay/sample_sessions.py`)
@@ -208,8 +204,7 @@ Samplers per instance, idle baselines, the replay, then copies of `kv_pool.db`, 
 | `--power-window S` | `60` | window of the power means policies see (last 3 complete windows) |
 | *policy options* | | each policy's own (`add_arguments`), listed under its name in `--help` |
 | `--on-move` | `wait` | moved session's KV: `wait` (load from pool) \| `recompute` |
-| `--kv-pool-db PATH` | `/dev/shm/$KV_POOL_NAME.db` | the pool's index (migration_end times, virtual moves) |
-| `--virtual-moves FILE` | — | send sessions to virtual locations (see above) |
+| `--kv-pool-db PATH` | `/dev/shm/$KV_POOL_NAME.db` | the pool's index (migration_end times, moves to virtual locations) |
 | `--power-caps FILE` | — | per-location caps (see above) |
 | `--power-cap-random` | off | random per-location caps instead |
 | `--power-cap-base W` | `250` | random caps: always-available part |

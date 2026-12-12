@@ -15,14 +15,13 @@ replay/
   sample_sessions.py  a random session list for replay.py --sessions (n sessions that can run as listed)
   trace_collector.py  receives vLLM's per-request traces (VLLM_TRACE=1): time queued and prefill time per call
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
-  policies/           routing policies, one file each (round_robin.py, least_loaded.py); __init__.py has the
+  policies/           routing policies, one file each (round_robin.py, least_loaded.py, power_drain.py); __init__.py has the
                       Router base class, @register and the cluster state every decision sees
   topology.py         topology files: validation, sites, the link of every direction (used by the scripts)
   cap_compliance.py   per-location power-cap compliance of a run (aggregate mean power per window)
   calibrate.py        measures this node's real copy paths (GPU <-> host, host <-> pool, disk, GPU <-> GPU)
 examples/
   topology.json       two GPUs at A, one at C, virtual B; A -> B continuous
-  virtual_moves.json  orders for --virtual-moves
   caps_per_location.json  power caps per location of examples/topology.json (--power-caps)
   caps_200_400.json   power caps for two instances without a topology (locations = ports 8100, 8101):
                       200/400 W for 10 minutes, then swapped
@@ -34,7 +33,7 @@ kvshare/              loaded by vLLM (launch_vllm.sh puts this folder on its Pyt
   shared_pool_tier.py vLLM secondary tier storing/loading KV chunks in that pool
 tests/
   test_kv_pool_unit.py     unit tests (no GPU): pool, per-site capacity, emulated network, tier, stress
-  test_replay_routing.py   routing, --topology and --virtual-moves tests (no GPU, mock servers)
+  test_replay_routing.py   routing, custom policies, --topology and virtual-location tests (no GPU, mock servers)
   test_topology.py         topology.py, cap_compliance.py, launch_cluster.sh/run_experiment.sh --topology,
                            calibrate.py (no GPU)
   test_policies.py         the policy API: registering, built-in rules, cluster state, power windows (no GPU)
@@ -88,7 +87,7 @@ wait
 #    ... or a topology: locations, links and virtual locations in one file (see "Topologies")
 KV_POOL_BYTES=$((64 * 2**30)) KV_CPU_BYTES=$((64 * 2**30)) ./launch_cluster.sh examples/topology.json
 ./run_experiment.sh results/topo --topology examples/topology.json -- --trace data/traces.jsonl \
-    --mean-interarrival 30 --duration 3600 --policy least_loaded --virtual-moves examples/virtual_moves.json \
+    --mean-interarrival 30 --duration 3600 --policy power_drain --migrate call \
     --power-caps examples/caps_per_location.json
 
 # 5. Stop everything (servers, engine processes, samplers, clients) before the next launch
@@ -113,8 +112,7 @@ KV_POOL_BYTES=$((64 * 2**30)) KV_CPU_BYTES=$((64 * 2**30)) ./launch_cluster.sh e
   and its tool time are done), then one of `session_end`, `session_clipped`
   (`turn` and the context it needed vs. `max_model_len`), `session_cut` (stopped by the time limit) or
   `virtual_move` (it left for a virtual location, see "Topologies").
-  Per run: `power_cap` (`location`, `cap_w`), `virtual_order` (an order of `--virtual-moves` and the sessions
-  it `chose`), `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
+  Per run: `power_cap` (`location`, `cap_w`), `sessions_exhausted` (every session of the trace has started) and, last, `run_end` (`reason`:
   `duration` or `all_sessions_finished`; `sessions_started`, `sessions_available`, `sessions_exhausted`,
   `sessions_cut`, `sessions_failed`).
 - `config.json`: arguments, model, `max_model_len`, number of sessions available, `instances` (per instance:
@@ -468,23 +466,20 @@ as `KV_NETWORK`). The links, one per direction between every two sites:
   `on_demand`: sent when a request at the other end looks it up); otherwise `transfer_mode` (default
   `on_demand`).
 
-**Virtual locations** (no GPUs, like B): sessions are never placed there. `--virtual-moves FILE` sends
-sessions there at given times, for good:
-
-    [{"at": 900, "from": "A", "to": "B", "sessions": 2}, {"at": 1800, "from": "C", "to": "B", "sessions": 1}]
-
-At `at` seconds, the `sessions` oldest sessions running at `from` are told to leave (`virtual_order`). Each
-leaves at once if it is idle (think or tool time), else when its LLM call in progress is over: its KV, the
-context of its last finished call (every chunk key vLLM used for it, which the pool tier records when a
-request finishes, in token order), is sent from its GPU's site to the virtual location, exactly as to a real
-location: over the topology's link, queued one chunk at a time, and only the chunks not there yet (over a
-continuous link most of them were streamed there as they were stored, and chunks shared with other
-sessions, e.g. the system prompt, may already be there). The virtual location has no room limit, no disk, and
-keeps no bytes (only when each chunk arrived: `virtual_holdings`); nothing is ever sent from it. The session
-then ends (no more turns), and `virtual_move` records `kv_arrived_at`, when its last chunk is there
-(`chunks_sent`, `chunks_already_there`, `chunks_missing`: not in the pool any more; `transfer_s` from sending to
-the last arrival, negative if it was all there already). The transfers are in `kv_pool.db` (`transfers`,
-trigger `leave-s<session>`). No policy moves sessions to a virtual location by itself yet: the orders do.
+**Virtual locations** (no GPUs, like B): a policy can move sessions there (`state.leave`, or by naming the
+location from `route_turn`/`route_call`), never place them. A session told to leave starts copying the context
+of its last finished call there at once, in the background (pre-copy), while it finishes what it is doing;
+at its next routing point (next call with `--migrate call`, next turn with `--migrate turn`; at once if idle)
+the rest of its KV is sent and the client sends it no more requests: its later calls count as running at
+the virtual location. The KV goes there exactly as to a real location: over the topology's link, queued one
+chunk at a time, and only the chunks not there yet (pre-copied, streamed over a continuous link, or shared
+with other sessions, e.g. the system prompt). In the pool, the virtual location has no room limit, no disk,
+and keeps no bytes (only when each chunk arrived: `virtual_holdings`); nothing is ever sent from it.
+`virtual_move` records when the session was told (`told_at`), the pre-copy (`precopy_at`, `chunks_precopied`),
+the rest sent at leaving (`sent_at`, `chunks_sent`, `chunks_already_there`, `chunks_missing`: not in the pool
+any more) and `kv_arrived_at`, when its last chunk is there (`transfer_s` from `sent_at`, `total_s` from
+`told_at`; negative if it was all there already). The transfers are in `kv_pool.db` (`transfers`, trigger
+`leave-s<session>`). `replay/policies/power_drain.py` moves sessions there to meet power caps.
 
 ### How accurate are the transfer times?
 
@@ -586,6 +581,10 @@ class Coolest(Router):
   first), `metrics`: the latest gpu_<PORT>.csv row), `locations` (each: `workers`, `virtual`, `power_w` summed
   over its cards, `cap_w` now), `sessions`, `virtual`. Power needs the samplers, i.e. `run_experiment.sh`;
   without them it is `None`.
+- `state.leave(session, location)` (any decision, needs `--migrate`) tells a session to leave for a virtual
+  location: its KV starts copying there at once in the background, and it leaves at its next routing point
+  (next call with `--migrate call`, next turn with `--migrate turn`; at once if idle), sending only the rest.
+  `replay/policies/power_drain.py` uses it.
 - `self.args` has every command-line argument, `self.rng` a random stream seeded by `--seed`.
 - `tests/test_policies.py` shows the state at work; `tests/test_replay_routing.py` runs a custom policy end to end.
 
@@ -600,8 +599,7 @@ itself is not counted while the policy decides. With `--migrate call`, each move
 gets its own `migration_end` (with `turn` and `call`), and with `--on-move recompute` opts out of loading;
 `turn_end`'s instance is then the instance of the turn's last call.
 
-Sessions are never placed on a virtual location (see "Topologies"); they only go there with
-`--virtual-moves`.
+Sessions are never placed on a virtual location (see "Topologies"); policies move them there.
 
 A turn on another instance than the session's previous turn "moves" the session (`moved_from` in its
 `turn_start` event, `moved` on the turn's first call). With `--on-move wait` that first call loads the

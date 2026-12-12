@@ -31,10 +31,10 @@ actually received:
     virtual location sends the session there (virtual_move by "policy"); decisions see locations and caps
   - --topology (locations A and C with a GPU each, virtual B; the mocks keep a real index-only KV pool as the
     pool tier would, with the topology's links): instances and locations from the file, per-location caps
-    logged; --virtual-moves: the chosen sessions (the oldest at the location) leave at once or after their call,
-    make no more calls, and their virtual_move matches the pool (every chunk of their last call's context at B,
-    sent over the topology's link or already streamed there over a continuous one; kv_arrived_at = the last
-    arrival); bad orders, and orders without a virtual location, are refused
+    logged; sessions a policy tells to leave (state.leave) do so at once or after their call, make no more calls,
+    and their virtual_move matches the pool (every chunk of their last call's context at B, pre-copied when told
+    and the rest when leaving, over the topology's link, or already streamed there over a continuous one;
+    kv_arrived_at = the last arrival)
   - --warm-start: the first N sessions start at warm_turn's turn, at once; measurement_start comes when the last
     of them finished its first call; their first calls (only) are marked warmup
   - finished calls count vLLM's output tokens; a call stopped mid-stream is marked partial and counts the tokens it
@@ -430,6 +430,10 @@ class TestCustom(Router):
     def add_arguments(cls, parser):
         parser.add_argument("--test-log", help="where TestCustom logs its decisions")
         parser.add_argument("--test-virtual", help="send session 0 there at its second turn")
+        parser.add_argument("--test-stay", action="store_true", help="never move sessions between GPUs")
+        parser.add_argument("--test-leave-at", type=float, help="at the first decision this many s after the start, "
+                            "tell the oldest live session at each location with GPUs to leave (state.leave)")
+        parser.add_argument("--test-leave-to", help="... for this virtual location")
 
     def log(self, decision, session, info, state):
         workers = [{"index": w.index, "location": w.location, "active": w.active_sessions,
@@ -445,18 +449,38 @@ class TestCustom(Router):
                                 "locations": {n: [l.virtual, l.cap_w, l.power_w] for n, l in state.locations.items()}})
                     + "\\n")
 
+    def maybe_leave(self, state):
+        if self.args.test_leave_at is None or getattr(self, "left", False) \
+                or state.now - state.start < self.args.test_leave_at:
+            return
+        told = []
+        for w in state.workers:
+            here = sorted(s for s, x in w.sessions.items() if x.leaving is None)
+            if here:
+                told.append([here[0], w.location])
+        if not told:   # (no session placed yet: at a later decision)
+            return
+        self.left = True
+        for s, _ in told:
+            state.leave(state.sessions[s], self.args.test_leave_to)
+        with open(self.args.test_log, "a") as f:
+            f.write(json.dumps({"decision": "leave", "now": state.now, "told": told}) + "\\n")
+
     def route_session(self, session, state):
         self.log("session", session, None, state)
+        self.maybe_leave(state)
         return session.index % len(state.workers)
 
     def route_turn(self, session, turn, state):
         self.log("turn", session, turn, state)
+        self.maybe_leave(state)
         if self.args.test_virtual and session.index == 0 and turn.index == 1:
             return self.args.test_virtual
-        return (session.worker + 1) % len(state.workers)
+        return session.worker if self.args.test_stay else (session.worker + 1) % len(state.workers)
 
     def route_call(self, session, call, state):
         self.log("call", session, call, state)
+        self.maybe_leave(state)
         return session.worker
 """
 
@@ -470,7 +494,7 @@ def check_custom_policy():
 
     def consistent(entries):
         problems = []
-        for e in entries:
+        for e in (e for e in entries if e["decision"] != "leave"):
             for w in e["workers"]:
                 if w["active"] != sum(st != "think" for st in w["statuses"]) or \
                         w["in_flight"] != sum(st.startswith("llm") for st in w["statuses"]):
@@ -534,7 +558,8 @@ TOPO_PORTS = [18403, 18404]
 def check_topology():
     """--topology with locations A (port 18403) and C (18404) and the virtual location B, run with two mocks that
     keep a real KV pool with the topology's links (A -> B continuous: every chunk A stores is streamed to B; C -> B
-    on demand, 0.1 s per chunk). Per-location caps; at 1.5 s two sessions at A, at 2 s one at C, leave for B."""
+    on demand, 0.1 s per chunk). Per-location caps; a policy (TestCustom) tells the oldest live session at A and
+    at C to leave for B at 1.5 s (state.leave), and later sends one there by naming it from route_turn."""
     sys.path.insert(0, os.path.join(os.path.dirname(R), "..", "kvshare"))
     sys.path.insert(0, os.path.dirname(R))
     import topology
@@ -544,8 +569,6 @@ def check_topology():
             "wan": {"bandwidth": 20000, "latency": 0.05},
             "wan_overrides": {"A->B": {"mode": "continuous", "bandwidth": 1e6, "latency": 0.01}}}
     json.dump(topo, open("topology.json", "w"))
-    json.dump([{"at": 1.5, "from": "A", "to": "B", "sessions": 2}, {"at": 2.0, "from": "C", "to": "B", "sessions": 1}],
-              open("moves.json", "w"))
     json.dump({"A": [[1, 300], [1, 200]], "C": [[5, 100]]}, open("loc_caps.json", "w"))
     with open("long_traces.jsonl", "w") as f:   # sessions live longer (think time 1 s), so some are live at 1.5-2 s
         for line in open("traces.jsonl"):
@@ -560,7 +583,9 @@ def check_topology():
                 stderr=subprocess.DEVNULL) for g in topology.instances(topo)]
     time.sleep(2)
     try:
-        calls, events, received, proc, _ = run("topology", [], "--topology", "topology.json", "--virtual-moves", "moves.json",
+        calls, events, received, proc, _ = run("topology", [], "--topology", "topology.json", "--policy", "test_custom",
+                                               "--migrate", "call", "--test-stay", "--test-leave-at", "1.5",
+                                               "--test-leave-to", "B", "--test-log", "log_leave.jsonl",
                                                "--power-caps", "loc_caps.json", "--trace", "long_traces.jsonl",
                                                kv_pool_db=f"/dev/shm/{name}.db", ports=TOPO_PORTS, duration=60,
                                                interarrival=0.3)
@@ -570,32 +595,25 @@ def check_topology():
               "the instances and their locations come from the topology")
         caps = sorted((e["location"], e["cap_w"]) for e in events if e["event"] == "power_cap")
         check(caps == [("A", 200.0), ("A", 300.0), ("C", 100.0)], f"each location's caps are logged ({caps})")
-        orders = [e for e in events if e["event"] == "virtual_order"]
+        leave = next((json.loads(l) for l in open("log_leave.jsonl") if '"leave"' in l), {"told": [], "now": 0})
+        told = {s: loc for s, loc in leave["told"]}
         moves = {e["session"]: e for e in events if e["event"] == "virtual_move"}
-        starts = {e["session"]: e for e in events if e["event"] == "session_start"}
         ended = {e["session"]: e["time"] for e in events if e["event"] in ("session_end", "session_cut")}
-        check([len(o["chosen"]) for o in orders] == [2, 1], f"each order chose its sessions ({[o['chosen'] for o in orders]})")
+        check(sorted(told.values()) == ["A", "C"], f"the policy told one session at A and one at C to leave ({told})")
         problems = []
-        for order in orders:
-            location = {"A": 0, "C": 1}[order["from"]]
-            earlier = {s for o in orders if o["time"] < order["time"] for s in o["chosen"]}   # (already leaving)
-            live = sorted(s for s, e in starts.items() if e["time"] <= order["time"] < ended.get(s, 1e18)
-                          and e["instance"] == location and s not in earlier)   # (round_robin: sessions never move)
-            if order["chosen"] != live[:len(order["chosen"])]:
-                problems.append(f"order {order}: chose {order['chosen']}, the oldest live there were {live}")
-            for s in order["chosen"]:
-                if s not in moves:
-                    if s not in ended:
-                        problems.append(f"session {s} was told to leave, but neither left nor ended")
-                    continue
-                move = moves[s]
-                if move["time"] < order["time"] or move["from_location"] != order["from"] or move["to_location"] != "B":
-                    problems.append(f"virtual_move {move} does not follow its order")
-                if any(c["start_time"] > move["time"] for c in calls if c["session"] == s):
-                    problems.append(f"session {s} made calls after it left")
-        check(not problems and len(moves) >= 2, f"the chosen sessions left as ordered and made no more calls ({len(moves)} left)"
+        for s, loc in told.items():
+            if s not in moves:
+                if s not in ended:
+                    problems.append(f"session {s} was told to leave, but neither left nor ended")
+                continue
+            move = moves[s]
+            if abs(move["told_at"] - leave["now"]) > 0.5 or move["from_location"] != loc or move["to_location"] != "B":
+                problems.append(f"virtual_move {move} does not follow the policy's state.leave")
+            if any(c["start_time"] > move["time"] for c in calls if c["session"] == s):
+                problems.append(f"session {s} made calls after it left")
+        check(not problems and len(moves) >= 2, f"the sessions told to leave did, and made no more calls ({len(moves)} left)"
               + (f": {problems[:2]}" if problems else ""))
-        check(set(moves) <= {s for o in orders for s in o["chosen"]}, "no other session left")
+        check(set(moves) == set(told), "no other session left")
         pool = KVPool(name, layout=None)
         bad, from_a, from_c = [], 0, 0
         for s, move in moves.items():
@@ -606,26 +624,31 @@ def check_topology():
             sent = pool._db().execute("SELECT src, departs_at, visible_at FROM transfers WHERE trigger = ? ORDER BY departs_at",
                                       (f"leave-s{s}",)).fetchall()
             if move["request_id"] != last_call["request_id"] or move["chunks"] != len(keys) or move["chunks_missing"] != 0 \
+                    or move["chunks_sent"] + move["chunks_already_there"] != len(keys) \
                     or arrived[1] != len(keys) or abs(arrived[0] - move["kv_arrived_at"]) > 1e-6 \
                     or abs(move["transfer_s"] - (move["kv_arrived_at"] - move["sent_at"])) > 1e-6 \
-                    or not move["time"] <= move["sent_at"] < move["time"] + 2 or len(sent) != move["chunks_sent"]:
+                    or abs(move["total_s"] - (move["kv_arrived_at"] - move["told_at"])) > 1e-6 \
+                    or not (move["told_at"] <= (move["precopy_at"] or move["told_at"]) <= move["time"] <= move["sent_at"]
+                            < move["time"] + 2) \
+                    or len(sent) != move["chunks_precopied"] + move["chunks_sent"]:   # (pre-copy + the rest)
                 bad.append(f"session {s}: {move} vs keys {len(keys)}, arrivals {arrived}, sent {len(sent)}")
             if move["from_location"] == "A":   # every chunk was streamed to B as A stored it
                 from_a += 1
-                if move["chunks_sent"] != 0 or move["chunks_already_there"] != len(keys) or site != f"A/{TOPO_PORTS[0]}":
+                if move["chunks_sent"] or move["chunks_precopied"] or move["chunks_already_there"] != len(keys) \
+                        or site != f"A/{TOPO_PORTS[0]}":
                     bad.append(f"session {s} at A: expected everything already at B: {move}")
-            else:   # sent over C -> B, one chunk at a time: 0.05 s each, + 0.05 s latency; except the chunks of the
-                from_c += 1   # shared system prompt, which A also stored and streamed to B
+            else:   # sent over C -> B (in the background from when it was told, then the rest), one chunk at a time:
+                from_c += 1   # 0.05 s each + 0.05 s latency; but for the shared system prompt, which A streamed to B
                 gaps = [b[1] - a[1] for a, b in zip(sent, sent[1:])]
-                if not 0 < move["chunks_sent"] == len(keys) - move["chunks_already_there"] \
-                        or {src for src, _, _ in sent} != {f"C/{TOPO_PORTS[1]}"} or any(abs(g - 0.05) > 1e-6 for g in gaps) \
-                        or abs(move["transfer_s"] - (0.05 * len(sent) + 0.05)) > 0.05:
-                    bad.append(f"session {s} at C: expected {len(keys)} chunks over C->B: {move}, gaps {gaps[:3]}")
+                if not 0 < len(sent) or {src for src, _, _ in sent} != {f"C/{TOPO_PORTS[1]}"} \
+                        or any(g < 0.05 - 1e-6 for g in gaps) or any(abs(v - d - 0.1) > 1e-6 for _, d, v in sent):
+                    bad.append(f"session {s} at C: expected its chunks over C->B, one at a time: {move}, gaps {gaps[:3]}")
         check(not bad and from_a and from_c, f"each virtual_move matches the pool: its last call's chunks all at B, the last "
                                              f"arrival logged ({from_a} from A: streamed already; {from_c} from C: sent then, "
                                              f"but for the shared prefix)"
               + (f": {bad[:2]}" if bad else ""))
-        print("   " + ", ".join(f"session {s}: {m['chunks']} chunks, last at B {m['transfer_s']:.2f}s after sending"
+        print("   " + ", ".join(f"session {s}: {m['chunks']} chunks ({m['chunks_precopied']} ahead), all at B "
+                                f"{m['total_s']:.2f}s after told"
                                 for s, m in sorted(moves.items())))
         print("   a policy sends a session to the virtual location")
         calls, events, received, proc, _ = run("topology_policy", [], "--topology", "topology.json", "--policy", "test_custom",
@@ -636,15 +659,21 @@ def check_topology():
         moves = [e for e in events if e["event"] == "virtual_move"]
         move = moves[0] if len(moves) == 1 else {}
         found = pool.request_keys(move["request_id"]) if move.get("request_id") else None
-        check(len(moves) == 1 and move["session"] == 0 and move["by"] == "policy" and move["to_location"] == "B"
+        check(len(moves) == 1 and move["session"] == 0 and move["to_location"] == "B"
               and move["turn"] == 1 and found and move["chunks"] == len(found[1]) and move["chunks_missing"] == 0
               and not any(c["session"] == 0 and c["turn"] >= 1 for c in calls),
               f"route_turn named the virtual location: session 0 left at its second turn with its KV "
-              f"({move.get('chunks')} chunks, by {move.get('by')})")
+              f"({move.get('chunks')} chunks)")
         entries = [json.loads(l) for l in open("log_topo.jsonl")]
         seen = entries[-1]["locations"]
         check(seen["B"][0] is True and seen["A"][0] is False and seen["A"][1] in (300.0, 200.0) and seen["C"][1] == 100.0,
               f"decisions see the locations, which are virtual, and each one's cap now ({seen})")
+        bad = subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival", "0.2",
+                              "--duration", "5", "--topology", "topology.json", "--policy", "test_custom", "--test-leave-at", "0",
+                              "--test-leave-to", "B", "--test-log", "log_bad.jsonl", "--kv-pool-db", f"/dev/shm/{name}.db"],
+                             capture_output=True, text=True, timeout=60)
+        check(bad.returncode != 0 and "without --migrate" in bad.stdout + bad.stderr,
+              "state.leave without --migrate (placement only) is refused")
     finally:
         for m in mocks:
             m.terminate()
@@ -655,11 +684,6 @@ def check_topology():
     def refused(*extra):
         return subprocess.run([sys.executable, R, "--trace", "traces.jsonl", "--out-dir", "out_bad", "--mean-interarrival",
                                "1", "--duration", "5", *extra], capture_output=True, text=True)
-    json.dump([{"at": 1, "from": "A", "to": "C", "sessions": 1}], open("bad_moves.json", "w"))
-    bad = refused("--topology", "topology.json", "--virtual-moves", "bad_moves.json")
-    check(bad.returncode != 0 and "a virtual location" in bad.stdout + bad.stderr, "an order to a location with GPUs is refused")
-    bad = refused("--url", f"http://127.0.0.1:{PORTS[0]}", "--virtual-moves", "moves.json")
-    check(bad.returncode != 0 and "--virtual-moves needs a --topology" in bad.stderr, "--virtual-moves without --topology is refused")
     bad = refused("--topology", "topology.json", "--url", f"http://127.0.0.1:{PORTS[0]}")
     check(bad.returncode != 0 and "not both" in bad.stderr, "--topology with --url is refused")
 
@@ -733,7 +757,7 @@ try:
     print("-- a custom policy (a new file in replay/policies/)")
     check_custom_policy()
 
-    print("-- --topology, per-location caps and --virtual-moves")
+    print("-- --topology, per-location caps and moves to a virtual location")
     check_topology()
 
     print("-- trace format")

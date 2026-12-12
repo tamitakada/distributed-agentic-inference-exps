@@ -20,7 +20,7 @@ def preprocess_calls(starts: list, paths: list[str], labels: list[str]):
         trace = None
         for log in Path(path).glob("traces_*.jsonl"):
             df = pd.read_json(log, lines=True)
-            trace = df if not trace else pd.concat(trace, df)
+            trace = df if trace is None else pd.concat([trace, df])
 
         dfs[label] = pd.read_json(os.path.join(path, "calls.jsonl"), lines=True)
         dfs[label] = dfs[label].merge(trace[["request_id", "queue_s"]], on="request_id", how="left")

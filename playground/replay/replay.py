@@ -4,7 +4,7 @@ Usage:
     python3 replay/replay.py (--topology FILE | --url http://127.0.0.1:8100 [--url ...]) \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
         [--slots N [--warm-start] | --sessions FILE] [--policy round_robin|least_loaded [--migrate turn|call]]
-        [--on-move wait|recompute] [--virtual-moves FILE] [--power-caps FILE] [--system-prompt FILE]
+        [--on-move wait|recompute] [--power-caps FILE] [--system-prompt FILE]
 
 Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order.
 With --slots N, only the first N sessions start that way, one per slot; after that, each new session
@@ -44,16 +44,16 @@ e.g. to fit long sessions into a small GPU; timing and session structure are unc
 
 Instances and locations. With --topology FILE (replay/topology.py; launch_cluster.sh starts its instances),
 the instances are the topology's GPUs, in file order, grouped by location; with --url, each instance is its
-own location, named after its port. A location without GPUs (--topology only) is virtual: sessions are never
-placed there, but --virtual-moves can send them there (below).
+own location, named after its port. A location without GPUs (--topology only) is virtual: a policy can
+move sessions there (never place them), and the client then sends them no more requests (below).
 
 Routing. A policy (--policy; one file each in replay/policies/, see policies/__init__.py for writing
 one) decides: route_session places each new session (its first turn) on an instance; by default that is
 all, every session stays where it was placed. With --migrate turn, the policy's route_turn picks the
 instance again at the start of every later turn, for the whole turn; with --migrate call, its route_call
 also does before every later call within a turn (the session may move between any two calls). A policy
-that overrides neither never migrates (--migrate is refused). route_turn and route_call may also name a
-virtual location: the session then leaves for it (as with --virtual-moves below; virtual_move by "policy").
+that overrides neither never migrates (--migrate is refused). A policy moves a session to a virtual
+location with state.leave (or by naming it from route_turn / route_call): see "Virtual locations" below.
 Every decision sees the whole cluster as it is then: each instance's sessions and their status (between
 turns, waiting for or receiving a call's tokens, on a tool), when each was assigned and its turn arrived,
 calls in flight, the latest vLLM metrics, and each instance's and location's mean power over the last 3
@@ -70,13 +70,14 @@ A turn on another instance than the session's previous turn "moves" the session.
 loaded from the shared pool (--on-move wait; this may wait for the emulated network) or recomputed
 (--on-move recompute) by the turn's first call; the turn's later calls find it on their instance.
 
-Virtual moves (--virtual-moves FILE, with --topology and a shared pool): a JSON list of orders,
-[{"at": seconds after the start, "from": "A", "to": "B", "sessions": N}, ...]: at that time, the N
-sessions running at location A that started first (live, not already leaving) are told to leave for the
-virtual location B. Each leaves at once if it is idle (think or tool time), else as soon as its LLM
-call in progress is over: its KV (the context of its last finished call, as the pool recorded it) is sent
-to B through the shared pool, exactly as to a real location over the topology's link (chunks already
-streamed there over a continuous link are not sent again), and the session ends there: no more turns.
+Virtual locations (with --topology and a shared pool). When a policy tells a session to leave for a
+virtual location (state.leave), the context of its last finished call starts copying there at once, in
+the background (pre-copy), while it finishes what it is doing. It leaves at its next routing point (with
+--migrate call its next call, with --migrate turn its next turn; at once if it is between turns): then
+the rest of its KV (the context of its last finished call, as the pool recorded it) is sent there through
+the shared pool, exactly as to a real location over the topology's link (chunks already there, pre-copied
+or streamed over a continuous link, are not sent again), and the client sends it no more requests: its
+later calls count as running at the virtual location.
 A virtual_move event records when the last chunk arrives (kv_arrived_at).
 
 Power caps (--power-caps FILE or --power-cap-random): a cap per location (not per instance) over time,
@@ -101,13 +102,17 @@ Outputs in --out-dir:
                  active_context_tokens (the sum of the contexts of its active sessions) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
                  session_clipped / session_cut / virtual_move (from_instance, from_location, to_location,
-                 request_id: its last call, chunks of its KV: sent now, already there or on their way,
-                 missing from the pool; sent_at: when its chunks were sent (after `time` by the wait for
-                 vLLM to record its last call, at most 2 s); kv_arrived_at: when the last chunk is at the
-                 virtual location; transfer_s: from sent_at to then, negative if all was there already);
+                 told_at: when it was told to leave;
+                 precopy_at / chunks_precopied / precopy_arrived_at: the background copy started then
+                 (the context of its last finished call); request_id: its last call, chunks of its KV:
+                 sent now, already there or on their way (pre-copied ones included), missing from the
+                 pool; sent_at: when the rest was sent (after `time` by the wait for vLLM to record its
+                 last call, at most 2 s); kv_arrived_at: when the last chunk is at the virtual location;
+                 transfer_s: from sent_at to then, total_s: from told_at to then; negative if all was
+                 there already);
                  per run: measurement_start (--warm-start) /
-                 power_cap (location, cap_w: when each location's cap step begins) / virtual_order (an
-                 order of --virtual-moves and the sessions it chose) / sessions_exhausted / run_end
+                 power_cap (location, cap_w: when each location's cap step begins) / sessions_exhausted /
+                 run_end
 migration_end, one per move (per moved call: turn and call say which): `time` is when the session's KV
 became usable at the new instance.
   kv "loaded" (--on-move wait with a shared pool): the end of the moved call's wait for the pool/network
@@ -334,7 +339,7 @@ def timing_metrics(t_send, token_times, usage, received):
 
 
 class SessionLeft(Exception):
-    """A session left for a virtual location (--virtual-moves, or its policy): it has no more turns."""
+    """A session left for a virtual location (its policy sent it there): it sends no more requests."""
 
 
 class Replayer:
@@ -352,6 +357,8 @@ class Replayer:
         self.last_request = {}             # session -> request_id of its last finished call
         self.leaving = {}                  # session -> the virtual location it was told to leave for
         self.told = {}                     # session -> asyncio.Event, set when it is told to leave
+        self.leave_info = {}               # session -> who told it (by), when (told_at), its pre-copy task
+        cluster.on_leave = self.tell_leave
         self.pool = None                   # the shared pool (opened at the first virtual move)
         self.live = self.max_live = 0      # sessions running now / at most
         self.warming = set()               # --warm-start: sessions whose first call has not finished yet
@@ -385,8 +392,8 @@ class Replayer:
             return s.worker
         target = self.checked(decision, getattr(self.policy, decision)(s, info, self.cluster))
         if isinstance(target, str):
-            self.leaving[session] = target
-            await self.leave_if_told(session, s.worker, tags, by="policy")
+            self.tell_leave(session, target)
+            await self.leave_if_told(session, s.worker, tags, "turn" if decision == "route_turn" else "call")
         if target != s.worker:
             self.cluster.assign(s, target)
         return target
@@ -417,8 +424,8 @@ class Replayer:
                 if turn < first_turn:   # (--warm-start: the session's life before the run)
                     continue
                 if turn > first_turn:   # (a session's first turn starts at once)
-                    await self.wait(index, t["think_time"])
-                    await self.leave_if_told(index, instance, {**tags, "turn": turn})
+                    await self.wait(index, t["think_time"], "turn")
+                    await self.leave_if_told(index, instance, {**tags, "turn": turn}, "turn")
                 if t["max_context"] > self.max_model_len:
                     self.events.write(event="session_clipped", time=time.time(), turn=turn,
                                       needed_context=t["max_context"], max_model_len=self.max_model_len, **tags)
@@ -451,6 +458,9 @@ class Replayer:
             self.live -= 1
             self.cluster.remove(state)
             self.told.pop(index, None)
+            pending = self.leave_info.pop(index, {}).get("precopy")
+            if pending and not pending.done():
+                pending.cancel()
 
     async def agent(self, calls, context, rng, instance, moved_from, tags):
         """Replay one agent loop on `instance`: LLM call, then its tool time (idle), repeat.
@@ -460,7 +470,7 @@ class Replayer:
         state = self.cluster.sessions[tags["session"]]
         for i, call in enumerate(calls):
             if i > 0:
-                await self.leave_if_told(tags["session"], instance, {**tags, "call": i})
+                await self.leave_if_told(tags["session"], instance, {**tags, "call": i}, "call")
                 previous = instance
                 info = self.cluster.call_arrived(state, i, call["prompt_tokens"])
                 instance = await self.route(tags["session"], "route_call", info, {**tags, "call": i})
@@ -475,7 +485,7 @@ class Replayer:
                 task = asyncio.create_task(self.migration_end(record, moved_from, tags))
                 self.background.add(task)
                 task.add_done_callback(self.background.discard)
-            await self.wait(tags["session"], call["tool_idle"])
+            await self.wait(tags["session"], call["tool_idle"], "call")
         return len(calls), instance
 
     async def migration_end(self, record, moved_from, tags):
@@ -503,40 +513,81 @@ class Replayer:
                 event.update(time=record["start_time"], kv_wait_s=0.0, chunks_waited=0)
         self.events.write(**event)
 
-    async def wait(self, session, seconds):
-        """Idle (think or tool time) for `seconds`, or until the session is told to leave."""
+    def tell_leave(self, session, location):
+        """Tell a session to leave for a virtual location (a policy's state.leave or route_* answer). Its KV
+        starts copying there now, in the background (pre-copy: the context of its last finished call), while
+        it finishes its call or tool time; it leaves at its next routing point (may_leave), sending only what
+        is not there yet. A session that is idle leaves at once."""
+        if session in self.leaving:
+            return
+        if self.kv_pool_db is None:
+            raise SystemExit(f"sessions can only leave for {location} through a shared pool, but there is none at "
+                             f"the --kv-pool-db path")
+        if self.migrate is None:
+            raise SystemExit(f"policy {self.policy.name} moved a session without --migrate (placement only)")
+        self.leaving[session] = self.cluster.sessions[session].leaving = location
+        task = asyncio.create_task(self.send_context(session, location))
+        self.leave_info[session] = {"told_at": time.time(), "precopy": task}
+        self.told.setdefault(session, asyncio.Event()).set()   # (wakes it if it is idle and may leave)
+
+    def may_leave(self, session, at):
+        """Whether a session told to leave does so at this routing point ("turn" or "call"): at any point
+        with --migrate call, at turn starts only with --migrate turn."""
+        return at == "turn" or self.migrate == "call"
+
+    async def wait(self, session, seconds, at):
+        """Idle (think or tool time) for `seconds`, or until the session is told to leave, if it may leave at
+        the routing point that follows (`at`)."""
+        end = time.monotonic() + seconds
         try:
             await asyncio.wait_for(self.told.setdefault(session, asyncio.Event()).wait(), seconds)
         except TimeoutError:
-            pass
-
-    async def leave_if_told(self, session, instance, tags, by="order"):
-        """At a routing point: if the session was told to leave for a virtual location (--virtual-moves, or
-        by="policy"), send its KV there, write virtual_move, and end the session (SessionLeft)."""
-        to = self.leaving.get(session)
-        if to is None:
             return
-        self.cluster.sessions[session].leaving = to
+        if not self.may_leave(session, at):
+            await asyncio.sleep(max(0.0, end - time.monotonic()))
+
+    async def send_context(self, session, to):
+        """Send the context of the session's last finished call to `to` (chunks already there or on their
+        way are not sent again). Returns (when sending started, keys, chunks sent, already there, missing,
+        when the last arrives), or None if it has no finished call (or vLLM has not recorded it within 2 s)."""
+        request_id = self.last_request.get(session)
+        if request_id is None:
+            return None
+        for _ in range(20):   # vLLM records a request's chunks once it has finished: allow it up to 2 s
+            found = await asyncio.to_thread(self.open_pool().request_keys, request_id)
+            if found:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            return None
+        site, keys = found
+        started = time.time()
+        last, sent, already, missing = await asyncio.to_thread(self.pool.send_chunks, keys, to, f"leave-s{session}", site)
+        return started, request_id, keys, sent, already, missing, last
+
+    async def leave_if_told(self, session, instance, tags, at):
+        """At a routing point (`at`: "turn" or "call"): if the session was told to leave and may leave here,
+        send what of its KV is not at the virtual location yet, write virtual_move, and end it (SessionLeft)."""
+        to = self.leaving.get(session)
+        if to is None or not self.may_leave(session, at):
+            return
+        info = self.leave_info.pop(session)
+        pre = await info["precopy"]   # (the background copy: usually long done)
         now = time.time()
-        event = {"event": "virtual_move", "time": now, "by": by, "from_instance": instance,
-                 "from_location": self.locations[instance], "to_location": to,
-                 "request_id": self.last_request.get(session), "chunks": None, "chunks_sent": None,
-                 "chunks_already_there": None, "chunks_missing": None, "sent_at": None, "kv_arrived_at": None,
-                 "transfer_s": None}
-        found = None
-        if event["request_id"] is not None:
-            for _ in range(20):   # vLLM records a request's chunks once it has finished: allow it up to 2 s
-                found = await asyncio.to_thread(self.open_pool().request_keys, event["request_id"])
-                if found:
-                    break
-                await asyncio.sleep(0.1)
-        if found:
-            site, keys = found
-            sent_at = time.time()
-            last, sent, already, missing = await asyncio.to_thread(self.pool.send_chunks, keys, to,
-                                                                   f"leave-s{session}", site)
-            event.update(chunks=len(keys), chunks_sent=sent, chunks_already_there=already, chunks_missing=missing,
-                         sent_at=sent_at, kv_arrived_at=last, transfer_s=None if last is None else last - sent_at)
+        event = {"event": "virtual_move", "time": now, "told_at": info["told_at"],
+                 "from_instance": instance, "from_location": self.locations[instance], "to_location": to,
+                 "request_id": self.last_request.get(session), "precopy_at": None, "chunks_precopied": 0,
+                 "precopy_arrived_at": None, "chunks": None, "chunks_sent": None, "chunks_already_there": None,
+                 "chunks_missing": None, "sent_at": None, "kv_arrived_at": None, "transfer_s": None, "total_s": None}
+        if pre:
+            event.update(precopy_at=pre[0], chunks_precopied=pre[3], precopy_arrived_at=pre[6])
+        final = await self.send_context(session, to)
+        if final:
+            sent_at, request_id, keys, sent, already, missing, last = final
+            event.update(request_id=request_id, chunks=len(keys), chunks_sent=sent, chunks_already_there=already,
+                         chunks_missing=missing, sent_at=sent_at, kv_arrived_at=last,
+                         transfer_s=None if last is None else last - sent_at,
+                         total_s=None if last is None else last - info["told_at"])
         self.events.write(**event, **{k: v for k, v in tags.items() if k not in ("agent", "warmup")})
         raise SessionLeft
 
@@ -597,7 +648,7 @@ class Replayer:
         return record
 
 
-# ---- power caps and virtual moves ----
+# ---- power caps ----
 
 def power_cap_schedule(locations, duration, seed, steps_file=None, base=250.0, flex=(0.0, 200.0),
                        step_seconds=(600.0, 900.0)):
@@ -637,32 +688,6 @@ async def log_power_caps(events, schedules, start, duration):
     for t, location, cap in steps:
         await asyncio.sleep(max(0.0, start + t - time.time()))
         events.write(event="power_cap", time=time.time(), location=location, cap_w=cap)
-
-
-def read_virtual_moves(path, topo):
-    """--virtual-moves FILE: [{"at", "from", "to", "sessions"}], checked against the topology."""
-    with open(path) as f:
-        orders = json.load(f)
-    physical, virtual = {g["location"] for g in topology.instances(topo)}, set(topology.virtual_locations(topo))
-    for order in orders:
-        if set(order) != {"at", "from", "to", "sessions"} or order["from"] not in physical \
-                or order["to"] not in virtual or order["sessions"] < 1 or order["at"] < 0:
-            raise SystemExit(f"{path}: each order is {{\"at\": s, \"from\": a location with GPUs {sorted(physical)}, "
-                             f"\"to\": a virtual location {sorted(virtual)}, \"sessions\": N >= 1}}; got {order}")
-    return sorted(orders, key=lambda o: o["at"])
-
-
-async def order_virtual_moves(replayer, orders, start):
-    """At each order's time, tell its sessions to leave (see "Virtual moves" in the module docstring)."""
-    for order in orders:
-        await asyncio.sleep(max(0.0, start + order["at"] - time.time()))
-        here = sorted(s for s, state in replayer.cluster.sessions.items()
-                      if state.location == order["from"] and s not in replayer.leaving)
-        chosen = here[:order["sessions"]]
-        for session in chosen:
-            replayer.leaving[session] = replayer.cluster.sessions[session].leaving = order["to"]
-            replayer.told.setdefault(session, asyncio.Event()).set()   # (wakes it if it is idle)
-        replayer.events.write(event="virtual_order", time=time.time(), **order, chosen=chosen)
 
 
 def read_wait(db_path, request_id):
@@ -750,8 +775,8 @@ async def main(args):
             args.token_salt = uuid.uuid4().hex[:12]
         start = time.time()
         with open(f"{args.out_dir}/config.json", "w") as f:
-            json.dump({**{k: v for k, v in vars(args).items() if k not in ("topo", "orders")}, "model": model, "instances": instances,
-                       "topology_config": args.topo, "virtual_moves_orders": args.orders, "power_cap_schedules": caps,
+            json.dump({**{k: v for k, v in vars(args).items() if k != "topo"}, "model": model, "instances": instances,
+                       "topology_config": args.topo, "power_cap_schedules": caps,
                        "max_model_len": max_model_len, "cached_tokens_reported": cache_reported,
                        "system_prompt_tokens": len(shared_prefix), "sessions_available": len(traces),
                        "start_time": start}, f, indent=2)
@@ -762,9 +787,6 @@ async def main(args):
         kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
         if len(args.url) > 1 and kv_pool_db is None and args.migrate:
             print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
-        if args.orders and kv_pool_db is None:
-            raise SystemExit(f"--virtual-moves sends sessions' KV through the shared pool, but there is none at "
-                             f"{args.kv_pool_db} (launch the instances with KV_POOL_BYTES set)")
         replayer = Replayer(http, args.url, model, max_model_len, cache_reported, policy, cluster, args.migrate,
                             args.on_move, shared_prefix, args.out_dir, kv_pool_db)
         rng = random.Random(args.seed)
@@ -792,8 +814,6 @@ async def main(args):
         background = []   # (cancelled when the run ends)
         if caps is not None:
             background.append(asyncio.create_task(log_power_caps(replayer.events, caps, start, args.duration)))
-        if args.orders:
-            background.append(asyncio.create_task(order_virtual_moves(replayer, args.orders, start)))
         tasks, exhausted = [], False
         try:
             async with asyncio.timeout(args.duration):
@@ -872,9 +892,6 @@ if __name__ == "__main__":
                         "route_call between calls within a turn (default: never, placement only)")
     p.add_argument("--power-window", type=float, default=60.0, metavar="S",
                    help="window of the power means policies see: the last 3 complete windows (default 60)")
-    p.add_argument("--virtual-moves", metavar="FILE",
-                   help="JSON list of orders [{\"at\": s, \"from\": location, \"to\": virtual location, \"sessions\": N}] "
-                        "(see Virtual moves above; needs --topology and a shared pool)")
     g = p.add_argument_group("power caps, per location (logged; see replay/cap_compliance.py)")
     g.add_argument("--power-caps", help="JSON file: {location: [[duration_s, cap_w], ...]} (the last cap holds after "
                                         "them; without --topology, a location is an instance's port)")
@@ -910,9 +927,6 @@ if __name__ == "__main__":
         movers = sorted(n for n, c in policies.POLICIES.items() if c.migrates())
         p.error(f"{args.policy} never migrates (it overrides neither route_turn nor route_call): --migrate needs "
                 f"one of {movers}")
-    if args.virtual_moves and not (args.topo and topology.virtual_locations(args.topo)):
-        p.error("--virtual-moves needs a --topology with a virtual location (one without GPUs)")
-    args.orders = read_virtual_moves(args.virtual_moves, args.topo) if args.virtual_moves else []
     if len(args.url) == 1 and args.policy != "round_robin" and not (args.topo and topology.virtual_locations(args.topo)):
         p.error(f"one instance: only --policy round_robin (with nowhere else to go, {args.policy} could "
                 f"only make the same choice)")

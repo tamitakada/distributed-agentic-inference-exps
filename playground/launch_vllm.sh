@@ -72,6 +72,18 @@ if [ -n "${KV_POOL_BYTES:-}" ]; then
     LINKS_JSON=${KV_LINKS:-"{}"}
     POOL_BYTES_JSON=$KV_POOL_BYTES
     [ "$KV_POOL_BYTES" = unlimited ] && POOL_BYTES_JSON='"unlimited"'   # index-only pool: no room limit, no bytes kept
+    case "${KV_DISK:-0}" in 0|1) ;; *) echo "KV_DISK must be 0 or 1 (got '$KV_DISK')"; exit 1 ;; esac
+    if [ -n "${KV_NETWORK:-}" ]; then   # (a topology) the network comes whole from it: nothing may be ignored silently
+        for v in KV_DISK KV_DISK_READ_BW KV_DISK_WRITE_BW KV_DISK_LATENCY KV_TRANSFER_MODE KV_LINK_BANDWIDTH \
+                 KV_LINK_LATENCY KV_LINKS; do
+            if [ -n "${!v:-}" ] && [ "${!v}" != 0 ]; then
+                echo "$v is set, but KV_NETWORK (a topology, e.g. from launch_cluster.sh) sets the whole network,"
+                echo "so $v would be ignored. Put it in the topology file instead (an emulated disk: its \"disk\""
+                echo "entry; links: \"link\", \"wan\", \"wan_overrides\") and unset $v (or unset KV_NETWORK)."
+                exit 1
+            fi
+        done
+    fi
     DISK_JSON=null
     if [ "${KV_DISK:-0}" = 1 ]; then
         DISK_JSON="{\"read_bandwidth\": ${KV_DISK_READ_BW:-4e9}, \"write_bandwidth\": ${KV_DISK_WRITE_BW:-2e9}, \"latency\": ${KV_DISK_LATENCY:-1e-4}}"

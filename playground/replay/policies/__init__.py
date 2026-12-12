@@ -24,9 +24,15 @@ A policy is a subclass of Router, registered with @register, with a `name` (its 
 
 Decisions. route_session returns a worker index (new sessions only go to GPUs). route_turn and route_call
 return a worker index, or the name of a virtual location (a location without GPUs): the session's KV is
-then sent there and the session ends for good (see "Virtual moves" in replay.py). By default a policy
+then sent there and the session ends for good (see "Virtual locations" in replay.py). By default a policy
 only places sessions: route_turn is called only with --migrate turn or call, and route_call only with
 --migrate call; a policy that overrides neither never migrates (--migrate is refused for it).
+A policy can also tell any session to leave for a virtual location at any decision, with
+state.leave(session, location) (needs --migrate): its KV starts copying there at once, in the background
+(the context of its last finished call), while it finishes its call or tool time; it leaves at its next
+routing point (with --migrate call: its next call; with --migrate turn: its next turn; at once if it is
+between turns), sending only the chunks not there yet. Answering a virtual location from route_turn or
+route_call instead leaves at that point, with no copying ahead.
 self.args has every command-line argument (the policy's own too) and self.rng a random stream of the
 policy's own (seeded by --seed).
 
@@ -36,6 +42,8 @@ What a decision sees (`state`, a Cluster; read it, don't change it):
   state.locations          {name: Location}, virtual ones included
   state.sessions           {index: Session}, every live session (one being placed too: on no worker yet)
   state.window_s           --power-window (s)
+  state.virtual            names of the virtual locations
+  state.leave(session, location)   tell a session to leave (above)
 Worker: index, url, port, location, site, gpu (with --topology), sessions ({index: Session} assigned here,
   between turns too), active_sessions (in a turn), calls_in_flight, waiting_calls (sent, no token yet),
   active_context_tokens, power_w (mean power of its card over each of the last 3 complete windows of
@@ -239,11 +247,20 @@ class Cluster:
                           for n in names}
         self.virtual = [n for n, loc in self.locations.items() if loc.virtual]
         self.sessions = {}
+        self.on_leave = None   # set by replay.py: on_leave(session index, location)
         self.power = PowerReader(out_dir, [w.port for w in self.workers], self.start, window_s)
 
     @property
     def now(self):
         return time.time()
+
+    def leave(self, session, location):
+        """Tell `session` to leave for the virtual location `location` (see the module docstring)."""
+        if location not in self.virtual:
+            raise ValueError(f"{location!r} is not a virtual location: {self.virtual}")
+        if self.on_leave is None:
+            raise RuntimeError("sessions can only be told to leave during a replay")
+        self.on_leave(session.index, location)
 
     # -- bookkeeping, called by replay.py --
     def add_session(self, index, session_id):

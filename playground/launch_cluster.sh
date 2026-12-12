@@ -25,6 +25,15 @@ if [ "$SITES" -gt 1 ] && [ -z "${KV_POOL_BYTES:-}" ]; then
     echo "this topology has $SITES sites: set KV_POOL_BYTES and KV_CPU_BYTES (sessions move through the shared pool)"
     exit 1
 fi
+for v in KV_DISK KV_DISK_READ_BW KV_DISK_WRITE_BW KV_DISK_LATENCY KV_TRANSFER_MODE KV_LINK_BANDWIDTH \
+         KV_LINK_LATENCY KV_LINKS; do   # (the topology sets the whole network: these would be ignored)
+    if [ -n "${!v:-}" ] && [ "${!v}" != 0 ]; then
+        echo "$v is set, but the topology sets the whole network, so it would be ignored: put it in $TOPOLOGY"
+        echo "(an emulated disk: \"disk\": {\"read_bandwidth\": ..., \"write_bandwidth\": ..., \"latency\": ...};"
+        echo "links: \"link\", \"wan\", \"wan_overrides\") and unset $v."
+        exit 1
+    fi
+done
 export KV_NETWORK
 KV_NETWORK=$(topology network)
 
