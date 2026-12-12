@@ -15,6 +15,8 @@ replay/
   sample_sessions.py  a random session list for replay.py --sessions (n sessions that can run as listed)
   trace_collector.py  receives vLLM's per-request traces (VLLM_TRACE=1): time queued and prefill time per call
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
+  policies/           routing policies, one file each (round_robin.py, least_loaded.py); __init__.py has the
+                      Router base class, @register and the cluster state every decision sees
   topology.py         topology files: validation, sites, the link of every direction (used by the scripts)
   cap_compliance.py   per-location power-cap compliance of a run (aggregate mean power per window)
   calibrate.py        measures this node's real copy paths (GPU <-> host, host <-> pool, disk, GPU <-> GPU)
@@ -35,6 +37,7 @@ tests/
   test_replay_routing.py   routing, --topology and --virtual-moves tests (no GPU, mock servers)
   test_topology.py         topology.py, cap_compliance.py, launch_cluster.sh/run_experiment.sh --topology,
                            calibrate.py (no GPU)
+  test_policies.py         the policy API: registering, built-in rules, cluster state, power windows (no GPU)
   test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
   test_sessions.py         session lists: --sessions parsing and checks, sample_sessions.py (no GPU)
   test_tracing.py          VLLM_TRACE: trace_collector.py and launch_vllm.sh's tracing flags (no GPU)
@@ -539,6 +542,52 @@ the session state the turn starts from.
                             (--migrate is refused)
     --policy least_loaded   new sessions, and with --migrate every routing point: the instance with the
                             fewest active sessions (ties: stay put; a new session: the lowest index)
+
+### Writing a policy
+
+A policy is one file in `replay/policies/`: a subclass of `Router` with a `name` (its `--policy` value),
+registered with `@register`. Every file there is imported at start-up, so it shows up in `--policy` (and its
+options in `--help`) as soon as the file is there. `replay/policies/__init__.py` documents everything a
+decision sees; in short:
+
+```python
+from policies import Router, register
+
+@register
+class Coolest(Router):
+    name = "coolest"                                    # --policy coolest
+
+    def route_session(self, session, state):            # required: a new session -> a worker index
+        return min(state.workers, key=lambda w: (w.power_w[-1] or 0, w.index)).index
+
+    def route_turn(self, session, turn, state):         # optional (asked with --migrate turn|call)
+        loc = state.locations[session.location]
+        if loc.cap_w and loc.power_w[-1] and loc.power_w[-1] > loc.cap_w and state.virtual:
+            return state.virtual[0]                     # leave for a virtual location, for good
+        return session.worker                           # the default: stay
+
+    def route_call(self, session, call, state):         # optional (asked with --migrate call)
+        return session.worker
+
+    @classmethod
+    def add_arguments(cls, parser):                     # optional: the policy's own options
+        parser.add_argument("--coolest-margin", type=float, default=0.0)
+```
+
+- `route_session(session, state)` must return a worker index; `route_turn(session, turn, state)` and
+  `route_call(session, call, state)` a worker index or a virtual location's name, and default to the
+  session's current worker. They are asked only as `--migrate` allows (`turn`: route_turn; `call`: both), so
+  without `--migrate` every policy only places. A policy that overrides neither never migrates.
+- `session`: index, session_id, worker, location, status (`think` between turns, `llm_waiting`, `llm_decoding`,
+  `tool`), turn and `turn_arrived_at`, call, `context_tokens`, `assigned_at` and `assignments`, `started_at`, ...
+  `turn`: its index, `context_tokens`, `arrived_at`; `call`: its turn, index, `prompt_tokens`, `arrived_at`.
+- `state`: `now`, `workers` (each: its `sessions`, `active_sessions`, `calls_in_flight`, `waiting_calls`,
+  `active_context_tokens`, `power_w` over the last 3 complete `--power-window` windows (default 60 s; oldest
+  first), `metrics`: the latest gpu_<PORT>.csv row), `locations` (each: `workers`, `virtual`, `power_w` summed
+  over its cards, `cap_w` now), `sessions`, `virtual`. Power needs the samplers, i.e. `run_experiment.sh`;
+  without them it is `None`.
+- `self.args` has every command-line argument, `self.rng` a random stream seeded by `--seed`.
+- `tests/test_policies.py` shows the state at work; `tests/test_replay_routing.py` runs a custom policy end to end.
 
 A session is *active* on an instance from the moment one of its turns is routed there until that turn's
 last call and tool time are done: while its calls run, wait in vLLM's queue, wait for their KV, or wait on

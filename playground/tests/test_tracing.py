@@ -87,6 +87,13 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(collector.wait(timeout=10), 0)
 
 
+def clean_environment():
+    """This environment without the settings launch_vllm.sh reads, so what the caller's shell exports (e.g.
+    VLLM_TRACE=1, KV_* or VLLM_ARGS) cannot change what a test launches."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("VLLM_", "KV_", "HF_")) and k not in ("MODEL", "MAX_MODEL_LEN", "SIF")}
+
+
 class LaunchTests(unittest.TestCase):
     """launch_vllm.sh with a stand-in `apptainer` that records its arguments and exits (so the script then
     reports that vLLM exited, which is fine here)."""
@@ -99,7 +106,8 @@ class LaunchTests(unittest.TestCase):
             f.write('#!/usr/bin/env bash\nprintf "%s\\0" "$@" > "$ARGS_FILE"\n')
         os.chmod(fake, 0o755)
         args_file = os.path.join(work, "args")
-        full = {**os.environ, "PATH": f"{work}/bin:{os.environ['PATH']}", "ARGS_FILE": args_file, "SIF": "x.sif", **env}
+        full = {**clean_environment(), "PATH": f"{work}/bin:{os.environ['PATH']}", "ARGS_FILE": args_file, "SIF": "x.sif",
+                **env}
         subprocess.run(["bash", os.path.join(ROOT, "launch_vllm.sh"), "GPU-test", "8100"], cwd=work, env=full,
                        capture_output=True, text=True, timeout=60)
         with open(args_file) as f:

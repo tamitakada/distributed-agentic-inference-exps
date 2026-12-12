@@ -47,15 +47,23 @@ the instances are the topology's GPUs, in file order, grouped by location; with 
 own location, named after its port. A location without GPUs (--topology only) is virtual: sessions are never
 placed there, but --virtual-moves can send them there (below).
 
-Routing. The policy places each new session (its first turn) on an instance. By default that is all:
-every session stays where it was placed. With --migrate turn, a policy that can migrate (least_loaded)
-picks the instance again at the start of every later turn, for the whole turn; with --migrate call,
-also for every later call within a turn (the session may move between any two calls).
+Routing. A policy (--policy; one file each in replay/policies/, see policies/__init__.py for writing
+one) decides: route_session places each new session (its first turn) on an instance; by default that is
+all, every session stays where it was placed. With --migrate turn, the policy's route_turn picks the
+instance again at the start of every later turn, for the whole turn; with --migrate call, its route_call
+also does before every later call within a turn (the session may move between any two calls). A policy
+that overrides neither never migrates (--migrate is refused). route_turn and route_call may also name a
+virtual location: the session then leaves for it (as with --virtual-moves below; virtual_move by "policy").
+Every decision sees the whole cluster as it is then: each instance's sessions and their status (between
+turns, waiting for or receiving a call's tokens, on a tool), when each was assigned and its turn arrived,
+calls in flight, the latest vLLM metrics, and each instance's and location's mean power over the last 3
+--power-window windows (from the samplers' gpu_<PORT>.csv), with each location's cap.
+Built-in policies:
   round_robin   new sessions: round robin over the instances. Never migrates.
   least_loaded  new sessions, and with --migrate every routing point: the instance with the fewest active
                 sessions (in a turn: an LLM call, waiting for one, or on a tool call; not while waiting
-                for the user's next turn). Ties: stay put; for a new session, the lowest index. At a
-                routing point within a turn, the session itself is not counted while deciding.
+                for the user's next turn). Ties: stay put; for a new session, the lowest index. The
+                session itself is not counted.
 A turn's "context" is the prompt length of its first LLM call: the session's state (KV) the turn
 starts from.
 A turn on another instance than the session's previous turn "moves" the session. Its KV is then
@@ -127,6 +135,8 @@ import aiohttp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kvshare"))
 import topology  # noqa: E402
+import policies  # noqa: E402
+from cap_compliance import cards_of  # noqa: E402
 
 VOCAB = (1000, 100_000)   # random prompt tokens come from this ID range (stays clear of special tokens)
 
@@ -183,68 +193,6 @@ class Context:
     def append_output(self, token_ids, expected):
         missing = max(0, expected - len(token_ids))   # pad if the server returned no token ids
         self.tokens = self.tokens + token_ids + self.random_tokens(missing)
-
-
-class Router:
-    """Picks the instance (index into the instance list) for each session: see "Routing" in the module
-    docstring. A session is active on an instance from the moment one of its turns is routed there until
-    that turn's last call and tool time are done: while its calls run, wait in vLLM's queue, wait for KV
-    to arrive, or wait on tools. Between turns (user think time) it is not active."""
-
-    def __init__(self, num_instances, policy="round_robin", migrate=None):
-        self.policy, self.migrate = policy, migrate   # migrate: None (placement only), "turn" or "call"
-        self.active = [{} for _ in range(num_instances)]   # per instance: its active sessions -> context tokens
-        self.calls = [0] * num_instances                   # per instance: LLM calls in progress
-        self.started = 0                                   # sessions placed so far (round robin)
-
-    @property
-    def active_sessions(self):
-        return [len(sessions) for sessions in self.active]
-
-    @property
-    def active_context(self):
-        return [sum(sessions.values()) for sessions in self.active]
-
-    def least(self, home=None):
-        """The instance with the fewest active sessions; ties: `home`, then the lowest index."""
-        counts = self.active_sessions
-        return min(range(len(counts)), key=lambda i: (counts[i], i != home, i))
-
-    def place(self):
-        """The instance for a new session's first turn."""
-        instance = self.started % len(self.active) if self.policy == "round_robin" else self.least()
-        self.started += 1
-        return instance
-
-    def route(self, session, home, at):
-        """The instance for a session's next turn (at="turn") or its next call within a turn (at="call").
-        home: where it ran last (where its KV is). Stays there unless the policy migrates at this point."""
-        if self.policy == "round_robin" or self.migrate is None or (at == "call" and self.migrate == "turn"):
-            return home
-        context = self.active[home].pop(session, None)   # (between calls: not counted while deciding)
-        instance = self.least(home)
-        if context is not None:
-            self.active[instance][session] = context
-        return instance
-
-    def turn_started(self, session, instance, context):
-        self.active[instance][session] = context
-
-    def turn_ended(self, session, instance):
-        self.active[instance].pop(session, None)
-
-    def end_session(self, session, instance):
-        self.active[instance].pop(session, None)   # (if it ended mid-turn: cut, failed or left)
-
-    def call_started(self, instance, session, prompt_tokens):
-        self.calls[instance] += 1
-        self.active[instance][session] = prompt_tokens
-
-    def call_progress(self, instance, session, new_tokens):
-        self.active[instance][session] += new_tokens
-
-    def call_finished(self, instance):
-        self.calls[instance] -= 1   # (the session stays active until its turn ends)
 
 
 def peak_context(trace):
@@ -386,21 +334,21 @@ def timing_metrics(t_send, token_times, usage, received):
 
 
 class SessionLeft(Exception):
-    """A session left for a virtual location (--virtual-moves): it has no more turns."""
+    """A session left for a virtual location (--virtual-moves, or its policy): it has no more turns."""
 
 
 class Replayer:
-    def __init__(self, http, urls, model, max_model_len, cache_reported, router, on_move, shared_prefix,
-                 out_dir, kv_pool_db, locations=None):
+    def __init__(self, http, urls, model, max_model_len, cache_reported, policy, cluster, migrate, on_move,
+                 shared_prefix, out_dir, kv_pool_db):
         self.http, self.urls, self.model, self.max_model_len = http, urls, model, max_model_len
-        self.locations = locations or [str(urllib.parse.urlparse(u).port) for u in urls]   # per instance
+        self.policy, self.cluster, self.migrate = policy, cluster, migrate   # (see policies/__init__.py)
+        self.locations = [w.location for w in cluster.workers]   # per instance
         self.cache_reported = cache_reported   # does this vLLM report cached tokens when streaming?
-        self.router, self.on_move, self.shared_prefix = router, on_move, shared_prefix
+        self.on_move, self.shared_prefix = on_move, shared_prefix
         self.calls = JsonlLog(f"{out_dir}/calls.jsonl")
         self.events = JsonlLog(f"{out_dir}/events.jsonl")
         self.kv_pool_db = kv_pool_db       # the shared pool's index (None: no pool)
         self.background = set()            # migration_end lookups still running
-        self.instance_of = {}              # live session -> the instance it is on
         self.last_request = {}             # session -> request_id of its last finished call
         self.leaving = {}                  # session -> the virtual location it was told to leave for
         self.told = {}                     # session -> asyncio.Event, set when it is told to leave
@@ -409,9 +357,39 @@ class Replayer:
         self.warming = set()               # --warm-start: sessions whose first call has not finished yet
 
     def router_load(self):
-        """What the router saw when it placed a turn (recorded with the decision), per instance."""
-        return {"calls_in_flight": list(self.router.calls), "active_context_tokens": self.router.active_context,
-                "active_sessions": self.router.active_sessions}
+        """What the policy saw when it placed a turn (recorded with the decision), per instance."""
+        workers = self.cluster.workers
+        return {"calls_in_flight": [w.calls_in_flight for w in workers],
+                "active_context_tokens": [w.active_context_tokens for w in workers],
+                "active_sessions": [w.active_sessions for w in workers]}
+
+    def checked(self, decision, target, virtual_ok=True):
+        """A policy's answer: a worker index, or (virtual_ok) a virtual location's name."""
+        if isinstance(target, str) and virtual_ok and target in self.cluster.virtual:
+            if self.kv_pool_db is None:
+                raise SystemExit(f"policy {self.policy.name} sent a session to the virtual location {target}, "
+                                 f"but there is no shared pool at the --kv-pool-db path to send its KV through")
+            return target
+        if isinstance(target, bool) or not isinstance(target, int) or not 0 <= target < len(self.cluster.workers):
+            allowed = f"0..{len(self.cluster.workers) - 1}" + \
+                (f" or a virtual location {self.cluster.virtual}" if virtual_ok and self.cluster.virtual else "")
+            raise SystemExit(f"policy {self.policy.name}: {decision} returned {target!r}; expected a worker index {allowed}")
+        return target
+
+    async def route(self, session, decision, info, tags):
+        """A routing point: the instance for the session's next turn (decision "route_turn") or call
+        ("route_call"), asking the policy if --migrate allows it. If the policy names a virtual location,
+        the session leaves for it (SessionLeft)."""
+        s = self.cluster.sessions[session]
+        if self.migrate is None or (decision == "route_call" and self.migrate == "turn"):
+            return s.worker
+        target = self.checked(decision, getattr(self.policy, decision)(s, info, self.cluster))
+        if isinstance(target, str):
+            self.leaving[session] = target
+            await self.leave_if_told(session, s.worker, tags, by="policy")
+        if target != s.worker:
+            self.cluster.assign(s, target)
+        return target
 
     def first_call_over(self, index):
         """A warm-start session finished its first call (or ended): once all have, measuring starts."""
@@ -426,7 +404,9 @@ class Replayer:
         self.live += 1
         self.max_live = max(self.max_live, self.live)
         seen = self.router_load()
-        instance = self.instance_of[index] = self.router.place()
+        state = self.cluster.add_session(index, trace["session_id"])
+        instance = self.checked("route_session", self.policy.route_session(state, self.cluster), virtual_ok=False)
+        self.cluster.assign(state, instance)
         self.events.write(event="session_start", time=time.time(), turns_total=len(trace["turns"]),
                           peak_context_tokens=peak_context(trace), instance=instance, live_sessions=self.live, **seen,
                           **({"slot": slot, "scheduled_at": round(scheduled_at, 3)} if slot is not None else {}),
@@ -444,13 +424,12 @@ class Replayer:
                                       needed_context=t["max_context"], max_model_len=self.max_model_len, **tags)
                     return
                 previous = instance
+                info = self.cluster.turn_arrived(state, turn, turn_context(t))
                 if turn > first_turn:
                     seen = self.router_load()
                     if t["calls"]:   # (a turn without LLM calls has nothing to place)
-                        instance = self.instance_of[index] = self.router.route(index, previous, "turn")
+                        instance = await self.route(index, "route_turn", info, {**tags, "turn": turn})
                 moved_from = previous if instance != previous else None
-                if t["calls"]:
-                    self.router.turn_started(index, instance, turn_context(t))
                 started = time.time()
                 self.events.write(event="turn_start", time=started, turn=turn, instance=instance,
                                   context_tokens=turn_context(t), **seen,
@@ -458,7 +437,7 @@ class Replayer:
                 llm_calls, instance = await self.agent(t["calls"], context, rng, instance, moved_from,
                                                        {**tags, "turn": turn, "agent": "main",
                                                         "warmup": warm and turn == first_turn})
-                self.router.turn_ended(index, instance)
+                self.cluster.turn_ended(state)
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
             self.events.write(event="session_end", time=time.time(), **tags)
@@ -470,19 +449,21 @@ class Replayer:
         finally:
             self.first_call_over(index)
             self.live -= 1
-            self.router.end_session(index, self.instance_of.pop(index))
+            self.cluster.remove(state)
             self.told.pop(index, None)
 
     async def agent(self, calls, context, rng, instance, moved_from, tags):
         """Replay one agent loop on `instance`: LLM call, then its tool time (idle), repeat.
         moved_from: the instance the session just moved from (its KV is there) or None. Each later call
-        is a routing point too (see Router.route). Returns the number of LLM calls made and the instance
-        of the last one."""
+        is a routing point too (see route). Returns the number of LLM calls made and the instance of the
+        last one."""
+        state = self.cluster.sessions[tags["session"]]
         for i, call in enumerate(calls):
             if i > 0:
                 await self.leave_if_told(tags["session"], instance, {**tags, "call": i})
                 previous = instance
-                instance = self.instance_of[tags["session"]] = self.router.route(tags["session"], previous, "call")
+                info = self.cluster.call_arrived(state, i, call["prompt_tokens"])
+                instance = await self.route(tags["session"], "route_call", info, {**tags, "call": i})
                 moved_from = previous if instance != previous else None
             moved = moved_from is not None
             warmup = tags["warmup"] and i == 0   # (a warm session's first call: its whole context, uncached)
@@ -529,14 +510,15 @@ class Replayer:
         except TimeoutError:
             pass
 
-    async def leave_if_told(self, session, instance, tags):
-        """At a routing point: if the session was told to leave for a virtual location (--virtual-moves),
-        send its KV there, write virtual_move, and end the session (SessionLeft)."""
+    async def leave_if_told(self, session, instance, tags, by="order"):
+        """At a routing point: if the session was told to leave for a virtual location (--virtual-moves, or
+        by="policy"), send its KV there, write virtual_move, and end the session (SessionLeft)."""
         to = self.leaving.get(session)
         if to is None:
             return
+        self.cluster.sessions[session].leaving = to
         now = time.time()
-        event = {"event": "virtual_move", "time": now, "from_instance": instance,
+        event = {"event": "virtual_move", "time": now, "by": by, "from_instance": instance,
                  "from_location": self.locations[instance], "to_location": to,
                  "request_id": self.last_request.get(session), "chunks": None, "chunks_sent": None,
                  "chunks_already_there": None, "chunks_missing": None, "sent_at": None, "kv_arrived_at": None,
@@ -580,7 +562,8 @@ class Replayer:
                   "start_time": time.time(), "prompt_tokens_target": len(prompt),
                   "output_tokens_target": n_out, "status": "ok"}
         t_send, token_times, output_ids, usage = time.monotonic(), [], [], {}
-        self.router.call_started(instance, tags["session"], len(prompt))
+        state = self.cluster.sessions[tags["session"]]
+        self.cluster.call_sent(state, tags["call"], len(prompt))
         try:
             async with self.http.post(f"{self.urls[instance]}/v1/completions", json=body,
                                       headers={"X-Request-Id": request_id}) as resp:
@@ -595,7 +578,7 @@ class Replayer:
                         if choice.get("text") or choice.get("token_ids"):
                             token_times.append(time.monotonic())
                             output_ids += choice.get("token_ids") or []
-                            self.router.call_progress(instance, tags["session"], len(choice.get("token_ids") or [0]))
+                            self.cluster.tokens_received(state, len(choice.get("token_ids") or [0]))
         except asyncio.CancelledError:
             record["status"] = "aborted"
             raise
@@ -603,7 +586,7 @@ class Replayer:
             record["status"] = "error"
             record["error"] = str(e)[:500]
         finally:
-            self.router.call_finished(instance)
+            self.cluster.call_done(state)
             record.update(timing_metrics(t_send, token_times, usage,   # (chunks, if the server sent no token ids)
                                          len(output_ids) or len(token_times)))
             record["partial"] = record["status"] != "ok"   # output_tokens: what it generated before it stopped
@@ -673,11 +656,11 @@ async def order_virtual_moves(replayer, orders, start):
     """At each order's time, tell its sessions to leave (see "Virtual moves" in the module docstring)."""
     for order in orders:
         await asyncio.sleep(max(0.0, start + order["at"] - time.time()))
-        here = sorted(s for s, i in replayer.instance_of.items()
-                      if replayer.locations[i] == order["from"] and s not in replayer.leaving)
+        here = sorted(s for s, state in replayer.cluster.sessions.items()
+                      if state.location == order["from"] and s not in replayer.leaving)
         chosen = here[:order["sessions"]]
         for session in chosen:
-            replayer.leaving[session] = order["to"]
+            replayer.leaving[session] = replayer.cluster.sessions[session].leaving = order["to"]
             replayer.told.setdefault(session, asyncio.Event()).set()   # (wakes it if it is idle)
         replayer.events.write(event="virtual_order", time=time.time(), **order, chosen=chosen)
 
@@ -773,15 +756,17 @@ async def main(args):
                        "system_prompt_tokens": len(shared_prefix), "sessions_available": len(traces),
                        "start_time": start}, f, indent=2)
 
-        router = Router(len(args.url), args.policy, args.migrate)
+        cluster = policies.Cluster(instances, topology.virtual_locations(args.topo) if args.topo else [], start,
+                                   args.power_window, args.out_dir, caps, cards_of(args.out_dir, instances))
+        policy = policies.POLICIES[args.policy](args)
         kv_pool_db = args.kv_pool_db if os.path.exists(args.kv_pool_db) else None
         if len(args.url) > 1 and kv_pool_db is None and args.migrate:
             print(f"no shared KV pool at {args.kv_pool_db}: moved sessions will recompute their KV")
         if args.orders and kv_pool_db is None:
             raise SystemExit(f"--virtual-moves sends sessions' KV through the shared pool, but there is none at "
                              f"{args.kv_pool_db} (launch the instances with KV_POOL_BYTES set)")
-        replayer = Replayer(http, args.url, model, max_model_len, cache_reported, router, args.on_move,
-                            shared_prefix, args.out_dir, kv_pool_db, locations)
+        replayer = Replayer(http, args.url, model, max_model_len, cache_reported, policy, cluster, args.migrate,
+                            args.on_move, shared_prefix, args.out_dir, kv_pool_db)
         rng = random.Random(args.seed)
         if listed:   # --sessions: exactly these, in this order, from their start turns; never any other
             order, first_turns = sessions_from_list(listed, all_traces, traces, max_model_len, args.token_scale)
@@ -880,11 +865,13 @@ if __name__ == "__main__":
                         "fits in this many tokens, e.g. the server's max model len")
     p.add_argument("--system-prompt", help="text file whose tokens start every agent's context "
                                            "(e.g. from traces/fetch_openhands_prompt.py)")
-    p.add_argument("--policy", choices=["round_robin", "least_loaded"], default="round_robin",
-                   help="places each new session (see Routing above; default round_robin)")
+    p.add_argument("--policy", choices=sorted(policies.load()), default="round_robin",
+                   help="the routing policy (replay/policies/; default round_robin)")
     p.add_argument("--migrate", choices=["turn", "call"],
-                   help="let the policy move sessions: at the start of every turn, or also between calls within a "
-                        "turn (default: never; only least_loaded migrates)")
+                   help="let the policy move sessions: ask its route_turn at the start of every turn, or also its "
+                        "route_call between calls within a turn (default: never, placement only)")
+    p.add_argument("--power-window", type=float, default=60.0, metavar="S",
+                   help="window of the power means policies see: the last 3 complete windows (default 60)")
     p.add_argument("--virtual-moves", metavar="FILE",
                    help="JSON list of orders [{\"at\": s, \"from\": location, \"to\": virtual location, \"sessions\": N}] "
                         "(see Virtual moves above; needs --topology and a shared pool)")
@@ -904,6 +891,7 @@ if __name__ == "__main__":
     p.add_argument("--kv-pool-db", default=f"/dev/shm/{os.environ.get('KV_POOL_NAME', 'kvpool')}.db",
                    help="the shared KV pool's index, read for migration_end times "
                         "(default: /dev/shm/$KV_POOL_NAME.db, KV_POOL_NAME defaults to kvpool)")
+    policies.policy_arguments(p)   # (each policy's own options)
     args = p.parse_args()
     if args.slots is not None and args.slots < 1:
         p.error("--slots must be at least 1")
@@ -918,12 +906,14 @@ if __name__ == "__main__":
         args.url = [g["url"] for g in topology.instances(args.topo)]
     if args.power_caps and args.power_cap_random:
         p.error("give --power-caps or --power-cap-random, not both")
-    if args.migrate and args.policy == "round_robin":
-        p.error("round_robin never migrates: --migrate needs --policy least_loaded")
+    if args.migrate and not policies.POLICIES[args.policy].migrates():
+        movers = sorted(n for n, c in policies.POLICIES.items() if c.migrates())
+        p.error(f"{args.policy} never migrates (it overrides neither route_turn nor route_call): --migrate needs "
+                f"one of {movers}")
     if args.virtual_moves and not (args.topo and topology.virtual_locations(args.topo)):
         p.error("--virtual-moves needs a --topology with a virtual location (one without GPUs)")
     args.orders = read_virtual_moves(args.virtual_moves, args.topo) if args.virtual_moves else []
-    if len(args.url) == 1 and args.policy != "round_robin":
+    if len(args.url) == 1 and args.policy != "round_robin" and not (args.topo and topology.virtual_locations(args.topo)):
         p.error(f"one instance: only --policy round_robin (with nowhere else to go, {args.policy} could "
                 f"only make the same choice)")
     asyncio.run(main(args))

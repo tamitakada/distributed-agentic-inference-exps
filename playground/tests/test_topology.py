@@ -165,7 +165,9 @@ class ScriptTests(unittest.TestCase):
             f.write(FAKE_APPTAINER)
         os.chmod(fake, 0o755)
         self.topology = write(os.path.join(self.work, "topology.json"), TOPO)
-        self.env = {**os.environ, "PATH": f"{self.work}/bin:{os.environ['PATH']}", "RECORD_DIR": f"{self.work}/records",
+        clean = {k: v for k, v in os.environ.items()   # (without the caller's launch settings: VLLM_TRACE, KV_*, ...)
+                 if not k.startswith(("VLLM_", "KV_", "HF_")) and k not in ("MODEL", "MAX_MODEL_LEN", "SIF")}
+        self.env = {**clean, "PATH": f"{self.work}/bin:{os.environ['PATH']}", "RECORD_DIR": f"{self.work}/records",
                     "SIF": "x.sif", "KV_POOL_BYTES": "1000000", "KV_CPU_BYTES": "1000000", "IDLE_SECONDS": "0"}
 
     def records(self):

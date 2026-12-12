@@ -25,6 +25,10 @@ actually received:
   - --sessions (from sample_sessions.py) on one instance: exactly the listed sessions, in order, from their
     start turns, nothing recycled; lists that cannot run as given, and other policies on one instance, refused;
     each run sends its own token IDs (--token-salt), the same calls and lengths, and a given salt repeats them
+  - a custom policy, written as a new file in replay/policies/: listed under --policy with its own options;
+    route_session places; route_turn / route_call are asked only as --migrate allows and their answers are
+    used; every decision sees its session (status, turn, call, times) and a consistent cluster; naming a
+    virtual location sends the session there (virtual_move by "policy"); decisions see locations and caps
   - --topology (locations A and C with a GPU each, virtual B; the mocks keep a real index-only KV pool as the
     pool tier would, with the topology's links): instances and locations from the file, per-location caps
     logged; --virtual-moves: the chosen sessions (the oldest at the location) leave at once or after their call,
@@ -411,6 +415,119 @@ def check_warm_start(calls, events, config, slots):
           f"exactly the warm sessions' first calls ({len(expected_warmup)}) are marked warmup, not the rest of their first turns")
 
 
+CUSTOM_POLICY = os.path.join(os.path.dirname(R), "policies", f"zz_test_custom_{os.getpid()}.py")
+CUSTOM_SOURCE = """
+import json
+from policies import Router, register
+
+
+@register
+class TestCustom(Router):
+    \"\"\"Written by tests/test_replay_routing.py (and removed after it): logs what every decision sees.\"\"\"
+    name = "test_custom"
+
+    @classmethod
+    def add_arguments(cls, parser):
+        parser.add_argument("--test-log", help="where TestCustom logs its decisions")
+        parser.add_argument("--test-virtual", help="send session 0 there at its second turn")
+
+    def log(self, decision, session, info, state):
+        workers = [{"index": w.index, "location": w.location, "active": w.active_sessions,
+                    "in_flight": w.calls_in_flight, "sessions": sorted(w.sessions),
+                    "statuses": [s.status for s in w.sessions.values()], "power_w": w.power_w,
+                    "metrics": w.metrics} for w in state.workers]
+        with open(self.args.test_log, "a") as f:
+            f.write(json.dumps({"decision": decision, "now": state.now, "session": session.index,
+                                "worker": session.worker, "status": session.status, "turn": session.turn,
+                                "call": session.call, "turn_arrived_at": session.turn_arrived_at,
+                                "assigned_at": session.assigned_at, "info": vars(info) if info else None,
+                                "workers": workers, "live": sorted(state.sessions),
+                                "locations": {n: [l.virtual, l.cap_w, l.power_w] for n, l in state.locations.items()}})
+                    + "\\n")
+
+    def route_session(self, session, state):
+        self.log("session", session, None, state)
+        return session.index % len(state.workers)
+
+    def route_turn(self, session, turn, state):
+        self.log("turn", session, turn, state)
+        if self.args.test_virtual and session.index == 0 and turn.index == 1:
+            return self.args.test_virtual
+        return (session.worker + 1) % len(state.workers)
+
+    def route_call(self, session, call, state):
+        self.log("call", session, call, state)
+        return session.worker
+"""
+
+
+def check_custom_policy():
+    """A policy written as a new file in replay/policies/ (TestCustom above): it shows up under --policy with its
+    own options, its decisions are used and are only asked for as --migrate allows, and every decision sees the
+    session it is for (status, turn, call, times) and a cluster whose bookkeeping adds up."""
+    def logged(path):
+        return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
+
+    def consistent(entries):
+        problems = []
+        for e in entries:
+            for w in e["workers"]:
+                if w["active"] != sum(st != "think" for st in w["statuses"]) or \
+                        w["in_flight"] != sum(st.startswith("llm") for st in w["statuses"]):
+                    problems.append(f"worker {w['index']}: counts do not match its sessions' statuses: {w}")
+                if w["power_w"] != [None, None, None] or w["metrics"] != {}:
+                    problems.append(f"no gpu_<PORT>.csv here, but power/metrics: {w['power_w']}, {w['metrics']}")
+            here = [x for w in e["workers"] for x in w["sessions"]] + ([e["session"]] if e["decision"] == "session" else [])
+            if sorted(here) != e["live"] or e["session"] not in e["live"]:   # (a session being placed: on no worker yet)
+                problems.append(f"the workers' sessions {sorted(here)} are not the live sessions {e['live']}")
+            if e["decision"] == "session" and (e["worker"] is not None or e["status"] != "think"):
+                problems.append(f"route_session: a new session has no worker yet and is between turns: {e}")
+            if e["decision"] == "turn" and not (e["status"] == "think" and e["info"]["session"] == e["session"]
+                                                and e["info"]["index"] == e["turn"]
+                                                and e["info"]["arrived_at"] == e["turn_arrived_at"] <= e["now"]
+                                                and e["session"] in e["workers"][e["worker"]]["sessions"]):
+                problems.append(f"route_turn: wrong view of its session: {e}")
+            if e["decision"] == "call" and not (e["status"] == "tool" and e["info"]["turn"] == e["turn"]
+                                                and e["info"]["session"] == e["session"] and e["info"]["index"] >= 1
+                                                and e["call"] == e["info"]["index"] - 1):
+                problems.append(f"route_call: wrong view of its session: {e}")
+        return problems
+
+    helped = subprocess.run([sys.executable, R, "--help"], capture_output=True, text=True).stdout
+    check("test_custom" in helped and "--test-log" in helped, "a new file in replay/policies/ adds a --policy and its options")
+
+    calls, events, received, proc, _ = run("custom_place", PORTS, "--policy", "test_custom", "--test-log", "log_place.jsonl")
+    ok = common(calls, events, received, proc, PORTS)
+    entries = logged("log_place.jsonl")
+    starts = {e["session"]: e["instance"] for e in events if e["event"] == "session_start"}
+    check(starts and all(i == s % 2 for s, i in starts.items()), "route_session's answers place the sessions")
+    check({e["decision"] for e in entries} == {"session"} and not any(c["moved"] for c in ok),
+          "without --migrate, only route_session is asked: nothing moves")
+
+    calls, events, received, proc, _ = run("custom_turn", PORTS, "--policy", "test_custom", "--migrate", "turn",
+                                           "--test-log", "log_turn.jsonl")
+    ok = common(calls, events, received, proc, PORTS)
+    entries = logged("log_turn.jsonl")
+    turns = collections.defaultdict(list)
+    for e in events:
+        if e["event"] == "turn_start":
+            turns[e["session"]].append(e["instance"])
+    check(turns and all(b == (a + 1) % 2 for t in turns.values() for a, b in zip(t, t[1:])),
+          "--migrate turn: route_turn's answers move every later turn (here: to the other worker)")
+    check({e["decision"] for e in entries} == {"session", "turn"}, "--migrate turn: route_call is never asked")
+    problems = consistent(entries)
+
+    calls, events, received, proc, _ = run("custom_call", PORTS, "--policy", "test_custom", "--migrate", "call",
+                                           "--test-log", "log_call.jsonl")
+    ok = common(calls, events, received, proc, PORTS)
+    entries = logged("log_call.jsonl")
+    check({e["decision"] for e in entries} == {"session", "turn", "call"}
+          and not any(c["moved"] for c in ok if c["call"] > 0),
+          "--migrate call: route_call is asked too (here it keeps every call on the turn's worker)")
+    problems += consistent(entries)
+    check(not problems, f"every decision saw its session and a consistent cluster ({len(entries)} decisions)"
+          + (f": {problems[:2]}" if problems else ""))
+
 TOPO_PORTS = [18403, 18404]
 
 
@@ -510,6 +627,24 @@ def check_topology():
               + (f": {bad[:2]}" if bad else ""))
         print("   " + ", ".join(f"session {s}: {m['chunks']} chunks, last at B {m['transfer_s']:.2f}s after sending"
                                 for s, m in sorted(moves.items())))
+        print("   a policy sends a session to the virtual location")
+        calls, events, received, proc, _ = run("topology_policy", [], "--topology", "topology.json", "--policy", "test_custom",
+                                               "--migrate", "turn", "--test-virtual", "B", "--test-log", "log_topo.jsonl",
+                                               "--power-caps", "loc_caps.json", "--trace", "long_traces.jsonl",
+                                               kv_pool_db=f"/dev/shm/{name}.db", ports=TOPO_PORTS, duration=60, interarrival=0.3)
+        common(calls, events, received, proc, TOPO_PORTS)
+        moves = [e for e in events if e["event"] == "virtual_move"]
+        move = moves[0] if len(moves) == 1 else {}
+        found = pool.request_keys(move["request_id"]) if move.get("request_id") else None
+        check(len(moves) == 1 and move["session"] == 0 and move["by"] == "policy" and move["to_location"] == "B"
+              and move["turn"] == 1 and found and move["chunks"] == len(found[1]) and move["chunks_missing"] == 0
+              and not any(c["session"] == 0 and c["turn"] >= 1 for c in calls),
+              f"route_turn named the virtual location: session 0 left at its second turn with its KV "
+              f"({move.get('chunks')} chunks, by {move.get('by')})")
+        entries = [json.loads(l) for l in open("log_topo.jsonl")]
+        seen = entries[-1]["locations"]
+        check(seen["B"][0] is True and seen["A"][0] is False and seen["A"][1] in (300.0, 200.0) and seen["C"][1] == 100.0,
+              f"decisions see the locations, which are virtual, and each one's cap now ({seen})")
     finally:
         for m in mocks:
             m.terminate()
@@ -531,6 +666,8 @@ def check_topology():
 
 os.chdir(tempfile.mkdtemp(prefix="routing_test_"))
 make_inputs()
+with open(CUSTOM_POLICY, "w") as f:   # (removed at the end)
+    f.write(CUSTOM_SOURCE)
 procs = [subprocess.Popen([sys.executable, "mock_vllm.py", str(p), "4096"], stderr=subprocess.DEVNULL) for p in PORTS]
 time.sleep(2)
 try:
@@ -592,6 +729,9 @@ try:
         expected = {c["request_id"] for c in ok if c["moved"]} if on_move == "recompute" else set()
         check(opted == expected, f"on-move {on_move}: {'exactly the moved calls' if expected else 'no call'} opted out of loading")
         check_migrations(ok, events, received, "loaded" if on_move == "wait" else "recomputed", calls)
+
+    print("-- a custom policy (a new file in replay/policies/)")
+    check_custom_policy()
 
     print("-- --topology, per-location caps and --virtual-moves")
     check_topology()
@@ -742,5 +882,6 @@ try:
 finally:
     for p in procs:
         p.terminate()
+    os.remove(CUSTOM_POLICY)
 print("PASS" if not failures else f"FAIL ({len(failures)})")
 sys.exit(1 if failures else 0)

@@ -146,6 +146,22 @@ virtual location), `sessions` (≥ 1; the oldest live sessions at `from`). Needs
 Location → list of `[duration_s, cap_w]` steps from the run's start; the last cap holds afterwards. Locations
 left out have no cap. Without `--topology`, the locations are the instances' ports (`"8100"`).
 
+### Policies (`replay/policies/*.py`)
+
+Not a config file but code: every `.py` file in `replay/policies/` is imported at start-up. A policy is a
+subclass of `policies.Router` decorated with `@register`:
+
+| Member | Required | Meaning |
+|---|---|---|
+| `name` | **yes** | the `--policy` value (letters, digits, `_`, `-`; unique) |
+| `route_session(self, session, state)` | **yes** | a new session → worker index |
+| `route_turn(self, session, turn, state)` | no (default: stay) | each later turn (with `--migrate turn\|call`) → worker index or virtual location name |
+| `route_call(self, session, call, state)` | no (default: stay) | each later call in a turn (with `--migrate call`) → same |
+| `add_arguments(cls, parser)` (classmethod) | no | the policy's own command-line options |
+
+`self.args`: all arguments; `self.rng`: seeded random stream. Everything `session`, `turn`, `call` and `state`
+hold is listed in `replay/policies/__init__.py` and README.md ("Writing a policy").
+
 ### Session list (`--sessions`; made by `replay/sample_sessions.py`)
 
 One session per line: `<session_id> [start_turn]` (start turn default 0; above 0 = warm-started). Blank lines and
@@ -187,8 +203,10 @@ Samplers per instance, idle baselines, the replay, then copies of `kv_pool.db`, 
 | `--token-scale F` | `1.0` | multiply all token counts |
 | `--max-context N` | — | only sessions whose every call fits in N tokens |
 | `--system-prompt FILE` | — | shared prefix of every agent's context |
-| `--policy` | `round_robin` | `round_robin` \| `least_loaded` (fewest active sessions); one instance: only round_robin |
-| `--migrate` | off (placement only) | `turn` \| `call`: let least_loaded move sessions at turn starts / also between calls |
+| `--policy NAME` | `round_robin` | any policy in `replay/policies/`: `round_robin`, `least_loaded`, or your own; one instance (no virtual location): only round_robin |
+| `--migrate` | off (placement only) | `turn`: ask the policy's `route_turn` at every later turn; `call`: also its `route_call` between calls. Refused for policies that override neither |
+| `--power-window S` | `60` | window of the power means policies see (last 3 complete windows) |
+| *policy options* | | each policy's own (`add_arguments`), listed under its name in `--help` |
 | `--on-move` | `wait` | moved session's KV: `wait` (load from pool) \| `recompute` |
 | `--kv-pool-db PATH` | `/dev/shm/$KV_POOL_NAME.db` | the pool's index (migration_end times, virtual moves) |
 | `--virtual-moves FILE` | — | send sessions to virtual locations (see above) |
@@ -217,7 +235,7 @@ Samplers per instance, idle baselines, the replay, then copies of `kv_pool.db`, 
 
 ```bash
 # no GPU (inside the image)
-for t in test_kv_pool_unit test_replay_routing test_topology test_slots test_sessions test_tracing; do
+for t in test_kv_pool_unit test_policies test_replay_routing test_topology test_slots test_sessions test_tracing; do
     apptainer exec "$SIF" python3 tests/$t.py || echo "FAILED: $t"
 done
 # GPU, two devices (each script's header lists its settings)
