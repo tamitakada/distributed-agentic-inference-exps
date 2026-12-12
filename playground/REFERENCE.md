@@ -218,6 +218,7 @@ Samplers per instance, idle baselines, the replay, then copies of `kv_pool.db`, 
 | `traces/prepare_trace.py` | `--data-dir DIR` (**required**), `--out FILE` (default `traces.jsonl`) |
 | `traces/fetch_openhands_prompt.py` | `--out FILE` (default `data/openhands_system_prompt.txt`) |
 | `replay/sample_sessions.py` | `--trace` **req**, `-n N` **req**, `--out` **req**, `--seed` (0), `--max-context`, `--token-scale` (1), `--max-model-len` (default `--max-context`), `--warm K` (0: first K start mid-life) |
+| `replay/skewed_sessions.py` | `--trace` **req**, `-n N` **req**, `--out` **req**, `--gpus` (2), `--large-gpus` (1), `--size time_mean\|peak\|call_mean` (time_mean), `--fraction` (0.2), `--seed` (0), `--max-context`, `--token-scale`, `--max-model-len`, `--warm K`: a list for `--sessions` + `--policy round_robin` where the first `--large-gpus` GPUs get only large sessions |
 | `replay/topology.py` | `instances` \| `virtual` \| `network` \| `show` + `FILE` |
 | `replay/cap_compliance.py` | `OUT_DIR`, `--window S` (60) → `cap_compliance.csv` |
 | `replay/calibrate.py` | `--device-uuid UUID` (repeat), `--chunk-bytes N` or `--pool NAME` (default 2 MiB), `--disk-dir DIR`, `--repeats N` (50), `--out FILE` |
@@ -230,7 +231,7 @@ Samplers per instance, idle baselines, the replay, then copies of `kv_pool.db`, 
 
 ```bash
 # no GPU (inside the image)
-for t in test_kv_pool_unit test_policies test_replay_routing test_topology test_slots test_sessions test_tracing; do
+for t in test_kv_pool_unit test_policies test_skewed_sessions test_replay_routing test_topology test_slots test_sessions test_tracing; do
     apptainer exec "$SIF" python3 tests/$t.py || echo "FAILED: $t"
 done
 # GPU, two devices (each script's header lists its settings)

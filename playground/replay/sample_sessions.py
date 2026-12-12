@@ -25,8 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from replay import scale_trace, warm_turn  # noqa: E402  (needs the path above)
 
 
-def sample(traces, n, seed=0, max_context=None, token_scale=1.0, max_model_len=None, warm=0):
-    """[(session_id, start turn)]: n sessions in a random order (see the module docstring)."""
+def eligible_sessions(traces, max_context=None, token_scale=1.0, max_model_len=None):
+    """The sessions that can run as listed (scaled by token_scale), and the start-turn limit (see the module
+    docstring)."""
     limit = max_model_len or max_context or math.inf
     eligible = []
     for trace in traces:
@@ -38,11 +39,17 @@ def sample(traces, n, seed=0, max_context=None, token_scale=1.0, max_model_len=N
         if scaled["turns"][0]["max_context"] > limit:
             continue   # (not even its first turn fits: it could not start from any turn)
         eligible.append(scaled)
-    if n > len(eligible):
-        raise SystemExit(f"only {len(eligible)} of the {len(traces)} sessions can run as given; asked for {n}")
     ids = [t["session_id"] for t in eligible]
     if len(set(ids)) != len(ids):
         raise SystemExit("the trace has duplicate session IDs")
+    return eligible, limit
+
+
+def sample(traces, n, seed=0, max_context=None, token_scale=1.0, max_model_len=None, warm=0):
+    """[(session_id, start turn)]: n sessions in a random order (see the module docstring)."""
+    eligible, limit = eligible_sessions(traces, max_context, token_scale, max_model_len)
+    if n > len(eligible):
+        raise SystemExit(f"only {len(eligible)} of the {len(traces)} sessions can run as given; asked for {n}")
     rng = random.Random(seed)
     chosen = rng.sample(eligible, n)
     warm_rng = random.Random(f"{seed}-warm")

@@ -17,6 +17,8 @@ replay/
   gpu_sampler.py      GPU power/energy/utilization and vLLM's KV usage, queue, preemptions, per second
   policies/           routing policies, one file each (round_robin.py, least_loaded.py, power_drain.py); __init__.py has the
                       Router base class, @register and the cluster state every decision sees
+  skewed_sessions.py  a --sessions list that gives one GPU only large sessions and the other only small ones
+                      under round_robin (synthetic imbalance)
   topology.py         topology files: validation, sites, the link of every direction (used by the scripts)
   cap_compliance.py   per-location power-cap compliance of a run (aggregate mean power per window)
   calibrate.py        measures this node's real copy paths (GPU <-> host, host <-> pool, disk, GPU <-> GPU)
@@ -37,6 +39,7 @@ tests/
   test_topology.py         topology.py, cap_compliance.py, launch_cluster.sh/run_experiment.sh --topology,
                            calibrate.py (no GPU)
   test_policies.py         the policy API: registering, built-in rules, cluster state, power windows (no GPU)
+  test_skewed_sessions.py  skewed_sessions.py: sizes, the list's pattern, placement under round_robin (no GPU)
   test_slots.py            the --slots start schedule and --warm-start's starting turns (no GPU)
   test_sessions.py         session lists: --sessions parsing and checks, sample_sessions.py (no GPU)
   test_tracing.py          VLLM_TRACE: trace_collector.py and launch_vllm.sh's tracing flags (no GPU)

@@ -661,9 +661,13 @@ def power_cap_schedule(locations, duration, seed, steps_file=None, base=250.0, f
     if steps_file:
         with open(steps_file) as f:
             given = json.load(f)
-        if not isinstance(given, dict) or set(given) - set(locations) or not all(given.values()):
-            raise SystemExit(f"{steps_file}: needs {{location: non-empty list of [duration_s, cap_w] steps}} for "
-                             f"locations with GPUs, out of {locations}")
+        if not isinstance(given, dict) or not all(given.values()):
+            raise SystemExit(f"{steps_file}: needs {{location: non-empty list of [duration_s, cap_w] steps}}")
+        unknown = sorted(set(given) - set(locations))
+        if unknown:
+            raise SystemExit(f"{steps_file} has caps for {unknown}, which are not locations with GPUs here "
+                             f"(those are {locations}; a virtual location draws no power): remove them, or check "
+                             f"the topology")
         schedules = {}
         for location, steps in given.items():
             t, schedules[location] = 0.0, []
