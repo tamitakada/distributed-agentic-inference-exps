@@ -3,7 +3,7 @@
 Usage:
     python3 replay/replay.py (--topology FILE | --url http://127.0.0.1:8100 [--url ...]) \
         --trace data/traces.jsonl --out-dir results/run1 --mean-interarrival 60 --duration 3600 \
-        [--slots N [--warm-start] | --sessions FILE] [--policy round_robin|least_loaded [--migrate turn|call]]
+        [--slots N [--warm-start]] [--sessions FILE] [--policy round_robin|least_loaded [--migrate turn|call]]
         [--on-move wait|recompute] [--power-caps FILE] [--system-prompt FILE]
 
 Sessions start as a Poisson process, each session of the trace at most once, in a shuffled order.
@@ -20,12 +20,15 @@ first turn. Each one prefills its context once (nothing of it is cached yet) in 
 run writes a measurement_start event once every one of them has finished its first call (or ended);
 measure from there. Their first calls are marked warmup: true in calls.jsonl, so they can be left out
 wherever they happen; their later calls hit the cache like any running session's and count as usual.
-With --sessions FILE, exactly the listed sessions run, in the listed order, each from the turn listed
-for it (default its first; see read_session_list; replay/sample_sessions.py samples such a list), still
-arriving as the Poisson process of --mean-interarrival. No other session starts, even if the list runs
-out before --duration. Sessions with a start turn above 0 are warm-started as with --warm-start (their
-first call marked warmup, measurement_start once all of them have finished it); the list is
-refused unless every session can run as given (see sessions_from_list). Not with --slots or --warm-start.
+With --sessions FILE, the sessions come from the list instead of the shuffled trace: exactly the listed
+sessions, in the listed order, each from the turn listed for it (default its first; see
+read_session_list; replay/sample_sessions.py samples such a list). Everything else is as without it:
+they arrive as the Poisson process of --mean-interarrival, or by --slots (with --warm-start), and no
+other session starts, even if the list runs out before --duration. Sessions with a start turn above 0
+are warm-started as with --warm-start (their first call marked warmup, measurement_start once all of
+them have finished it); with --warm-start, which chooses the first N sessions' start turns itself, the
+list must leave every start turn at 0. The list is refused unless every session can run as given (see
+sessions_from_list).
 With one instance, only --policy round_robin.
 The run ends at --duration, or earlier if every session has started and finished; if the trace runs out
 before --duration, no more sessions start and this is reported (events.jsonl and the end-of-run summary).
@@ -735,6 +738,10 @@ async def main(args):
         traces = [json.loads(line) for line in f]
     all_traces = traces
     listed = read_session_list(args.sessions) if args.sessions else None
+    if listed and args.warm_start and any(turn for _, turn in listed):
+        raise SystemExit(f"{args.sessions} sets start turns, but --warm-start chooses them for the first "
+                         f"{args.slots} sessions: give a list whose start turns are all 0 (sample_sessions.py "
+                         f"without --warm), or leave out --warm-start")
     if any("subagents" in c for t in traces[:100] for turn in t["turns"] for c in turn["calls"]):
         raise SystemExit(f"{args.trace} was built by an older traces/prepare_trace.py, whose tool times leave out "
                          f"subagents (they used to be replayed); rebuild it with the current prepare_trace.py")
@@ -795,6 +802,7 @@ async def main(args):
                             args.on_move, shared_prefix, args.out_dir, kv_pool_db)
         rng = random.Random(args.seed)
         if listed:   # --sessions: exactly these, in this order, from their start turns; never any other
+            #          (arrivals as without it: Poisson, or --slots below)
             order, first_turns = sessions_from_list(listed, all_traces, traces, max_model_len, args.token_scale)
             kept = os.path.join(args.out_dir, "sessions.txt")   # (what was run, with the results)
             if os.path.abspath(args.sessions) != os.path.abspath(kept):
@@ -866,8 +874,9 @@ if __name__ == "__main__":
                    help="mean seconds between session starts (Poisson process; with --slots, only for the first N)")
     p.add_argument("--sessions", metavar="FILE",
                    help="run exactly these sessions, in this order (one per line: session ID and optionally the turn "
-                        "it starts at; see read_session_list and replay/sample_sessions.py), arriving as the Poisson "
-                        "process of --mean-interarrival; no other session is started. Not with --slots or --warm-start")
+                        "it starts at; see read_session_list and replay/sample_sessions.py), instead of the shuffled "
+                        "trace; they arrive as usual (Poisson, or --slots); no other session is started. With "
+                        "--warm-start, every start turn in the list must be 0")
     p.add_argument("--warm-start", action="store_true",
                    help="with --slots: the first N sessions start part-way through their lives (see warm_turn); "
                         "measure from the measurement_start event")
@@ -918,8 +927,6 @@ if __name__ == "__main__":
         p.error("--slots must be at least 1")
     if args.warm_start and args.slots is None:
         p.error("--warm-start needs --slots (it warm-starts the first N sessions)")
-    if args.sessions and (args.slots is not None or args.warm_start):
-        p.error("--sessions sets the sessions and their start turns: not with --slots or --warm-start")
     if bool(args.topology) == bool(args.url):
         p.error("give --topology FILE or --url (once or more), not both")
     args.topo = topology.load(args.topology) if args.topology else None

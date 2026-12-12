@@ -23,7 +23,9 @@ actually received:
     sessions move at turn starts only; with --migrate call, also within turns, every moved call marked, with its
     migration_end (from the session's call before it) and, with --on-move recompute, opting out of loading
   - --sessions (from sample_sessions.py) on one instance: exactly the listed sessions, in order, from their
-    start turns, nothing recycled; lists that cannot run as given, and other policies on one instance, refused;
+    start turns, nothing recycled; with --slots and --warm-start, the usual slot schedule over the listed order
+    and warm start turns; lists that cannot run as given, start turns with --warm-start, and other policies on
+    one instance, refused;
     each run sends its own token IDs (--token-salt), the same calls and lengths, and a given salt repeats them
   - a custom policy, written as a new file in replay/policies/: listed under --policy with its own options;
     route_session places; route_turn / route_call are asked only as --migrate allows and their answers are
@@ -867,8 +869,33 @@ try:
     peaks = {json.loads(l)["session_id"]: max(t["max_context"] for t in json.loads(l)["turns"]) for l in open("traces.jsonl")}
     small = refused("--sessions", "sessions.txt", "--max-context", str(max(peaks[i] for i, _ in listed) - 1))
     check(small.returncode != 0 and "left out by --max-context" in small.stderr, "sessions left out by --max-context are refused")
-    both = refused("--sessions", "sessions.txt", "--slots", "3")
-    check(both.returncode != 0 and "not with --slots or --warm-start" in both.stderr, "--sessions with --slots is refused")
+    both = refused("--sessions", "sessions.txt", "--slots", "3", "--warm-start")
+    check(both.returncode != 0 and "sets start turns, but --warm-start chooses them" in both.stdout + both.stderr,
+          "a list with start turns and --warm-start is refused (both would choose them)")
+
+    print("-- a session list with --slots and --warm-start: the usual arrivals, sessions from the list")
+    subprocess.run([sys.executable, S, "--trace", "traces.jsonl", "-n", "8", "--seed", "5", "--out", "cold.txt"],
+                   check=True, capture_output=True)
+    cold = [line.split()[0] for line in open("cold.txt") if line.strip() and not line.startswith("#")]
+    calls, events, received, proc, _ = run("listed_slots", [PORTS[0]], "--sessions", "cold.txt", "--slots", "3",
+                                           "--warm-start", duration=120, interarrival=0.3)
+    common(calls, events, received, proc, [PORTS[0]])
+    config = json.load(open("out_listed_slots/config.json"))
+    sys.path.insert(0, os.path.dirname(R))
+    from replay import start_times, warm_turn
+    by_id = {json.loads(l)["session_id"]: json.loads(l) for l in open("traces.jsonl")}
+    order = [by_id[i] for i in cold]
+    warm_rng = random.Random(f"{config['seed']}-warm")
+    first = [warm_turn(t, config["max_model_len"], warm_rng) if k < 3 else 0 for k, t in enumerate(order)]
+    expected = start_times(order, config["mean_interarrival"], random.Random(config["seed"]), 3, config["max_model_len"], first)
+    starts = sorted((e for e in events if e["event"] == "session_start"), key=lambda e: e["session"])
+    check([e["session_id"] for e in starts] == cold, "exactly the listed sessions started, in the listed order")
+    check([(e["slot"], e["scheduled_at"]) for e in starts] == [(slot, round(t, 3)) for t, slot in expected],
+          "on the usual --slots schedule (replay.start_times over the listed order)")
+    check([e.get("first_turn", 0) for e in starts] == first, f"--warm-start chose the first 3 sessions' start turns ({first[:3]})")
+    check(all(c["warmup"] == (c["session"] < 3 and c["turn"] == first[c["session"]] and c["call"] == 0) for c in calls)
+          and any(e["event"] == "measurement_start" for e in events),
+          "their first calls are marked warmup, and measurement_start is written")
     one = refused("--policy", "least_loaded")
     check(one.returncode != 0 and "only --policy round_robin" in one.stderr, "one instance: other policies are refused")
 

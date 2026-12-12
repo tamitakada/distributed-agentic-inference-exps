@@ -195,7 +195,7 @@ Samplers per instance, idle baselines, the replay, then copies of `kv_pool.db`, 
 | `--token-salt S` | random per run | changes the token IDs only; reuse a run's salt to resend its exact tokens |
 | `--slots N` | — | bounded load: N sessions, each replaced when its trace-only lifetime ends |
 | `--warm-start` | off | with `--slots`: first N sessions start mid-life (measure from `measurement_start`) |
-| `--sessions FILE` | — | exactly these sessions, in order (not with `--slots`/`--warm-start`) |
+| `--sessions FILE` | — | exactly these sessions, in order, instead of the shuffled trace; arrivals as usual (Poisson, or `--slots`). With `--warm-start`, every start turn in the list must be 0 |
 | `--token-scale F` | `1.0` | multiply all token counts |
 | `--max-context N` | — | only sessions whose every call fits in N tokens |
 | `--system-prompt FILE` | — | shared prefix of every agent's context |

@@ -229,7 +229,12 @@ The run is refused, naming every problem, unless each listed session can run as 
 trace, it is listed once, `--max-context` does not leave it out, its start turn is one of its turns, and
 that turn fits in the model's `max_model_len` (after `--token-scale`). A session that fits from its start
 turn but not later is still stopped at the turn that does not fit (`session_clipped`), as always. A copy
-of the list is kept with the results (`sessions.txt`). Not with `--slots` or `--warm-start`.
+of the list is kept with the results (`sessions.txt`).
+
+The list only replaces the shuffled trace as the source of sessions: they still arrive as the Poisson process
+of `--mean-interarrival`, or by `--slots` (with `--warm-start`), in the listed order. `--warm-start` chooses
+the first N sessions' start turns itself, so with it the list must leave every start turn at 0
+(`sample_sessions.py` without `--warm`; otherwise the run is refused).
 
 `replay/sample_sessions.py` writes such a list: n sessions in a random order (seeded), each one able to
 run as listed when replay.py is run with the same `--max-context` and `--token-scale`:

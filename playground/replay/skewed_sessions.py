@@ -24,8 +24,8 @@ the same as the run's). With --warm K the first K listed sessions start part-way
 It prints both groups' sizes, numbers of calls and trace durations. Small sessions are often also short ones:
 if GPU 1 should stay as busy (just with small contexts), compare the durations.
 
-Run it with replay.py --sessions LIST --policy round_robin (not with --slots or --warm-start; sessions arrive
-Poisson at --mean-interarrival, so pick that for the load you want).
+Run it with replay.py --sessions LIST --policy round_robin; the sessions arrive as usual (Poisson, or --slots
+and --warm-start, then without --warm here).
 """
 import argparse
 import json
