@@ -11,6 +11,7 @@
   each location's cap in force
 """
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -160,9 +161,84 @@ class PowerTests(unittest.TestCase):
         self.write(f"{out}/gpu_8102.csv", [], partial="9,5\n")        # the line is finished
         self.assertEqual(c.metrics["power_w"], 99.0)
 
+    def test_growing_file_with_the_samplers_line_endings(self):
+        """gpu_sampler.py writes with csv.writer (\r\n line ends); reads at any moment while it grows must
+        give whole rows only, each once."""
+        import csv as csvmod
+        import random
+        out = tempfile.mkdtemp()
+        start = time.time() - 200
+        rows = [["time", "power_w", "requests_running", "prefix_cache_hits_total"]] + \
+            [[start + t, 200 + t % 7, t % 3, 1000 * t] for t in range(200)]
+        with open(f"{out}/all.csv", "w", newline="") as f:
+            csvmod.writer(f).writerows(rows)
+        with open(f"{out}/all.csv", "rb") as f:
+            data = f.read()
+        self.assertIn(b"\r\n", data)
+        cluster = Cluster(INSTANCES[:1], out_dir=out, start=start, window_s=60.0)
+        rng, pos = random.Random(1), 0
+        with open(f"{out}/gpu_8100.csv", "wb") as f:
+            while pos < len(data):
+                step = rng.randint(1, 300)
+                f.write(data[pos:pos + step])
+                f.flush()
+                pos += step
+                m = cluster.workers[0].metrics
+                if m:
+                    t = round(m["time"] - start)
+                    self.assertEqual((m["power_w"], m["prefix_cache_hits_total"]), (200 + t % 7, 1000 * t))
+        samples = cluster.power.samples[8100]
+        self.assertEqual(len(samples), len({t for t, _ in samples}))   # each row once
+        self.assertEqual(cluster.workers[0].metrics["time"], start + 199)
+
     def test_no_samples(self):
         cluster = Cluster(INSTANCES, out_dir=tempfile.mkdtemp())
         self.assertEqual((cluster.workers[0].power_w, cluster.workers[0].metrics), ([None] * 3, {}))
+
+
+class PowerDrainTests(unittest.TestCase):
+    """power_drain's choice of GPUs: A has two GPUs, a 400 W cap, and its last 3 windows were all above it;
+    GPU 0 draws 300 W now and holds little context, GPU 1 draws 250 W and holds a lot (idle: 80 W each)."""
+
+    def decide(self, order, cap=400.0):
+        policies.load()
+        out = tempfile.mkdtemp()
+        start = time.time() - 200
+        for port, now_w in ((8100, 300), (8101, 250)):
+            with open(f"{out}/gpu_{port}.csv", "w", newline="") as f:
+                f.write("time,power_w\r\n")
+                for t in range(0, 199):
+                    f.write(f"{start + t},{now_w}\r\n")
+        topo = {"locations": {"A": {"gpus": [{"id": "GPU-0", "port": 8100}, {"id": "GPU-1", "port": 8101}]},
+                              "B": {"gpus": []}}, "wan": {"bandwidth": 1e9}}
+        args = argparse.Namespace(seed=0, power_caps="caps.json", power_cap_random=False, migrate="call", topo=topo,
+                                  drain_to=None, drain_idle_w=80.0, drain_order=order, out_dir=out)
+        policy = policies.POLICIES["power_drain"](args)
+        instances = [{"url": "http://127.0.0.1:8100", "location": "A"}, {"url": "http://127.0.0.1:8101", "location": "A"}]
+        cluster = Cluster(instances, ["B"], start, 60.0, out, {"A": [(0, cap)]})
+        told = []
+        cluster.on_leave = lambda session, location: told.append((session, location))
+        for index, worker, context in ((0, 0, 1_000), (1, 0, 2_000), (2, 1, 50_000)):
+            session = cluster.add_session(index, f"s{index}")
+            cluster.assign(session, worker)
+            session.context_tokens = context
+        new = cluster.add_session(3, "s3")
+        placed = policy.route_session(new, cluster)   # (a decision: the policy looks at the windows)
+        with open(f"{out}/power_drain.jsonl") as f:
+            entry = [json.loads(line) for line in f][-1]
+        return entry, sorted(told), placed
+
+    def test_orders(self):
+        entry, told, placed = self.decide("power")
+        self.assertEqual((entry["workers"], entry["projected_w"]), ([0], 330.0))   # 550 - (300 - 80)
+        self.assertEqual((told, placed), ([(0, "B"), (1, "B")], 1))   # GPU 0's sessions leave; new ones go to GPU 1
+        entry, told, placed = self.decide("largest")
+        self.assertEqual((entry["workers"], entry["projected_w"], entry["context_tokens"]), ([1], 380.0, {"0": 3000, "1": 50000}))
+        self.assertEqual((told, placed), ([(2, "B")], 0))
+        entry, told, _ = self.decide("smallest")
+        self.assertEqual((entry["workers"], told), ([0], [(0, "B"), (1, "B")]))
+        entry, told, _ = self.decide("largest", cap=150.0)   # one is not enough: both, the largest first
+        self.assertEqual((entry["workers"], told), ([1, 0], [(0, "B"), (1, "B"), (2, "B")]))
 
 
 if __name__ == "__main__":

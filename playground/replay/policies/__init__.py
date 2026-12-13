@@ -314,21 +314,24 @@ class PowerReader:
         self.last = {p: {} for p in ports}
 
     def refresh(self, port):
+        """Read the lines added since the last call. In bytes: gpu_sampler.py's csv.writer ends lines with
+        \r\n, and text mode would drop the \r and lose track of the file position. A line still being
+        written waits for the next call; a line with the wrong number of fields is skipped."""
         path = self.paths[port]
         if not path or not os.path.exists(path):
             return
-        with open(path) as f:
+        with open(path, "rb") as f:
             f.seek(self.offset[port])
-            text = f.read()
-        lines = text.split("\n")
-        complete, self.offset[port] = lines[:-1], self.offset[port] + len(text) - len(lines[-1])  # (keep a partial line)
-        if self.header[port] is None and complete:
-            self.header[port] = next(csv.reader([complete.pop(0)]))
-        for row in csv.reader(complete):
-            if not row:
+            data = f.read()
+        end = data.rfind(b"\n") + 1          # (complete lines only)
+        self.offset[port] += end
+        rows = list(csv.reader(line.decode(errors="replace").rstrip("\r") for line in data[:end].split(b"\n")[:-1]))
+        if self.header[port] is None and rows:
+            self.header[port] = rows.pop(0)
+        for row in rows:
+            if len(row) != len(self.header[port]):
                 continue
-            values = dict(zip(self.header[port], row))
-            parsed = {k: _number(v) for k, v in values.items()}
+            parsed = {k: _number(v) for k, v in zip(self.header[port], row)}
             self.last[port] = parsed
             if parsed.get("time") is not None and parsed.get("power_w") is not None:
                 self.samples[port].append((parsed["time"], parsed["power_w"]))

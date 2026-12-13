@@ -104,7 +104,8 @@ Outputs in --out-dir:
                  before placing the turn, per instance: calls_in_flight, active_sessions and
                  active_context_tokens (the sum of the contexts of its active sessions) /
                  migration_end (see below) / turn_end (instance, llm_calls, duration_s) / session_end /
-                 session_clipped / session_cut / virtual_move (from_instance, from_location, to_location,
+                 session_clipped / session_cut (session_end and session_cut of a session told to leave
+                 that could not yet: told_to_leave, told_at, chunks_precopied) / virtual_move (from_instance, from_location, to_location,
                  told_at: when it was told to leave;
                  precopy_at / chunks_precopied / precopy_arrived_at: the background copy started then
                  (the context of its last finished call); request_id: its last call, chunks of its KV:
@@ -450,11 +451,11 @@ class Replayer:
                 self.cluster.turn_ended(state)
                 self.events.write(event="turn_end", time=time.time(), turn=turn, instance=instance,
                                   llm_calls=llm_calls, duration_s=time.time() - started, **tags)
-            self.events.write(event="session_end", time=time.time(), **tags)
+            self.events.write(event="session_end", time=time.time(), **tags, **self.unfinished_leave(index))
         except SessionLeft:   # (virtual_move written)
             pass
         except asyncio.CancelledError:   # replay time limit reached
-            self.events.write(event="session_cut", time=time.time(), turn=turn, **tags)
+            self.events.write(event="session_cut", time=time.time(), turn=turn, **tags, **self.unfinished_leave(index))
             raise
         finally:
             self.first_call_over(index)
@@ -532,6 +533,16 @@ class Replayer:
         task = asyncio.create_task(self.send_context(session, location))
         self.leave_info[session] = {"told_at": time.time(), "precopy": task}
         self.told.setdefault(session, asyncio.Event()).set()   # (wakes it if it is idle and may leave)
+
+    def unfinished_leave(self, session):
+        """For a session that was told to leave but ended (or was cut) before it could: where to, when told,
+        and how many chunks its background copy sent there (None if it was still running)."""
+        info = self.leave_info.get(session)
+        if info is None:
+            return {}
+        pre = info["precopy"].result() if info["precopy"].done() and not info["precopy"].cancelled() else None
+        return {"told_to_leave": self.leaving[session], "told_at": info["told_at"],
+                "chunks_precopied": pre[3] if pre else (0 if info["precopy"].done() else None)}
 
     def may_leave(self, session, at):
         """Whether a session told to leave does so at this routing point ("turn" or "call"): at any point

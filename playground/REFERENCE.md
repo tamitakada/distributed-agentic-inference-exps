@@ -155,7 +155,8 @@ subclass of `policies.Router` decorated with `@register`:
 virtual location, its KV copying there from now on (needs `--migrate`).
 
 Built-in: `round_robin`, `least_loaded`, `power_drain` (needs `--migrate call` and power caps; options
-`--drain-to LOCATION`, `--drain-idle-w W`; see its docstring). Everything `session`, `turn`, `call` and `state`
+`--drain-to LOCATION`, `--drain-idle-w W`, `--drain-order power|largest|smallest`: which GPUs go first, the
+highest current draw (default) or the most / least context held by their sessions; see its docstring). Everything `session`, `turn`, `call` and `state`
 hold is listed in `replay/policies/__init__.py` and README.md ("Writing a policy").
 
 ### Session list (`--sessions`; made by `replay/sample_sessions.py`)
