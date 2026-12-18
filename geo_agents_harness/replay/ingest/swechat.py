@@ -13,39 +13,33 @@ from __future__ import annotations
 import argparse
 import csv
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 from ..ir import Session, errors, save, validate
-from .build import IngestConfig, IngestError, IngestReport, SubagentInput, build_session
-from .claude_code import parse_transcript
+from .claude_code import IngestConfig, IngestError, IngestReport, build_session
 
 
 def _load_table(root: Path, name: str, columns: list[str]):
     import pandas as pd
 
-    files = sorted(set(root.rglob(f"{name}.parquet")) | set(root.rglob(f"{name}/*.parquet"))
-                   | set(root.rglob(f"{name}-*.parquet")))
+    files = sorted(
+        set(root.rglob(f"{name}.parquet"))
+        | set(root.rglob(f"{name}/*.parquet"))
+        | set(root.rglob(f"{name}-*.parquet"))
+    )
     if not files:
         raise FileNotFoundError(f"no parquet files for table {name!r} under {root}")
-    frames = [pd.read_parquet(f) for f in files]
-    df = pd.concat(frames, ignore_index=True)
+
+    df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
     return df[[c for c in columns if c in df.columns]]
 
 
-def _present(x: object) -> bool:
-    return isinstance(x, str) and bool(x)
-
-
-@dataclass
-class _Task:
-    tool_use_id: str
-    path: Path | None
-    agent_id: str | None
+def _present(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 class SweChatIndex:
-    """Loads the dataset's tables once; then ingests sessions one at a time."""
+    """Loads the dataset's tables once, then ingests sessions one at a time."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -54,33 +48,41 @@ class SweChatIndex:
         logs = _load_table(self.root, "session_logs", ["session_id", "transcript_path"])
         repos = _load_table(self.root, "repositories", ["repo_id", "url"])
         commits = _load_table(self.root, "commits", ["checkpoint_pk", "commit_sha"])
-        try:
-            tasks = _load_table(self.root, "subagent_tasks",
-                                ["session_id", "tool_use_id", "transcript_path", "agent_id"])
-        except FileNotFoundError:
-            tasks = None
 
         self.meta = {r.session_id: r._asdict() for r in sessions.itertuples(index=False)}
         self.transcript = {r.session_id: r.transcript_path for r in logs.itertuples(index=False)}
         self.repo_url = {r.repo_id: r.url for r in repos.itertuples(index=False)}
+
         self.commits: dict[str, list[str]] = {}
         for r in commits.itertuples(index=False):
             if _present(r.commit_sha):
                 self.commits.setdefault(r.checkpoint_pk, []).append(r.commit_sha)
-        self.tasks: dict[str, list[_Task]] = {}
-        if tasks is not None:
-            for r in tasks.itertuples(index=False):
-                self.tasks.setdefault(r.session_id, []).append(_Task(
-                    tool_use_id=r.tool_use_id,
-                    path=self._resolve(getattr(r, "transcript_path", None)),
-                    agent_id=getattr(r, "agent_id", None) if _present(getattr(r, "agent_id", None)) else None,
-                ))
+
+        # session_id -> {spawn tool_use_id: (subagent transcript path, agent id or None)}
+        self.subagents: dict[str, dict[str, tuple[Path, str | None]]] = {}
+        try:
+            tasks = _load_table(self.root, "subagent_tasks",
+                                ["session_id", "tool_use_id", "transcript_path", "agent_id"])
+        except FileNotFoundError:
+            return
+
+        for r in tasks.itertuples(index=False):
+            path = self._resolve(getattr(r, "transcript_path", None))
+            if path is None:
+                continue
+
+            agent_id = getattr(r, "agent_id", None)
+            self.subagents.setdefault(r.session_id, {})[r.tool_use_id] = (
+                path,
+                agent_id if _present(agent_id) else None,
+            )
 
     def _resolve(self, rel: object) -> Path | None:
         if not _present(rel):
             return None
-        p = self.root / str(rel).lstrip("/")
-        return p if p.is_file() else None
+
+        path = self.root / str(rel).lstrip("/")
+        return path if path.is_file() else None
 
     def session_ids(self) -> list[str]:
         return list(self.meta)
@@ -88,22 +90,22 @@ class SweChatIndex:
     def ingest(self, session_id: str, config: IngestConfig | None = None) -> tuple[Session, IngestReport]:
         if session_id not in self.meta:
             raise IngestError(f"unknown session {session_id!r}")
-        main_path = self._resolve(self.transcript.get(session_id)) \
-            or self._resolve(f"transcripts/{session_id}.jsonl")
+
+        main_path = self._resolve(self.transcript.get(session_id))
+        if main_path is None:
+            main_path = self._resolve(f"transcripts/{session_id}.jsonl")
+
         if main_path is None:
             raise IngestError("raw transcript not found")
-        subagents = {}
-        for t in self.tasks.get(session_id, []):
-            if t.path is not None:
-                subagents[t.tool_use_id] = SubagentInput(parse_transcript(t.path, is_subagent=True), t.agent_id)
-        m = self.meta[session_id]
+
+        meta = self.meta[session_id]
         metadata = {
-            "agent": m.get("agent"),
-            "model": m.get("model"),
-            "repo_url": self.repo_url.get(m.get("repo_id")),
-            "commits": self.commits.get(m.get("canonical_checkpoint_pk"), []),
+            "agent": meta.get("agent"),
+            "model": meta.get("model"),
+            "repo_url": self.repo_url.get(meta.get("repo_id")),
+            "commits": self.commits.get(meta.get("canonical_checkpoint_pk"), []),
         }
-        return build_session(session_id, parse_transcript(main_path), subagents,
+        return build_session(session_id, main_path, self.subagents.get(session_id, {}),
                              source="swe-chat", metadata=metadata, config=config)
 
 
@@ -120,7 +122,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = IngestConfig(chars_per_token=args.chars_per_token)
     args.out.mkdir(parents=True, exist_ok=True)
 
-    rows, ok = [], 0
+    rows = []
+    ok = 0
     for sid in ids:
         row: dict = {"session_id": sid}
         try:
@@ -128,19 +131,22 @@ def main(argv: list[str] | None = None) -> int:
             errs = errors(validate(session))
             if errs:
                 raise IngestError(f"{len(errs)} validation errors, first: {errs[0].code} {errs[0].message}")
+
             save(session, args.out / f"{sid}.json")
             row.update(report.as_dict())
             row["skipped_lines"] = ";".join(f"{k}={v}" for k, v in report.skipped_lines.items())
             ok += 1
         except (IngestError, OSError, ValueError) as e:
             row["error"] = str(e)
+
         rows.append(row)
 
     fields = sorted({k for r in rows for k in r}, key=lambda k: (k != "session_id", k != "error", k))
     with open(args.out / "ingest_report.csv", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
     print(f"ingested {ok} of {len(ids)} sessions into {args.out}/ (see ingest_report.csv)")
     return 0
 
