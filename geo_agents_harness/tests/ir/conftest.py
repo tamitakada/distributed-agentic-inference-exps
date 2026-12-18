@@ -13,7 +13,7 @@ Timeline (main agent M, subagent X spawned by M's Agent tool call):
 
 import pytest
 
-from agentreplay.ir import (
+from replay.ir import (
     Agent, Gap, GapKind, LLMCall, Segment, SegmentKind, Session, ToolCall, LLMCallRecord,
 )
 

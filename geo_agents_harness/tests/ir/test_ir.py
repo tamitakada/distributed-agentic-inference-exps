@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from agentreplay.ir import (
+from replay.ir import (
     Gap, GapKind, LLMCall, Segment, SegmentKind, Session, errors, loads, dumps,
     scale_tokens, validate,
 )
@@ -108,7 +108,7 @@ def test_non_append_allowed_across_compaction(session):
 
 
 def test_requires_single_root_agent(session):
-    from agentreplay.ir import Agent
+    from replay.ir import Agent
     session.add_agent(Agent("Z", "main"))
     assert "agent.main_count" in _codes(session)
 
@@ -160,7 +160,7 @@ def test_roundtrip(session):
 
 
 def test_roundtrip_file(session, tmp_path):
-    from agentreplay.ir import load, save
+    from replay.ir import load, save
     p = tmp_path / "s.json"
     save(session, p)
     assert load(p).llm_calls == session.llm_calls
