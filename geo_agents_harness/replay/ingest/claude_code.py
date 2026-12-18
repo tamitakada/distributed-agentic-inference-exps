@@ -125,13 +125,6 @@ class IngestError(ValueError):
 
 
 @dataclass
-class IngestConfig:
-    # A session with subagents needs at least this many main-agent tool-loop
-    # steps to fit the wrapper overhead (for subagent output estimates) on.
-    min_calibration_steps: int = 10
-
-
-@dataclass
 class IngestReport:
     calls: int = 0
     prompt_tokens: int = 0
@@ -572,7 +565,7 @@ class ToolLoopStep:
     version: str            # ctok tokenizer version of the first call's model
 
 
-def tool_loop_steps(main_lines: list[dict], cfg: IngestConfig) -> list[ToolLoopStep]:
+def tool_loop_steps(main_lines: list[dict]) -> list[ToolLoopStep]:
     """The main agent's tool-loop steps: no user prompt or compaction in between, and growth >= 0."""
     calls = split_calls(main_lines, Counter())
     steps = []
@@ -610,9 +603,13 @@ def growth_estimate(growth: int, content_tokens: int, pieces: int, overhead: flo
     return round(growth - content_tokens - overhead * pieces)
 
 
-def wrapper_overhead(main_lines: list[dict], cfg: IngestConfig) -> tuple[float, int]:
-    """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps."""
-    steps = tool_loop_steps(main_lines, cfg)
+def wrapper_overhead(main_lines: list[dict]) -> tuple[float, int]:
+    """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps.
+
+    With no steps the overhead is 0; with few it is noisier. Neither rejects the
+    session: per-call estimates are meant to be read in aggregate.
+    """
+    steps = tool_loop_steps(main_lines)
     return fit_overhead(steps), len(steps)
 
 
@@ -700,7 +697,7 @@ def _gap(report: IngestReport, on: str, kind: GapKind, start: float | None, prev
 
 # --------------------------------------------------------------------------- building
 
-def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_id: str, role: str,
+def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
                lines: list[dict], subagents: dict[str, tuple[list[dict], str]], *,
                parent_id: str | None = None, spawn: dict | None = None,
                spawn_call_id: str | None = None, spawn_end: float | None = None,
@@ -788,7 +785,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                 report.inline_subagents += 1
 
             sub_input = tool_use.get("input") or {}
-            _add_agent(session, report, cfg, sub_id, _role(tool_use), sub_lines, subagents, parent_id=agent_id,
+            _add_agent(session, report, sub_id, _role(tool_use), sub_lines, subagents, parent_id=agent_id,
                        spawn=tool_use, spawn_call_id=cid, spawn_end=end, final_usage=outcome.get("usage"),
                        overhead=overhead, hidden_sizes=hidden_sizes)
             spawned[tid] = sub_id
@@ -966,8 +963,7 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
 
 def build_session(session_id: str, main: str | Path,
                   subagents: dict[str, tuple[str | Path, str | None]] | None = None, *,
-                  source: str = "", metadata: dict | None = None,
-                  config: IngestConfig | None = None) -> tuple[Session, IngestReport]:
+                  source: str = "", metadata: dict | None = None) -> tuple[Session, IngestReport]:
     """Build a Session from a main transcript and its subagent transcripts.
 
     subagents: spawn tool_use_id -> (transcript path, agent id or None), for
@@ -978,7 +974,6 @@ def build_session(session_id: str, main: str | Path,
     Raises IngestError when a call lacks usage or a spawn that ran has neither a
     dedicated transcript nor an inline record.
     """
-    cfg = config or IngestConfig()
     report = IngestReport()
     session = Session(id=session_id, source=source, metadata=dict(metadata or {}))
 
@@ -990,18 +985,14 @@ def build_session(session_id: str, main: str | Path,
     spawns = [t for _, out in split_calls(main_lines, Counter()) for t in _tool_uses(out)
               if t.get("name") in SPAWN_TOOLS]
     if spawns:
-        overhead, steps = wrapper_overhead(main_lines, cfg)
-        if steps < cfg.min_calibration_steps:
-            raise IngestError(f"only {steps} main-agent tool-loop steps to fit subagent output estimates on "
-                              f"(need {cfg.min_calibration_steps})")
-
+        overhead, steps = wrapper_overhead(main_lines)
         report.wrapper_overhead_tokens = overhead
         report.calibration_steps = steps
     else:
         overhead = 0.0
 
     hidden_sizes = _hidden_prefix_sizes(main_lines, sub_lines)
-    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines, overhead=overhead,
+    _add_agent(session, report, "main", "main", main_lines, sub_lines, overhead=overhead,
                hidden_sizes=hidden_sizes)
 
     # A call can't read more from the cache than it shares with the previous call

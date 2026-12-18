@@ -4,7 +4,7 @@ from collections import Counter
 import ctok
 import pytest
 
-from replay.ingest import IngestConfig, IngestError, build_session
+from replay.ingest import IngestError, build_session
 from replay.ingest.claude_code import read_lines, tokenizer_version, wrapper_overhead
 from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
 
@@ -12,9 +12,6 @@ from .helpers import (
     agent_progress, assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
 )
 
-# The test sessions' main agents make only a few calls, too few to fit the subagent output
-# overhead on, so that minimum is off.
-CFG = IngestConfig(min_calibration_steps=0)
 
 
 def sizes(session, call_id):
@@ -46,7 +43,7 @@ def test_streamed_lines_merge_and_synthetic_skipped(tmp_path):
         assistant(6, "err", [text("API error")], {}, model="<synthetic>"),
         assistant(7, "m2", [text("done")], usage(0, 12100, 550, 80)),
     ])
-    s, report = build_session("s", path, config=CFG)
+    s, report = build_session("s", path)
     assert list(s.llm_calls) == ["main/0", "main/1"]
     assert s.llm_calls["main/0"].output_tokens == 150            # last streamed line wins
     assert s.tool_calls["t1"].issued_by == "main/0"
@@ -68,7 +65,7 @@ def test_new_content_is_one_segment_labeled_by_its_kinds(tmp_path):
         user_text(9, "now fix the bug"),
         assistant(10, "m4", [text("ok")], usage(0, 190, 40, 5)),
     ])
-    s, _ = build_session("s", path, config=CFG)
+    s, _ = build_session("s", path)
     assert_exact(s)
     assert sizes(s, "main/0") == [("main/0.in", "injected", 110)]          # no cache read: no hidden prefix
     assert sizes(s, "main/1")[-1] == ("main/1.in", "tool_result", 45)       # 50 growth - 5 returned output
@@ -82,7 +79,7 @@ def test_inline_sidechain_lines_skipped_in_main(tmp_path):
         assistant(1, "side", [text("x")], usage(1, 0, 1, 1), isSidechain=True),
         assistant(2, "m1", [text("ok")], usage(10, 0, 100, 5)),
     ])
-    s, report = build_session("s", path, config=CFG)
+    s, report = build_session("s", path)
     assert list(s.llm_calls) == ["main/0"]
     assert report.skipped_lines["sidechain"] == 1
 
@@ -103,7 +100,7 @@ def main_only(tmp_path):
 
 
 def test_segments_and_exact_totals(main_only):
-    s, report = build_session("s1", main_only, config=CFG)
+    s, report = build_session("s1", main_only)
     assert_exact(s)
     assert sizes(s, "main/0") == [("main/0.in", "user_prompt", 12100)]
     assert sizes(s, "main/1") == [
@@ -124,7 +121,7 @@ def test_segments_and_exact_totals(main_only):
 
 
 def test_gaps_and_tool_calls(main_only):
-    s, _ = build_session("s1", main_only, config=CFG)
+    s, _ = build_session("s1", main_only)
     assert s.llm_calls["main/0"].gaps == ()
 
     (tool_gap,) = s.llm_calls["main/1"].gaps
@@ -148,7 +145,7 @@ def test_returned_output_capped_at_growth(tmp_path):
         tool_results(5, ("t1", "y" * 400)),
         assistant(7, "m2", [text("done")], usage(0, 12100, 100, 80)),
     ])
-    s, report = build_session("s", path, config=CFG)
+    s, report = build_session("s", path)
     assert_exact(s)
     assert sizes(s, "main/1")[1:] == [("main/0.out", "assistant_output", 100)]
     assert s.tool_calls["t1"].result_segment is None                 # its tokens aren't separable
@@ -161,7 +158,7 @@ def test_hidden_prefix_from_first_call_cache_read(tmp_path):
         user_text(0, "x" * 100),
         assistant(3, "m1", [text("ok")], usage(100, 12000, 0, 50)),
     ])
-    s, report = build_session("s", path, config=CFG)
+    s, report = build_session("s", path)
     assert_exact(s)
     assert sizes(s, "main/0") == [("hidden.main", "system_prompt", 12000), ("main/0.in", "user_prompt", 100)]
     assert report.hidden_tokens == 12000
@@ -177,7 +174,7 @@ def test_compaction_starts_new_epoch(tmp_path):
         user_text(20, "q" * 20),
         assistant(22, "m2", [text("ok")], usage(520, 12000, 0, 10)),
     ])
-    s, report = build_session("s", path, config=CFG)
+    s, report = build_session("s", path)
     assert_exact(s)
     assert s.llm_calls["main/1"].context_epoch == 1
     assert report.compactions == 1
@@ -197,7 +194,7 @@ def test_compaction_without_cache_read_shares_nothing(tmp_path):
         user_text(11, "s" * 500, isCompactSummary=True),
         assistant(22, "m2", [text("ok")], usage(520, 0, 12000, 10)),
     ])
-    s, _ = build_session("s", path, config=CFG)
+    s, _ = build_session("s", path)
     assert_exact(s)
     assert sizes(s, "main/1") == [("main/1.in", "compaction_summary", 12520)]
 
@@ -212,7 +209,7 @@ def test_shrinking_context_without_compaction_is_invalid(tmp_path):
         assistant(11, "m3", [text("ok")], usage(500, 12000, 0, 20)),       # shrinks to 12500
     ])
     with pytest.raises(IngestError, match="context shrank without a compaction"):
-        build_session("s", path, config=CFG)
+        build_session("s", path)
 
 
 @pytest.mark.parametrize("position", ["end", "middle"])
@@ -229,7 +226,7 @@ def test_bad_line_rejects_transcript(tmp_path, position):
 
     path.write_text("\n".join(lines) + "\n")
     with pytest.raises(IngestError, match="not a JSON object"):
-        build_session("s", path, config=CFG)
+        build_session("s", path)
 
 
 def test_missing_usage_raises(tmp_path):
@@ -238,7 +235,7 @@ def test_missing_usage_raises(tmp_path):
         assistant(1, "m1", [text("ok")], {"input_tokens": 1}),
     ])
     with pytest.raises(IngestError, match="usage"):
-        build_session("s", path, config=CFG)
+        build_session("s", path)
 
 
 # --------------------------------------------------------------------------- subagents
@@ -263,7 +260,7 @@ def _with_subagent(tmp_path, *, isolation=None, background=False):
         tool_results(4.5, ("g1", "r" * 2000), isSidechain=True),
         assistant(9, "x2", [text("found")], usage(0, 1590, 2050, 450), isSidechain=True),
     ])
-    return build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    return build_session("s", main, {"sp1": (sub, "agent-abc")})
 
 
 def test_subagent_structure_and_gaps(tmp_path):
@@ -322,7 +319,7 @@ def test_parallel_subagents_share_hidden_prefix(tmp_path):
         ])
         subagents[tool_use_id] = (path, None)
 
-    s, _ = build_session("s", main, subagents, config=CFG)
+    s, _ = build_session("s", main, subagents)
     assert_exact(s)
 
     first_segments = {s.llm_calls[f"sub-{t}/0"].input_segments[0] for t in ("sp1", "sp2")}
@@ -338,7 +335,7 @@ def test_missing_subagent_transcript_raises(tmp_path):
         assistant(1, "m1", [tool_use("sp1", "Agent")], usage(1, 0, 100, 5)),
     ])
     with pytest.raises(IngestError, match="no subagent transcript"):
-        build_session("s", main, config=CFG)
+        build_session("s", main)
 
 
 def test_roundtrip_after_ingest(tmp_path):
@@ -364,7 +361,7 @@ def test_failed_launch_is_not_a_subagent(tmp_path):
         spawn_result(4, "sp1", "e" * 50, is_error=True),
         assistant(6, "m2", [text("done")], usage(0, 12100, 110, 30)),
     ])
-    s, report = build_session("s", main, config=CFG)
+    s, report = build_session("s", main)
     assert_exact(s)
     assert list(s.agents) == ["main"]
     assert report.failed_launches == 1
@@ -386,7 +383,7 @@ def test_async_subagent_joins_at_its_notification(tmp_path):
         assistant(17, "m4", [text("done")], usage(140, 12420, 0, 30)),     # + m3 output + notification
     ])
     sub = _sub_transcript(tmp_path, "sub", 3.2, "x")
-    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")})
     assert_exact(s)
     assert report.background_subagents == 1
     assert s.tool_calls["sp1"].background
@@ -412,7 +409,7 @@ def test_background_subagent_without_notification_has_no_join(tmp_path):
         assistant(5, "m2", [text("done")], usage(0, 12100, 100, 20)),
     ])
     sub = _sub_transcript(tmp_path, "sub", 3.2, "x")
-    s, _ = build_session("s", main, {"sp1": (sub, None)}, config=CFG)
+    s, _ = build_session("s", main, {"sp1": (sub, None)})
     assert_exact(s)
     assert all(g.kind is not GapKind.JOIN for call in s.llm_calls.values() for g in call.gaps)
 
@@ -441,7 +438,7 @@ def test_inline_subagent_from_progress_records(tmp_path):
         spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
-    s, report = build_session("s", main, config=CFG)
+    s, report = build_session("s", main)
     assert_exact(s)
     assert report.inline_subagents == 1
     assert report.dedicated_subagents == 0
@@ -474,7 +471,7 @@ def test_parallel_inline_subagents_are_separated(tmp_path):
         spawn_result(9.5, "sp2", "b" * 100, final_usage=usage(0, 3640, 350, 400)),
         assistant(12, "m2", [text("done")], usage(0, 12100, 260, 30)),
     ])
-    s, report = build_session("s", main, config=CFG)
+    s, report = build_session("s", main)
     assert_exact(s)
     assert report.inline_subagents == 2
     for tid in ("sp1", "sp2"):
@@ -495,7 +492,7 @@ def test_inline_subagent_without_final_usage_raises(tmp_path):
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
     with pytest.raises(IngestError, match="no final usage"):
-        build_session("s", main, config=CFG)
+        build_session("s", main)
 
 
 def test_inline_subagent_without_cache_fields_raises(tmp_path):
@@ -510,7 +507,7 @@ def test_inline_subagent_without_cache_fields_raises(tmp_path):
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
     with pytest.raises(IngestError, match="usage is missing fields"):
-        build_session("s", main, config=CFG)
+        build_session("s", main)
 
 
 # --------------------------------------------------------------------------- dedicated vs inline
@@ -543,7 +540,7 @@ def _dedicated_and_inline(tmp_path, inline_second_call_usage):
         spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
-    return build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    return build_session("s", main, {"sp1": (sub, "agent-abc")})
 
 
 def test_matching_inline_copy_is_silent(tmp_path, capsys):
@@ -575,7 +572,7 @@ def test_inline_outputs_estimated_from_next_call_growth(tmp_path):
         spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
-    s, report = build_session("s", main, config=CFG)
+    s, report = build_session("s", main)
     assert_exact(s)
     calls = s.llm_calls_of("agent-sp1")
 
@@ -612,7 +609,7 @@ def test_output_estimated_from_visible_output_when_no_next_call(tmp_path):
         user_text(3.2, "t" * 90, isSidechain=True),
         assistant(4.2, "x1", [text(answer)], usage(90, 0, 1500, 3), isSidechain=True),
     ])
-    s, _ = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    s, _ = build_session("s", main, {"sp1": (sub, "agent-abc")})
     assert_exact(s)
     (call,) = s.llm_calls_of("agent-abc")
     assert call.output_estimated
@@ -643,21 +640,9 @@ def test_wrapper_overhead_fitted_on_main_tool_loop_steps(tmp_path):
 
     lines.append(assistant(30, "end", [text("done")], usage(0, prompt, 0, 10)))
     path = write(tmp_path / "main.jsonl", lines)
-    overhead, steps = wrapper_overhead(read_lines(path, Counter()), IngestConfig())
+    overhead, steps = wrapper_overhead(read_lines(path, Counter()))
     assert steps == 12
     assert overhead == pytest.approx(30.0)
-
-
-def test_too_few_calibration_steps_rejects_multi_agent_session(tmp_path):
-    main = write(tmp_path / "main.jsonl", [
-        user_text(0, "x" * 100),
-        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
-        *_inline_records("sp1", 3.5),
-        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
-        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
-    ])
-    with pytest.raises(IngestError, match="main-agent tool-loop steps"):
-        build_session("s", main, config=IngestConfig())
 
 
 def test_dedicated_final_call_uses_parent_usage(tmp_path):
@@ -676,7 +661,7 @@ def test_repeated_line_rejects_transcript(tmp_path):
         first,
     ])
     with pytest.raises(IngestError, match="repeats uuid u1"):
-        build_session("s", path, config=CFG)
+        build_session("s", path)
 
 
 def test_subagents_without_cache_evidence_share_nothing(tmp_path):
@@ -690,7 +675,7 @@ def test_subagents_without_cache_evidence_share_nothing(tmp_path):
         spawn_result(9.5, "sp2", "b" * 100, final_usage=usage(0, 3640, 350, 400)),
         assistant(12, "m2", [text("done")], usage(0, 12100, 260, 30)),
     ])
-    s, report = build_session("s", main, config=CFG)
+    s, report = build_session("s", main)
     assert_exact(s)
     assert "hidden.Explore" not in s.segments
     assert report.shared_roles == 0
@@ -705,7 +690,7 @@ def test_main_call_without_stop_reason_rejects_session(tmp_path):
         assistant(10, "m2", [text("ok")], usage(0, 12100, 20, 5)),
     ])
     with pytest.raises(IngestError, match="no stop_reason"):
-        build_session("s", path, config=CFG)
+        build_session("s", path)
 
 
 def test_subagent_calls_without_stop_reason_are_estimated_not_rejected(tmp_path):
@@ -721,6 +706,6 @@ def test_subagent_calls_without_stop_reason_are_estimated_not_rejected(tmp_path)
         tool_results(4.5, ("g1", "r" * 2000), isSidechain=True),
         assistant(9, "x2", [text("found")], usage(0, 1590, 2050, 3), stop_reason=None, isSidechain=True),
     ])
-    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")})
     assert_exact(s)
     assert report.estimated_outputs == 1

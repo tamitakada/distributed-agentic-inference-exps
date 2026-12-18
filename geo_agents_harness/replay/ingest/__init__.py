@@ -1,3 +1,3 @@
-from .claude_code import IngestConfig, IngestError, IngestReport, build_session
+from .claude_code import IngestError, IngestReport, build_session
 
-__all__ = ["IngestConfig", "IngestError", "IngestReport", "build_session"]
+__all__ = ["IngestError", "IngestReport", "build_session"]

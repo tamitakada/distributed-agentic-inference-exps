@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from ..ir import Session, errors, save, validate
-from .claude_code import IngestConfig, IngestError, IngestReport, build_session
+from .claude_code import IngestError, IngestReport, build_session
 
 
 def _load_table(root: Path, name: str, columns: list[str]):
@@ -101,7 +101,7 @@ class SweChatIndex:
 
         return path
 
-    def ingest(self, session_id: str, config: IngestConfig | None = None) -> tuple[Session, IngestReport]:
+    def ingest(self, session_id: str) -> tuple[Session, IngestReport]:
         main_path = self.main_transcript(session_id)
 
         meta = self.meta[session_id]
@@ -112,7 +112,7 @@ class SweChatIndex:
             "commits": self.commits.get(meta.get("canonical_checkpoint_pk"), []),
         }
         return build_session(session_id, main_path, self.subagents.get(session_id, {}),
-                             source="swe-chat", metadata=metadata, config=config)
+                             source="swe-chat", metadata=metadata)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,13 +120,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("data_dir", type=Path)
     ap.add_argument("--sessions", type=Path, help="file with one session id per line (default: all)")
     ap.add_argument("--out", type=Path, default=Path("ir"))
-    ap.add_argument("--min-calibration-steps", type=int, default=IngestConfig.min_calibration_steps,
-                    help="main-agent tool-loop steps a multi-agent session needs to fit output estimates on")
     args = ap.parse_args(argv)
 
     index = SweChatIndex(args.data_dir)
     ids = args.sessions.read_text().split() if args.sessions else index.session_ids()
-    cfg = IngestConfig(min_calibration_steps=args.min_calibration_steps)
     args.out.mkdir(parents=True, exist_ok=True)
 
     rows = []
@@ -134,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     for sid in ids:
         row: dict = {"session_id": sid}
         try:
-            session, report = index.ingest(sid, cfg)
+            session, report = index.ingest(sid)
             errs = errors(validate(session))
             if errs:
                 raise IngestError(f"{len(errs)} validation errors, first: {errs[0].code} {errs[0].message}")

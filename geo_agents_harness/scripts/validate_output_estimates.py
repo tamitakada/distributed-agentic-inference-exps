@@ -37,7 +37,7 @@ from pathlib import Path
 import ctok
 
 from replay.ingest.claude_code import (
-    IngestConfig, IngestError, _visible_output, fit_overhead, growth_estimate, read_lines, split_calls,
+    IngestError, _visible_output, fit_overhead, growth_estimate, read_lines, split_calls,
     tool_loop_steps,
 )
 from replay.ingest.swechat import SweChatIndex
@@ -55,10 +55,9 @@ INK_1 = "#191919"
 def score_session(job: tuple[str, str, bool]) -> tuple[str, list[dict], str | None]:
     """(session id, scored steps, error). Runs in a worker process."""
     session_id, path, in_sample = job
-    cfg = IngestConfig()
     try:
         lines = read_lines(path, Counter())
-        steps = tool_loop_steps(lines, cfg)
+        steps = tool_loop_steps(lines)
     except (IngestError, OSError) as e:
         return session_id, [], str(e)
 

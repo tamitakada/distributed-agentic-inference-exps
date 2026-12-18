@@ -3,7 +3,7 @@ import csv
 import pandas as pd
 import pytest
 
-from replay.ingest import IngestConfig, IngestError
+from replay.ingest import IngestError
 from replay.ingest.swechat import SweChatIndex, main
 from replay.ir import load
 
@@ -44,7 +44,7 @@ def snapshot(tmp_path):
 
 
 def test_index_ingests_session_with_metadata(snapshot):
-    s, rep = SweChatIndex(snapshot).ingest("s-ok", IngestConfig(min_calibration_steps=0))
+    s, rep = SweChatIndex(snapshot).ingest("s-ok")
     assert s.source == "swe-chat"
     assert set(s.agents) == {"main", "agent-abc"}
     assert s.metadata["repo_url"] == "https://github.com/o/r1"
@@ -65,7 +65,7 @@ def test_cli_writes_sessions_and_report(snapshot, tmp_path):
     out = tmp_path / "ir"
     ids = tmp_path / "ids.txt"
     ids.write_text("s-ok\ns-nousage\ns-nofile\n")
-    assert main([str(snapshot), "--sessions", str(ids), "--out", str(out), "--min-calibration-steps", "0"]) == 0
+    assert main([str(snapshot), "--sessions", str(ids), "--out", str(out)]) == 0
     assert load(out / "s-ok.json").id == "s-ok"
     assert not (out / "s-nousage.json").exists()
     rows = {r["session_id"]: r for r in csv.DictReader(open(out / "ingest_report.csv"))}
