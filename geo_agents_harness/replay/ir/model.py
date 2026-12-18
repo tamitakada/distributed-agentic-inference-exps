@@ -110,6 +110,7 @@ class LLMCall:
     recorded_end        : float | None          = None
     model               : str | None            = None
     context_epoch       : int                   = 0     # incremented after each compaction
+    output_estimated    : bool                  = False # output_tokens estimated: the trace's count isn't final
 
 
 @dataclass(frozen=True)
