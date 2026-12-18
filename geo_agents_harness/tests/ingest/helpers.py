@@ -27,6 +27,31 @@ def tool_results(t, *pairs, **extra):
                 {"type": "tool_result", "tool_use_id": tid, "content": text} for tid, text in pairs]}, **extra}
 
 
+def spawn_result(t, tid, content_text, *, status="completed", agent_id=None, final_usage=None, is_error=False):
+    """The parent's tool_result for a spawn, with Claude Code's toolUseResult."""
+    block = {"type": "tool_result", "tool_use_id": tid, "content": content_text}
+    if is_error:
+        block["is_error"] = True
+        return {"type": "user", "timestamp": ts(t), "message": {"role": "user", "content": [block]},
+                "toolUseResult": "Sibling tool call errored"}
+
+    info = {"status": status, "agentId": agent_id or f"agent-{tid}"}
+    if status == "async_launched":
+        info["isAsync"] = True
+
+    if final_usage is not None:
+        info["usage"] = final_usage
+
+    return {"type": "user", "timestamp": ts(t), "message": {"role": "user", "content": [block]},
+            "toolUseResult": info}
+
+
+def task_notification(t, agent_id):
+    """How a background subagent's completion reaches its parent."""
+    return user_text(t, f"<task-notification>\n<task-id>{agent_id}</task-id>\n<status>completed</status>\n"
+                        f"<summary>Agent finished</summary>\n</task-notification>")
+
+
 def assistant(t, msg_id, blocks, u, model="claude-x", **extra):
     return {"type": "assistant", "timestamp": ts(t), "requestId": f"req-{msg_id}",
             "message": {"id": msg_id, "model": model, "role": "assistant", "content": blocks, "usage": u},

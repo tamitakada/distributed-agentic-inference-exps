@@ -3,7 +3,9 @@ import pytest
 from replay.ingest import IngestConfig, IngestError, allocate, build_session
 from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
 
-from .helpers import assistant, text, tool_results, tool_use, usage, user_text, write
+from .helpers import (
+    assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
+)
 
 CFG = IngestConfig(chars_per_token=1.0)   # 1 char = 1 token, so sizes are easy to check by hand
 
@@ -323,3 +325,72 @@ def test_roundtrip_after_ingest(tmp_path):
     back = loads(dumps(s))
     assert back.llm_calls == s.llm_calls
     assert back.segments == s.segments
+
+
+# --------------------------------------------------------------------------- spawn outcomes
+
+def _sub_transcript(tmp_path, name, start, prefix):
+    return write(tmp_path / f"{name}.jsonl", [
+        user_text(start, "t" * 90, isSidechain=True),
+        assistant(start + 1, f"{prefix}1", [text("found")], usage(90, 0, 1500, 50), isSidechain=True),
+    ])
+
+
+def test_failed_launch_is_not_a_subagent(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        spawn_result(4, "sp1", "e" * 50, is_error=True),
+        assistant(6, "m2", [text("done")], usage(0, 12100, 110, 30)),
+    ])
+    s, report = build_session("s", main, config=CFG)
+    assert_exact(s)
+    assert list(s.agents) == ["main"]
+    assert report.failed_launches == 1
+    assert s.tool_calls["sp1"].spawns_agent is None
+    assert [g.kind for g in s.llm_calls["main/1"].gaps] == [GapKind.TOOL]
+
+
+def test_async_subagent_joins_at_its_notification(tmp_path):
+    # The launch result arrives at once; the parent keeps working, and only the call
+    # that receives the <task-notification> waits on the subagent.
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        spawn_result(3.5, "sp1", "a" * 40, status="async_launched", agent_id="agent-abc"),
+        assistant(5, "m2", [tool_use("t1")], usage(0, 12100, 100, 20)),
+        tool_results(6, ("t1", "y" * 200)),
+        assistant(8, "m3", [text("waiting")], usage(0, 12200, 220, 10)),
+        task_notification(15, "agent-abc"),
+        assistant(17, "m4", [text("done")], usage(140, 12420, 0, 30)),     # + m3 output + notification
+    ])
+    sub = _sub_transcript(tmp_path, "sub", 3.2, "x")
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    assert_exact(s)
+    assert report.background_subagents == 1
+    assert s.tool_calls["sp1"].background
+
+    # m2 only waited for the launch acknowledgment
+    assert [g.kind for g in s.llm_calls["main/1"].gaps] == [GapKind.TOOL]
+
+    # m4 receives the notification: injected content, a JOIN on the subagent, no human pause
+    gaps = {g.kind: g for g in s.llm_calls["main/3"].gaps}
+    assert set(gaps) == {GapKind.OTHER, GapKind.JOIN}
+    assert gaps[GapKind.JOIN].on == "agent-abc/0"
+    assert gaps[GapKind.JOIN].gap_s == pytest.approx(15 - 4.2)
+    kinds = [kind for _, kind, _ in sizes(s, "main/3")]
+    assert kinds[-1] == "injected"
+
+
+def test_background_subagent_without_notification_has_no_join(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore", run_in_background=True)],
+                  usage(100, 0, 12000, 60)),
+        spawn_result(3.5, "sp1", "a" * 40, status="async_launched"),
+        assistant(5, "m2", [text("done")], usage(0, 12100, 100, 20)),
+    ])
+    sub = _sub_transcript(tmp_path, "sub", 3.2, "x")
+    s, _ = build_session("s", main, {"sp1": (sub, None)}, config=CFG)
+    assert_exact(s)
+    assert all(g.kind is not GapKind.JOIN for call in s.llm_calls.values() for g in call.gaps)

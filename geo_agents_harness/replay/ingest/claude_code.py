@@ -31,6 +31,18 @@ How prompts are built
 5. A compaction, or a prompt that shrinks without one (a "rewrite"), starts a
    new context epoch.
 
+Subagents
+---------
+A spawn is an Agent/Task tool_use. Its tool_result decides how it is modeled:
+
+* ``is_error`` (e.g. "Sibling tool call errored"): it never ran; no subagent.
+* foreground: the parent's call that receives the spawn's tool_result waits on
+  the subagent's last call (JOIN).
+* background (``run_in_background``, or a result with status
+  ``async_launched``): the tool_result only acknowledges the launch. The parent
+  waits on the subagent's last call at the call that receives the matching
+  ``<task-notification>`` message, if any.
+
 Character counts only split known totals; they never set a total.
 """
 
@@ -38,6 +50,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -54,7 +67,11 @@ USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input
 IMAGE_CHARS = 5000
 
 # Text that Claude Code inserts into user messages rather than the user typing it.
-INJECTED_PREFIXES = ("<system-reminder>", "<command-", "<local-command-", "Caveat:")
+INJECTED_PREFIXES = ("<system-reminder>", "<command-", "<local-command-", "Caveat:", "<task-notification>")
+
+# A background subagent's completion reaches its parent as a user message
+# "<task-notification><task-id>{agentId}</task-id>...".
+TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
 
 
 class IngestError(ValueError):
@@ -86,6 +103,8 @@ class IngestReport:
     rewrites: int = 0                       # context shrank with no compaction marker
     clipped_gaps: int = 0                   # negative recorded gaps set to 0
     unanswered_tool_uses: int = 0
+    failed_launches: int = 0                # spawns whose tool_result is an error: never ran
+    background_subagents: int = 0
     cache_read_above_structure: int = 0
     skipped_lines: Counter = field(default_factory=Counter)
 
@@ -269,6 +288,48 @@ def _tool_uses(assistant_lines: list[dict]) -> list[dict]:
     ]
 
 
+def _spawn_outcomes(lines: list[dict]) -> dict[str, dict]:
+    """What each tool_result in a transcript says, keyed by tool_use_id.
+
+    For spawns, Claude Code adds ``toolUseResult`` with the subagent's status,
+    agentId and (for completed foreground subagents) the final call's usage.
+    """
+    outcomes = {}
+    for line in lines:
+        body = _message(line).get("content")
+        if line.get("type") != "user" or not isinstance(body, list):
+            continue
+
+        info = line.get("toolUseResult") if isinstance(line.get("toolUseResult"), dict) else {}
+        for block in body:
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id"):
+                outcomes[block["tool_use_id"]] = {
+                    "errored": bool(block.get("is_error")),
+                    "async": info.get("status") == "async_launched" or bool(info.get("isAsync")),
+                    "agent_id": info.get("agentId"),
+                }
+
+    return outcomes
+
+
+def _notified_agents(input_lines: list[dict]) -> list[str]:
+    """Agent ids named by <task-notification> messages among a call's input lines."""
+    agent_ids = []
+    for line in input_lines:
+        if line.get("type") != "user":
+            continue
+
+        body = _message(line).get("content")
+        texts = [body] if isinstance(body, str) else [
+            block.get("text") or "" for block in body or [] if isinstance(block, dict)
+        ]
+        for text in texts:
+            if text.lstrip().startswith("<task-notification>"):
+                agent_ids += TASK_ID.findall(text)
+
+    return agent_ids
+
+
 def _record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
     """Usage of a call: the last streamed line that carries usage has the final counts."""
     usage = {}
@@ -421,24 +482,46 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             growth = prompts[k + 1] - prompts[k]
             returned[k] = min(records[k].output_tokens, max(0, growth - estimates[k + 1]))
 
-    # Subagents spawned by this agent that it waits for: tool_use_id -> (last call id, end ts).
-    joins = {}
+    # Subagents spawned by this agent. The parent waits on a subagent's last call:
+    #   foreground: at the call receiving the spawn's tool_result (joins, by tool_use_id)
+    #   background: at the call receiving its <task-notification> (background_done, by agentId)
+    outcomes = _spawn_outcomes(lines)
+    joins: dict[str, tuple[str, float | None]] = {}
+    background_done: dict[str, tuple[str, float | None]] = {}
+    spawned: dict[str, str] = {}                 # tool_use_id -> subagent id
+    background_spawns: set[str] = set()
     for (_, out), cid, end in zip(calls, ids, ends):
         for tool_use in _tool_uses(out):
             if tool_use.get("name") not in SPAWN_TOOLS:
                 continue
 
-            if tool_use["id"] not in subagents:
-                raise IngestError(f"spawn {tool_use['id']!r} has no subagent transcript")
+            tid = tool_use["id"]
+            outcome = outcomes.get(tid, {})
+            if outcome.get("errored"):
+                report.failed_launches += 1
+                continue
 
-            sub_lines, sub_id = subagents[tool_use["id"]]
+            if tid not in subagents:
+                raise IngestError(f"spawn {tid!r} has no subagent transcript")
+
+            sub_lines, sub_id = subagents[tid]
             sub_input = tool_use.get("input") or {}
             _add_agent(session, report, cfg, sub_id, str(sub_input.get("subagent_type") or "general-purpose"),
                        sub_lines, subagents, parent_id=agent_id, spawn=tool_use, spawn_call_id=cid,
                        spawn_end=end)
-            if not sub_input.get("run_in_background"):
-                last = session.llm_calls_of(sub_id)[-1]
-                joins[tool_use["id"]] = (last.id, last.recorded_end)
+            spawned[tid] = sub_id
+            last = session.llm_calls_of(sub_id)[-1]
+            if sub_input.get("run_in_background") or outcome.get("async"):
+                background_spawns.add(tid)
+                report.background_subagents += 1
+                background_done[outcome.get("agent_id") or sub_id] = (last.id, last.recorded_end)
+            else:
+                joins[tid] = (last.id, last.recorded_end)
+
+    notified = [
+        [background_done[a] for a in _notified_agents(inp) if a in background_done]
+        for inp, _ in calls
+    ]
 
     # Build the calls.
     results: dict[str, tuple[str, float | None]] = {}
@@ -490,7 +573,8 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             input_segments=prompt,
             output_tokens=records[k].output_tokens,
             output_segment=output_segment,
-            gaps=_call_gaps(report, k, ids, content, starts, ends, joins, spawn_call_id, spawn_end),
+            gaps=_call_gaps(report, k, ids, content, starts, ends, joins, notified[k], spawn_call_id,
+                            spawn_end),
             recorded=records[k],
             recorded_start=starts[k],
             recorded_end=ends[k],
@@ -512,7 +596,6 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                 duration = max(0.0, result_ts - end)
 
             tool_input = tool_use.get("input") if isinstance(tool_use.get("input"), dict) else {}
-            is_spawn = tool_use.get("name") in SPAWN_TOOLS
             session.add_tool_call(ToolCall(
                 id=tool_use["id"],
                 name=str(tool_use.get("name")),
@@ -520,16 +603,20 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                 input=tool_input,
                 recorded_duration_s=duration,
                 result_segment=result_segment,
-                spawns_agent=subagents[tool_use["id"]][1] if is_spawn else None,
-                background=bool(tool_input.get("run_in_background")),
+                spawns_agent=spawned.get(tool_use["id"]),
+                background=tool_use["id"] in background_spawns,
             ))
 
 
 def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple],
                starts: list[float | None], ends: list[float | None],
-               joins: dict[str, tuple[str, float | None]], spawn_call_id: str | None,
-               spawn_end: float | None) -> tuple[Gap, ...]:
-    """What call k waits for, and for how long."""
+               joins: dict[str, tuple[str, float | None]], notified: list[tuple[str, float | None]],
+               spawn_call_id: str | None, spawn_end: float | None) -> tuple[Gap, ...]:
+    """What call k waits for, and for how long.
+
+    notified: (last call id, end ts) of background subagents whose completion
+    notification is among call k's new content.
+    """
     if k == 0:
         if spawn_call_id is None:
             return ()
@@ -539,9 +626,10 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
     prev = ids[k - 1]
     has_user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _, _ in content)
     results = [(ts, tool_use_id) for kind, _, ts, tool_use_id in content if kind is SegmentKind.TOOL_RESULT]
-    joined = [tool_use_id for _, tool_use_id in results if tool_use_id in joins]
-    other_result_times = [ts for ts, tool_use_id in results if tool_use_id not in joins and ts is not None]
-    has_other_results = len(joined) < len(results)
+    joined = [joins[tool_use_id] for _, tool_use_id in results if tool_use_id in joins] + notified
+    other_results = [(ts, tool_use_id) for ts, tool_use_id in results if tool_use_id not in joins]
+    other_result_times = [ts for ts, _ in other_results if ts is not None]
+    has_other_results = bool(other_results)
 
     if has_user_prompt:
         gaps = [_gap(report, prev, GapKind.HUMAN, starts[k], ends[k - 1])]
@@ -554,8 +642,7 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
     else:
         gaps = [_gap(report, prev, GapKind.OTHER, starts[k], ends[k - 1])]
 
-    for tool_use_id in joined:
-        last_id, last_end = joins[tool_use_id]
+    for last_id, last_end in joined:
         gaps.append(_gap(report, last_id, GapKind.JOIN, starts[k], last_end))
 
     return tuple(gaps)
