@@ -51,6 +51,13 @@ Subagents
   A spawn is background when its input sets run_in_background or its tool result says
   async_launched. Background subagents leave no inline record, so they need a dedicated log.
 
+  When a subagent has a dedicated log AND inline records in its parent, the two are compared
+  (this doesn't reject the session; ingest uses the dedicated log). If they disagree, a WARNING
+  is printed with the diff size: calls present in only one source, plus the total prompt-token
+  difference on calls in both (the parent's final usage stands in for the inline records'
+  missing final call). per_session.csv records source_disagreements, source_diff_calls and
+  source_diff_tokens.
+
   per_session.csv has agent_mode (single / inline / dedicated / mixed) and one count column
   per problem: missing_background, missing_foreground, missing_in_flight, inline_incomplete,
   inline_rewrites (an inline record whose prompt shrinks), dedicated_invalid, orphan_task_rows, nested_inline_spawns (spawns made inside an inline
@@ -145,6 +152,7 @@ class TranscriptStats:
     repeated_lines: int = 0           # lines whose uuid already appeared in this file
     context_rewrites: int = 0         # calls whose prompt shrank with no compaction before them
     calls_without_stop: int = 0       # calls with no stop_reason on any of their lines
+    call_prompts: dict[str, int | None] = field(default_factory=dict)  # call key -> prompt tokens, in order
     api_calls: int = 0
     synthetic_calls: int = 0          # Claude Code's local error messages (model "<synthetic>")
     calls_missing_usage: int = 0
@@ -251,6 +259,7 @@ def parse_transcript(path: Path) -> TranscriptStats:
                             st.spawn_results[b["tool_use_id"]] = spawn_result(b, obj.get("toolUseResult"))
 
     st.api_calls = len(calls)
+    st.call_prompts = {k: prompt_tokens(u) for k, u in calls.items()}
     st.calls_without_stop = sum(1 for done in stopped.values() if not done)
     prompts = [(prompt_tokens(u), compacted_before.get(k, False)) for k, u in calls.items()]
     st.context_rewrites = count_shrinks(prompts)
@@ -307,7 +316,39 @@ def spawn_result(block: dict, tool_use_result: object) -> dict:
         "errored": bool(block.get("is_error")),
         "async": info.get("status") == "async_launched" or bool(info.get("isAsync")),
         "final_usage_ok": has_fields(info.get("usage"), USAGE_FIELDS),
+        "final_prompt": prompt_tokens(info.get("usage")),
     }
+
+
+def source_diff(dedicated: dict[str, int | None], inline: dict[str, int | None],
+                final_prompt: int | None) -> tuple[int, int]:
+    """(calls in only one source, prompt-token difference on calls in both).
+
+    dedicated, inline: call key -> prompt tokens, in call order. The inline records
+    lack the subagent's final call; the parent's final usage stands in for the
+    dedicated log's last call.
+    """
+    inline = dict(inline)
+    last = next(reversed(dedicated), None)
+    if final_prompt is not None and last is not None and last not in inline:
+        inline[last] = final_prompt
+
+    only_one = len(dedicated.keys() ^ inline.keys())
+    shared = dedicated.keys() & inline.keys()
+    prompt_diff = sum(abs((dedicated[k] or 0) - (inline[k] or 0)) for k in shared)
+    return only_one, prompt_diff
+
+
+def warning_banner(w: dict) -> str:
+    rule = "=" * 78
+    return "\n".join([
+        rule,
+        f"WARNING: session {w['session_id']}: the dedicated log and the inline record disagree",
+        f"         for the subagent spawned by {w['tool_use_id']}. Ingest uses the dedicated log.",
+        f"         calls in only one source: {w['only_one']}",
+        f"         prompt-token difference on calls in both: {w['prompt_diff']}",
+        rule,
+    ])
 
 
 def record_inline(st: TranscriptStats, obj: dict) -> None:
@@ -381,6 +422,7 @@ def evaluate(job: Job) -> dict:
     sources: Counter = Counter()         # dedicated / inline / failed_launch
     problems: Counter = Counter()        # REASON_COLUMNS
     n_worktree, n_background, sub_requests = 0, 0, 0
+    disagreements = []                   # dedicated logs whose inline copy differs
     while pending:
         spawn, parent = pending.pop()
         tid = spawn["tool_use_id"]
@@ -401,6 +443,13 @@ def evaluate(job: Job) -> dict:
             sub_requests += sub.api_calls
             if not all(transcript_ok(sub, job.max_unmatched).values()):
                 problems["dedicated_invalid"] += 1
+
+            if tid in parent.inline:
+                only_one, prompt_diff = source_diff(sub.call_prompts, parent.inline[tid]["calls"],
+                                                    result.get("final_prompt"))
+                if only_one or prompt_diff:
+                    disagreements.append({"session_id": job.session_id, "tool_use_id": tid,
+                                          "only_one": only_one, "prompt_diff": prompt_diff})
 
             pending.extend((nested, sub) for nested in sub.spawns)
         elif not background and tid in parent.inline:
@@ -454,6 +503,10 @@ def evaluate(job: Job) -> dict:
         "subagent_requests": sub_requests,
     })
     row.update({k: problems[k] for k in REASON_COLUMNS})
+    row["source_disagreements"] = len(disagreements)
+    row["source_diff_calls"] = sum(d["only_one"] for d in disagreements)
+    row["source_diff_tokens"] = sum(d["prompt_diff"] for d in disagreements)
+    row["_warnings"] = disagreements
     return row
 
 
@@ -585,9 +638,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         rows = [evaluate(j) for j in todo]
 
+    warnings = [w for r in rows for w in r.pop("_warnings", [])]
     df = meta.merge(pd.DataFrame(rows or [{"session_id": None}]), on="session_id", how="left")
     for c in checks + REASON_COLUMNS + ["agent_mode", "n_dedicated_subagents", "n_inline_subagents",
                                         "n_failed_launches", "bad_lines", "n_subagents",
+                       "source_disagreements", "source_diff_calls", "source_diff_tokens",
                        "n_worktree_subagents", "n_background_subagents", "n_compactions", "n_requests",
                        "subagent_requests", "duration_s"]:
         if c not in df.columns:
@@ -596,6 +651,10 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     df.to_csv(args.out / "per_session.csv", index=False)
     summary = summarize(df, checks)
+    summary["source_disagreements"] = {
+        "subagents": len(warnings),
+        "sessions": len({w["session_id"] for w in warnings}),
+    }
     usable_ids = df.loc[passes(df, checks), "session_id"]
     (args.out / "usable_sessions.txt").write_text("\n".join(map(str, usable_ids)) + ("\n" if len(usable_ids) else ""))
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -619,6 +678,11 @@ def main(argv: list[str] | None = None) -> int:
     for reason, n in multi["rejected_sessions_with"].items():
         print(f"    {reason:<24}{n:>8}")
 
+    for w in warnings:
+        print("\n" + warning_banner(w))
+
+    print(f"\ndedicated log vs inline record disagreements: {len(warnings)} subagents in "
+          f"{summary['source_disagreements']['sessions']} sessions")
     print(f"\nwrote {args.out}/per_session.csv, usable_sessions.txt, summary.json")
     return 0
 

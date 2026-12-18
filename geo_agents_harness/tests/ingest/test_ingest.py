@@ -543,26 +543,16 @@ def _dedicated_and_inline(tmp_path, inline_second_call_usage):
     return build_session("s", main, {"sp1": (sub, "agent-abc")})
 
 
-def test_matching_inline_copy_is_silent(tmp_path, capsys):
-    s, report = _dedicated_and_inline(tmp_path, usage(0, 1590, 2050, 1))
+def test_dedicated_log_is_used_over_inline_copy(tmp_path, capsys):
+    # The inline copy is 50 tokens off on the second call; ingest uses the dedicated
+    # log and leaves the comparison to the filter script.
+    s, report = _dedicated_and_inline(tmp_path, usage(0, 1590, 2000, 1))
     assert_exact(s)
     assert report.dedicated_subagents == 1
-    assert report.source_disagreements == 0
-    assert "WARNING" not in capsys.readouterr().err
+    assert report.inline_subagents == 0
     assert len(s.llm_calls_of("agent-abc")) == 3
-
-
-def test_disagreeing_inline_copy_warns_and_uses_dedicated(tmp_path, capsys):
-    s, report = _dedicated_and_inline(tmp_path, usage(0, 1590, 2000, 1))     # 50 tokens off
-    err = capsys.readouterr().err
-    assert report.source_disagreements == 1
-    assert "WARNING: session s: the dedicated log and the inline record disagree" in err
-    assert "calls in only one source: 0" in err
-    assert "prompt-token difference on calls in both: 50" in err
     assert s.llm_calls["agent-abc/1"].recorded.prompt_tokens == 3640          # the dedicated value
-
-
-# --------------------------------------------------------------------------- subagent output estimates
+    assert "WARNING" not in capsys.readouterr().err
 
 def test_inline_outputs_estimated_from_next_call_growth(tmp_path):
     main = write(tmp_path / "main.jsonl", [

@@ -80,16 +80,14 @@ output_tokens is final: the median of (growth - output - counted content) per
 new piece. Estimates are never below the recorded (partial) count. The final
 call's output comes from the parent's tool result when its prompt matches.
 
-When a subagent has both, the dedicated transcript is used. If the inline copy
-disagrees with it, a WARNING is printed with the diff size: calls present in
-only one source, plus the total prompt-token difference on calls in both.
+When a subagent has both, the dedicated transcript is used. Whether the two
+agree is checked by scripts/filter_swechat.py, not here.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -137,7 +135,6 @@ class IngestReport:
     background_subagents: int = 0
     dedicated_subagents: int = 0
     inline_subagents: int = 0
-    source_disagreements: int = 0           # subagents whose dedicated and inline copies differ
     estimated_outputs: int = 0              # subagent calls whose output_tokens is an estimate
     wrapper_overhead_tokens: float = 0.0    # fitted per new piece, used for estimate (a)
     calibration_steps: int = 0              # main-agent steps the overhead was fitted on
@@ -457,52 +454,6 @@ def _inline_subagent(parent_lines: list[dict], tool_use_id: str, outcome: dict) 
     return lines
 
 
-def _prompt_sizes(lines: list[dict]) -> dict[str, int]:
-    """Prompt tokens per call (keyed by message id), from whatever usage fields are present."""
-    sizes = {}
-    for _, out in split_calls(lines, Counter()):
-        usage = {}
-        for line in out:
-            if _message(line).get("usage"):
-                usage = _message(line)["usage"]
-
-        sizes[_call_key(out[0])] = sum(usage.get(f) or 0 for f in USAGE_FIELDS[:3])
-
-    return sizes
-
-
-def _source_diff(dedicated: list[dict], inline: list[dict], final_usage: object) -> tuple[int, int]:
-    """(calls in only one source, prompt-token difference on calls in both).
-
-    The inline records lack the final call; when the parent's tool result has its
-    usage, it stands in for the dedicated transcript's last call.
-    """
-    dedicated_sizes = _prompt_sizes(dedicated)
-    inline_sizes = _prompt_sizes(inline)
-    last_id = next(reversed(dedicated_sizes), None)
-    if isinstance(final_usage, dict) and last_id is not None and last_id not in inline_sizes:
-        inline_sizes[last_id] = sum(final_usage.get(f) or 0 for f in USAGE_FIELDS[:3])
-
-    only_one = len(dedicated_sizes.keys() ^ inline_sizes.keys())
-    shared = dedicated_sizes.keys() & inline_sizes.keys()
-    prompt_diff = sum(abs(dedicated_sizes[k] - inline_sizes[k]) for k in shared)
-    return only_one, prompt_diff
-
-
-def _warn_disagreement(session_id: str, sub_id: str, tool_use_id: str, only_one: int, prompt_diff: int) -> None:
-    rule = "=" * 78
-    message = [
-        "",
-        rule,
-        f"WARNING: session {session_id}: the dedicated log and the inline record disagree",
-        f"         for subagent {sub_id} (spawn {tool_use_id}). Using the dedicated log.",
-        f"         calls in only one source: {only_one}",
-        f"         prompt-token difference on calls in both: {prompt_diff}",
-        rule,
-    ]
-    print("\n".join(message), file=sys.stderr)
-
-
 def _text_of(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -775,12 +726,6 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
             sub_lines, sub_id, dedicated = _subagent_lines(lines, tool_use, outcome, subagents)
             if dedicated:
                 report.dedicated_subagents += 1
-                inline_copy = _inline_records(lines, tid)
-                if inline_copy:
-                    only_one, prompt_diff = _source_diff(sub_lines, inline_copy, outcome.get("usage"))
-                    if only_one or prompt_diff:
-                        report.source_disagreements += 1
-                        _warn_disagreement(session.id, sub_id, tid, only_one, prompt_diff)
             else:
                 report.inline_subagents += 1
 

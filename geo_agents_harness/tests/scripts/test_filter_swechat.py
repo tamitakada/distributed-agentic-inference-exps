@@ -215,6 +215,20 @@ def snapshot(tmp_path):
         [inline(3, "in4", "w1"), inline(4, "in4", "w2", usage=small)],
     ))
 
+    # A dedicated log whose parent also holds inline records: compared, never rejected.
+    add("ok_sources_agree", spawn_session(
+        [("ag1", explore)],
+        [spawn_result_line(9, "ag1")],
+        [inline(3, "ag1", "k1")],
+    ))
+    add_task("ok_sources_agree", "ag1", simple_transcript("k"))
+    add("ok_sources_disagree", spawn_session(
+        [("dg1", explore)],
+        [spawn_result_line(9, "dg1")],
+        [inline(3, "dg1", "j1", usage={**USAGE, "cache_read_input_tokens": 10})],
+    ))
+    add_task("ok_sources_disagree", "dg1", simple_transcript("j"))
+
     # A main-agent call without a stop_reason has a non-final output count: invalid.
     unfinished = simple_transcript()
     del unfinished[-1]["message"]["stop_reason"]
@@ -254,10 +268,11 @@ def run(snapshot, tmp_path, *extra):
 def test_usable_set(snapshot, tmp_path):
     df, summary, usable = run(snapshot, tmp_path)
     assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_inline",
-                      "ok_failed_launch", "ok_background_dedicated", "ok_mixed", "ok_shrink_after_compaction"}
-    assert summary["usable_sessions"] == 9
-    assert summary["total_sessions"] == 32
-    assert summary["claude_code_sessions"] == 31
+                      "ok_failed_launch", "ok_background_dedicated", "ok_mixed", "ok_shrink_after_compaction",
+                      "ok_sources_agree", "ok_sources_disagree"}
+    assert summary["usable_sessions"] == 11
+    assert summary["total_sessions"] == 34
+    assert summary["claude_code_sessions"] == 33
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -289,7 +304,7 @@ def test_isolation_and_usable_stats(snapshot, tmp_path):
     assert row.loc["ok_sub_worktree", "n_worktree_subagents"] == 1
     assert row.loc["ok_sub_shared", "n_worktree_subagents"] == 0
     stats = summary["usable_stats"]
-    assert stats["with_subagents"] == 5 and stats["with_worktree_subagents"] == 1
+    assert stats["with_subagents"] == 7 and stats["with_worktree_subagents"] == 1
 
 
 def test_funnel_is_monotone_and_ends_at_usable(snapshot, tmp_path):
@@ -367,7 +382,7 @@ def test_subagent_problems(snapshot, tmp_path):
 def test_multi_agent_summary(snapshot, tmp_path):
     _, summary, _ = run(snapshot, tmp_path)
     multi = summary["multi_agent"]
-    assert multi["usable_by_mode"] == {"single": 4, "inline": 1, "dedicated": 3, "mixed": 1}
+    assert multi["usable_by_mode"] == {"single": 4, "inline": 1, "dedicated": 5, "mixed": 1}
     assert multi["rejected_only_for_subagents"] == 10
     assert multi["rejected_sessions_with"]["missing_background"] == 1
     assert multi["rejected_sessions_with"]["inline_incomplete"] == 2
@@ -398,3 +413,20 @@ def test_main_call_without_stop_reason_rejects_session(snapshot, tmp_path):
     assert row.loc["bad_unfinished_output", "outputs_final"] in (False, 0)
     assert row.loc["bad_unfinished_output", "calls_without_stop"] == 1
     assert row.loc["ok_plain", "outputs_final"] in (True, 1)
+
+
+def test_dedicated_vs_inline_disagreement_warns_without_rejecting(snapshot, tmp_path, capsys):
+    df, summary, usable = run(snapshot, tmp_path)
+    err_and_out = "".join(capsys.readouterr())
+    row = df.set_index("session_id")
+
+    assert row.loc["ok_sources_agree", "source_disagreements"] == 0
+    assert row.loc["ok_sources_disagree", "source_disagreements"] == 1
+    assert row.loc["ok_sources_disagree", "source_diff_calls"] == 0
+    assert row.loc["ok_sources_disagree", "source_diff_tokens"] == 90         # prompt 115 vs 25 on call j1
+    assert {"ok_sources_agree", "ok_sources_disagree"} <= usable
+    assert summary["source_disagreements"] == {"subagents": 1, "sessions": 1}
+
+    assert "WARNING: session ok_sources_disagree: the dedicated log and the inline record disagree" in err_and_out
+    assert "prompt-token difference on calls in both: 90" in err_and_out
+    assert "WARNING: session ok_sources_agree" not in err_and_out
