@@ -21,9 +21,7 @@ A session is usable when ALL of these hold:
                           (needed to materialize repo@commit sandboxes)
 
   raw transcript (main + every subagent transcript)
-    parses                at most one undecodable line
-    no_bad_lines          (only with --reject-bad-lines) no undecodable line in the main
-                          transcript or any subagent transcript
+    parses                no undecodable line in the main transcript
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
     timestamps_complete   every user/assistant line has a parseable timestamp
     min_requests          >= --min-requests API calls in the main transcript
@@ -33,10 +31,7 @@ A session is usable when ALL of these hold:
                           for the session matches a spawn. This is what makes isolation known:
                           a linked spawn's input says worktree or not; an unlinked one is unknown.
     subagents_valid       every subagent transcript passes parses/usage/timestamps/tools_paired
-
-Every run also reports, among sessions that pass the default checks, how many have
-undecodable lines and how many would remain with --reject-bad-lines, split into
-"only the final line of a file is bad" and "a bad line mid-file".
+                          (so a bad line in a subagent transcript also rejects the session)
 
 Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
 The parser keys on fields that have been stable (type, timestamp, message.id/usage/content,
@@ -67,16 +62,6 @@ FUNNEL_ORDER = [
     "claude_code", "transcript_present", "parses", "usage_complete", "timestamps_complete",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
 ]
-
-
-def active_checks(reject_bad_lines: bool) -> list[str]:
-    """Checks a session must pass to be usable, in funnel order."""
-    if not reject_bad_lines:
-        return list(FUNNEL_ORDER)
-
-    checks = list(FUNNEL_ORDER)
-    checks.insert(checks.index("parses") + 1, "no_bad_lines")
-    return checks
 
 
 # --------------------------------------------------------------------------- tables
@@ -127,7 +112,6 @@ def truthy(x: object) -> bool:
 class TranscriptStats:
     lines: int = 0
     bad_json: int = 0
-    last_line_bad: bool = False       # the file's final non-empty line didn't decode
     api_calls: int = 0
     synthetic_calls: int = 0          # Claude Code's local error messages (model "<synthetic>")
     calls_missing_usage: int = 0
@@ -168,10 +152,8 @@ def parse_transcript(path: Path) -> TranscriptStats:
 
             if not isinstance(obj, dict):
                 st.bad_json += 1
-                st.last_line_bad = True
                 continue
 
-            st.last_line_bad = False
             typ = obj.get("type")
             if obj.get("isSidechain"):
                 st.sidechain_lines += 1
@@ -227,7 +209,7 @@ def parse_transcript(path: Path) -> TranscriptStats:
 
 def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
     return {
-        "parses": st.bad_json <= 1 and st.lines > 0,
+        "parses": st.bad_json == 0 and st.lines > 0,
         "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
         "timestamps_complete": st.lines_missing_ts == 0,
         "tools_paired": st.unmatched_tool_uses <= max_unmatched,
@@ -243,11 +225,6 @@ class Job:
     tasks: list[dict]          # {"tool_use_id", "path", "in_flight"}
     min_requests: int
     max_unmatched: int
-
-
-def tail_only(st: TranscriptStats) -> bool:
-    """True when the transcript's only bad line is its final line."""
-    return st.bad_json == 1 and st.last_line_bad
 
 
 def evaluate(job: Job) -> dict:
@@ -303,10 +280,7 @@ def evaluate(job: Job) -> dict:
         linked = False
         reasons.append(f"{len(orphans)} subagent_tasks rows match no spawn")
 
-    bad_lines = sum(t.bad_json for t in transcripts)
-    row["bad_lines"] = bad_lines
-    row["bad_lines_tail_only"] = bad_lines > 0 and all(tail_only(t) for t in transcripts if t.bad_json)
-    row["no_bad_lines"] = bad_lines == 0
+    row["bad_lines"] = sum(t.bad_json for t in transcripts)
 
     row.update({
         "subagents_linked": linked, "subagents_valid": valid,
@@ -368,20 +342,6 @@ def passes(df: pd.DataFrame, checks: list[str]) -> pd.Series:
     return df[checks].fillna(False).astype(bool).all(axis=1)
 
 
-def bad_line_summary(df: pd.DataFrame) -> dict:
-    """Bad-line counts among sessions that pass the default checks."""
-    default_usable = passes(df, FUNNEL_ORDER)
-    bad = default_usable & (df["bad_lines"].fillna(0) > 0)
-    tail = bad & df["bad_lines_tail_only"].fillna(False).astype(bool)
-    return {
-        "usable_by_default": int(default_usable.sum()),
-        "with_bad_lines": int(bad.sum()),
-        "bad_final_line_only": int(tail.sum()),
-        "bad_line_mid_file": int((bad & ~tail).sum()),
-        "usable_if_reject_bad_lines": int((default_usable & ~bad).sum()),
-    }
-
-
 def summarize(df: pd.DataFrame, checks: list[str]) -> dict:
     usable = passes(df, checks)
     funnel, mask = [], pd.Series(True, index=df.index)
@@ -404,7 +364,6 @@ def summarize(df: pd.DataFrame, checks: list[str]) -> dict:
         "usable_sessions": int(usable.sum()),
         "funnel": funnel,
         "independent_failures_among_claude_code": independent,
-        "bad_lines": bad_line_summary(df),
         "usable_stats": {
             "with_subagents": int((u["n_subagents"] > 0).sum()) if len(u) else 0,
             "with_worktree_subagents": int((u["n_worktree_subagents"] > 0).sum()) if len(u) else 0,
@@ -428,10 +387,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-requests", type=int, default=2)
     ap.add_argument("--max-unmatched-tools", type=int, default=0,
                     help="allowed tool_use blocks with no tool_result (e.g. 1 for an interrupted last call)")
-    ap.add_argument("--reject-bad-lines", action="store_true",
-                    help="drop sessions with any undecodable line in any of their transcripts")
     args = ap.parse_args(argv)
-    checks = active_checks(args.reject_bad_lines)
+    checks = list(FUNNEL_ORDER)
 
     meta, jobs = build_jobs(args.data_dir, args)
     todo = [j for j in jobs if j.transcript is not None]
@@ -445,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         rows = [evaluate(j) for j in todo]
 
     df = meta.merge(pd.DataFrame(rows or [{"session_id": None}]), on="session_id", how="left")
-    for c in checks + ["no_bad_lines", "bad_lines", "bad_lines_tail_only", "n_subagents",
+    for c in checks + ["bad_lines", "n_subagents",
                        "n_worktree_subagents", "n_background_subagents", "n_compactions", "n_requests",
                        "subagent_requests", "duration_s"]:
         if c not in df.columns:
@@ -467,15 +424,6 @@ def main(argv: list[str] | None = None) -> int:
     for c, n in summary["independent_failures_among_claude_code"].items():
         if n:
             print(f"  {c:<22}{n:>8}")
-    bad = summary["bad_lines"]
-    print(f"\nbad lines (among {bad['usable_by_default']} sessions usable by default):")
-    print(f"  with any bad line        {bad['with_bad_lines']:>8}")
-    print(f"    final line only        {bad['bad_final_line_only']:>8}")
-    print(f"    mid-file               {bad['bad_line_mid_file']:>8}")
-    print(f"  left if rejected         {bad['usable_if_reject_bad_lines']:>8}")
-    if args.reject_bad_lines:
-        print("  (--reject-bad-lines is on: usable_sessions.txt excludes them)")
-
     print(f"\nwrote {args.out}/per_session.csv, usable_sessions.txt, summary.json")
     return 0
 

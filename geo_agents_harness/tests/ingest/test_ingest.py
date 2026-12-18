@@ -191,6 +191,23 @@ def test_shrinking_context_without_marker_is_a_rewrite(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("position", ["end", "middle"])
+def test_bad_line_rejects_transcript(tmp_path, position):
+    path = write(tmp_path / "t.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [text("ok")], usage(100, 0, 12000, 150)),
+    ])
+    lines = path.read_text().splitlines()
+    if position == "end":
+        lines.append('{"type": "assistant", "timest')
+    else:
+        lines.insert(1, "not json")
+
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(IngestError, match="not a JSON object"):
+        build_session("s", path, config=CFG)
+
+
 def test_missing_usage_raises(tmp_path):
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x"),

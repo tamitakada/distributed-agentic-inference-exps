@@ -100,13 +100,16 @@ class IngestReport:
 def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False) -> list[dict]:
     """All usable JSON lines of a transcript, in order.
 
+    Any line that isn't a JSON object rejects the transcript: a lost line could
+    be a prompt, a tool result or part of a call, which would skew the session.
+
     In a main transcript, ``isSidechain`` lines belong to a subagent written
     inline (an older format) and are skipped. In a subagent transcript every
     line is a sidechain line, so they are kept.
     """
     lines = []
     with open(path, encoding="utf-8", errors="replace") as f:
-        for raw in f:
+        for number, raw in enumerate(f, start=1):
             raw = raw.strip()
             if not raw:
                 continue
@@ -114,12 +117,12 @@ def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False)
             try:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
-                skipped["bad_json"] += 1
-                continue
+                obj = None
 
             if not isinstance(obj, dict):
-                skipped["bad_json"] += 1
-            elif obj.get("isSidechain") and not is_subagent:
+                raise IngestError(f"{Path(path).name}: line {number} is not a JSON object")
+
+            if obj.get("isSidechain") and not is_subagent:
                 skipped["sidechain"] += 1
             elif obj.get("type") == "assistant" and _message(obj).get("model") == "<synthetic>":
                 skipped["synthetic"] += 1

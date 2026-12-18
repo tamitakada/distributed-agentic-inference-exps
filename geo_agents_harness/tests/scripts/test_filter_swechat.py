@@ -107,7 +107,7 @@ def snapshot(tmp_path):
     synth = simple_transcript() + [assistant(6, "err", [], usage={}, model="<synthetic>")]
     add("ok_with_synthetic", synth)
 
-    # Undecodable lines: usable by default (at most one bad line), dropped by --reject-bad-lines.
+    # Any undecodable line rejects the session, at the end of the file or mid-file.
     add("ok_bad_tail", simple_transcript())
     with open(root / "transcripts" / "ok_bad_tail.jsonl", "a") as f:
         f.write('{"type": "assistant", "timest')
@@ -140,9 +140,8 @@ def run(snapshot, tmp_path, *extra):
 
 def test_usable_set(snapshot, tmp_path):
     df, summary, usable = run(snapshot, tmp_path)
-    assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_bad_tail",
-                      "ok_bad_mid"}
-    assert summary["usable_sessions"] == 6
+    assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic"}
+    assert summary["usable_sessions"] == 4
     assert summary["total_sessions"] == 19
     assert summary["claude_code_sessions"] == 18
 
@@ -197,24 +196,13 @@ def test_limit_and_parallel(snapshot, tmp_path):
     assert json.loads((out / "summary.json").read_text())["total_sessions"] == 3
 
 
-def test_bad_lines_reported_and_rejected_with_flag(snapshot, tmp_path):
-    df, summary, usable = run(snapshot, tmp_path)
+def test_any_bad_line_rejects_the_session(snapshot, tmp_path):
+    df, _, usable = run(snapshot, tmp_path)
     row = df.set_index("session_id")
-    assert row.loc["ok_bad_tail", "bad_lines"] == 1
-    assert row.loc["ok_bad_tail", "bad_lines_tail_only"] in (True, 1)
-    assert row.loc["ok_bad_mid", "bad_lines_tail_only"] in (False, 0)
-    assert summary["bad_lines"] == {
-        "usable_by_default": 6,
-        "with_bad_lines": 2,
-        "bad_final_line_only": 1,
-        "bad_line_mid_file": 1,
-        "usable_if_reject_bad_lines": 4,
-    }
-
-    _, strict_summary, strict_usable = run(snapshot, tmp_path, "--reject-bad-lines")
-    assert strict_usable == usable - {"ok_bad_tail", "ok_bad_mid"}
-    assert strict_summary["usable_sessions"] == 4
-    assert [f["check"] for f in strict_summary["funnel"]][2:4] == ["parses", "no_bad_lines"]
+    for sid in ("ok_bad_tail", "ok_bad_mid"):
+        assert sid not in usable
+        assert row.loc[sid, "parses"] in (False, 0)
+        assert row.loc[sid, "bad_lines"] == 1
 
 
 def test_bad_line_in_subagent_transcript_counts(snapshot, tmp_path):
@@ -222,7 +210,8 @@ def test_bad_line_in_subagent_transcript_counts(snapshot, tmp_path):
     with open(sub, "a") as f:
         f.write("{truncated")
 
-    df, _, _ = run(snapshot, tmp_path)
+    df, _, usable = run(snapshot, tmp_path)
     row = df.set_index("session_id")
     assert row.loc["ok_sub_shared", "bad_lines"] == 1
-    assert row.loc["ok_sub_shared", "no_bad_lines"] in (False, 0)
+    assert row.loc["ok_sub_shared", "subagents_valid"] in (False, 0)
+    assert "ok_sub_shared" not in usable
