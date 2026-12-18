@@ -46,6 +46,26 @@ def spawn_result(t, tid, content_text, *, status="completed", agent_id=None, fin
             "toolUseResult": info}
 
 
+def agent_progress(parent_tid, inner_line):
+    """Wrap a subagent line the way older Claude Code forwards it into the parent transcript."""
+    return {
+        "type": "progress",
+        "timestamp": inner_line["timestamp"],
+        "parentToolUseID": parent_tid,
+        "toolUseID": f"agent_msg_{parent_tid}",
+        "data": {
+            "type": "agent_progress",
+            "agentId": f"agent-{parent_tid}",
+            "message": {
+                "type": inner_line["type"],
+                "timestamp": inner_line["timestamp"],
+                "message": inner_line["message"],
+                "uuid": f"u-{inner_line['timestamp']}",
+            },
+        },
+    }
+
+
 def task_notification(t, agent_id):
     """How a background subagent's completion reaches its parent."""
     return user_text(t, f"<task-notification>\n<task-id>{agent_id}</task-id>\n<status>completed</status>\n"

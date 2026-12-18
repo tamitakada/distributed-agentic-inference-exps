@@ -43,6 +43,14 @@ A spawn is an Agent/Task tool_use. Its tool_result decides how it is modeled:
   waits on the subagent's last call at the call that receives the matching
   ``<task-notification>`` message, if any.
 
+A subagent's lines come from its dedicated transcript when there is one.
+Otherwise they come from the parent transcript: older Claude Code versions
+forward each subagent message as a ``progress`` line with
+``data.type == "agent_progress"`` and ``parentToolUseID`` set to the spawn.
+Those records stop before the subagent's final call, so a final call is added
+from the parent's tool_result (``toolUseResult.usage``, with the result text as
+its output and the result's timestamp as its end).
+
 Character counts only split known totals; they never set a total.
 """
 
@@ -105,6 +113,8 @@ class IngestReport:
     unanswered_tool_uses: int = 0
     failed_launches: int = 0                # spawns whose tool_result is an error: never ran
     background_subagents: int = 0
+    dedicated_subagents: int = 0
+    inline_subagents: int = 0
     cache_read_above_structure: int = 0
     skipped_lines: Counter = field(default_factory=Counter)
 
@@ -307,9 +317,67 @@ def _spawn_outcomes(lines: list[dict]) -> dict[str, dict]:
                     "errored": bool(block.get("is_error")),
                     "async": info.get("status") == "async_launched" or bool(info.get("isAsync")),
                     "agent_id": info.get("agentId"),
+                    "usage": info.get("usage"),
+                    "content": block.get("content"),
+                    "timestamp": line.get("timestamp"),
                 }
 
     return outcomes
+
+
+def _inline_subagent(parent_lines: list[dict], tool_use_id: str, outcome: dict) -> list[dict] | None:
+    """A subagent's lines rebuilt from agent_progress records in its parent's transcript.
+
+    Returns None when the parent has no record of this spawn. The final call,
+    which the records don't include, is added from the spawn's tool_result.
+    """
+    lines = []
+    model = None
+    for line in parent_lines:
+        data = line.get("data") or {}
+        if line.get("type") != "progress" or data.get("type") != "agent_progress":
+            continue
+
+        if line.get("parentToolUseID") != tool_use_id:
+            continue
+
+        inner = data.get("message") or {}
+        lines.append({
+            "type": inner.get("type"),
+            "timestamp": inner.get("timestamp") or line.get("timestamp"),
+            "message": inner.get("message") or {},
+            "requestId": inner.get("requestId"),
+            "uuid": inner.get("uuid"),
+        })
+        model = model or (inner.get("message") or {}).get("model")
+
+    if not lines:
+        return None
+
+    if not isinstance(outcome.get("usage"), dict):
+        raise IngestError(f"inline subagent {tool_use_id!r}: the parent's tool result has no final usage")
+
+    lines.append({
+        "type": "assistant",
+        "timestamp": outcome.get("timestamp"),
+        "message": {
+            "id": f"{tool_use_id}/final",
+            "model": model,
+            "content": [{"type": "text", "text": _text_of(outcome.get("content"))}],
+            "usage": outcome["usage"],
+        },
+    })
+    return lines
+
+
+def _text_of(content: object) -> str:
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        return "".join(b.get("text") or "" for b in content if isinstance(b, dict))
+
+    return ""
 
 
 def _notified_agents(input_lines: list[dict]) -> list[str]:
@@ -501,10 +569,17 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                 report.failed_launches += 1
                 continue
 
-            if tid not in subagents:
-                raise IngestError(f"spawn {tid!r} has no subagent transcript")
+            if tid in subagents:
+                sub_lines, sub_id = subagents[tid]
+                report.dedicated_subagents += 1
+            else:
+                sub_lines = _inline_subagent(lines, tid, outcome)
+                if sub_lines is None:
+                    raise IngestError(f"spawn {tid!r} has no subagent transcript or inline record")
 
-            sub_lines, sub_id = subagents[tid]
+                sub_id = outcome.get("agent_id") or f"sub-{tid}"
+                report.inline_subagents += 1
+
             sub_input = tool_use.get("input") or {}
             _add_agent(session, report, cfg, sub_id, str(sub_input.get("subagent_type") or "general-purpose"),
                        sub_lines, subagents, parent_id=agent_id, spawn=tool_use, spawn_call_id=cid,
@@ -654,10 +729,13 @@ def build_session(session_id: str, main: str | Path,
                   config: IngestConfig | None = None) -> tuple[Session, IngestReport]:
     """Build a Session from a main transcript and its subagent transcripts.
 
-    subagents: spawn tool_use_id -> (transcript path, agent id or None). With no
-    agent id, the subagent is named ``sub-{tool_use_id}``.
+    subagents: spawn tool_use_id -> (transcript path, agent id or None), for
+    subagents with dedicated transcripts. With no agent id, the subagent is
+    named ``sub-{tool_use_id}``. Other spawns are rebuilt from inline records in
+    the parent transcript.
 
-    Raises IngestError when a call lacks usage or a spawn has no transcript.
+    Raises IngestError when a call lacks usage or a spawn that ran has neither a
+    dedicated transcript nor an inline record.
     """
     cfg = config or IngestConfig()
     report = IngestReport()

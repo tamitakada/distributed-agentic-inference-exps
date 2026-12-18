@@ -4,7 +4,7 @@ from replay.ingest import IngestConfig, IngestError, allocate, build_session
 from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
 
 from .helpers import (
-    assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
+    agent_progress, assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
 )
 
 CFG = IngestConfig(chars_per_token=1.0)   # 1 char = 1 token, so sizes are easy to check by hand
@@ -394,3 +394,98 @@ def test_background_subagent_without_notification_has_no_join(tmp_path):
     s, _ = build_session("s", main, {"sp1": (sub, None)}, config=CFG)
     assert_exact(s)
     assert all(g.kind is not GapKind.JOIN for call in s.llm_calls.values() for g in call.gaps)
+
+
+# --------------------------------------------------------------------------- inline subagents
+
+def _inline_records(tid, start):
+    """Two inline subagent calls (a Grep, then a Read) as forwarded into the parent."""
+    return [
+        agent_progress(tid, user_text(start, "t" * 90)),
+        agent_progress(tid, assistant(start + 1, f"{tid}-x1", [tool_use(f"{tid}-g1", "Grep")],
+                                      usage(90, 0, 1500, 1))),
+        agent_progress(tid, tool_results(start + 1.5, (f"{tid}-g1", "r" * 2000))),
+        agent_progress(tid, assistant(start + 3, f"{tid}-x2", [tool_use(f"{tid}-r1", "Read")],
+                                      usage(0, 1590, 2050, 1))),
+        agent_progress(tid, tool_results(start + 3.5, (f"{tid}-r1", "f" * 300))),
+    ]
+
+
+def test_inline_subagent_from_progress_records(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *_inline_records("sp1", 3.5),
+        # The final call isn't forwarded; its usage is in the tool result.
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    s, report = build_session("s", main, config=CFG)
+    assert_exact(s)
+    assert report.inline_subagents == 1
+    assert report.dedicated_subagents == 0
+
+    sub = s.agents["agent-sp1"]
+    assert (sub.role, sub.parent_id, sub.spawned_by_tool_call) == ("Explore", "main", "sp1")
+    calls = s.llm_calls_of("agent-sp1")
+    assert [c.id for c in calls] == ["agent-sp1/0", "agent-sp1/1", "agent-sp1/2"]
+    assert calls[-1].recorded.output_tokens == 450                      # final call from the tool result
+    # starts at the last forwarded tool result (7.0 s), ends when the parent gets the result (9.0 s)
+    assert calls[-1].recorded_end - calls[-1].recorded_start == pytest.approx(2.0)
+
+    (spawn,) = calls[0].gaps
+    assert (spawn.on, spawn.kind, spawn.gap_s) == ("main/0", GapKind.SPAWN, pytest.approx(0.5))
+    join = next(g for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
+    assert (join.on, join.gap_s) == ("agent-sp1/2", 0.0)        # parent resumes as the result arrives
+    assert s.tool_calls["sp1-g1"].issued_by == "agent-sp1/0"
+
+
+def test_parallel_inline_subagents_are_separated(tmp_path):
+    records_1 = _inline_records("sp1", 3.5)
+    records_2 = _inline_records("sp2", 3.6)
+    interleaved = [line for pair in zip(records_1, records_2) for line in pair]
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore"),
+                            tool_use("sp2", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *interleaved,
+        spawn_result(9, "sp1", "a" * 100, final_usage=usage(0, 3640, 350, 450)),
+        spawn_result(9.5, "sp2", "b" * 100, final_usage=usage(0, 3640, 350, 400)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 260, 30)),
+    ])
+    s, report = build_session("s", main, config=CFG)
+    assert_exact(s)
+    assert report.inline_subagents == 2
+    for tid in ("sp1", "sp2"):
+        assert len(s.llm_calls_of(f"agent-{tid}")) == 3
+
+    joins = sorted(g.on for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
+    assert joins == ["agent-sp1/2", "agent-sp2/2"]
+    assert s.llm_calls["agent-sp2/0"].input_segments[0] == "hidden.Explore"     # shared with sp1
+
+
+def test_inline_subagent_without_final_usage_raises(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *_inline_records("sp1", 3.5),
+        spawn_result(9, "sp1", "a" * 500),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    with pytest.raises(IngestError, match="no final usage"):
+        build_session("s", main, config=CFG)
+
+
+def test_inline_subagent_without_cache_fields_raises(tmp_path):
+    # Claude Code 2.1.42 forwarded only input/output tokens: prompt sizes can't be recovered.
+    record = agent_progress("sp1", assistant(4.5, "x1", [text("ok")], {"input_tokens": 90, "output_tokens": 1}))
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        agent_progress("sp1", user_text(3.5, "t" * 90)),
+        record,
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 1590, 0, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    with pytest.raises(IngestError, match="usage is missing fields"):
+        build_session("s", main, config=CFG)
