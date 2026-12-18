@@ -598,3 +598,14 @@ def test_dedicated_final_call_uses_parent_usage(tmp_path):
     assert calls[-1].output_tokens == 450
     assert not calls[-1].output_estimated
     assert all(c.output_estimated for c in calls[:-1])
+
+
+def test_repeated_line_rejects_transcript(tmp_path):
+    first = user_text(0, "x" * 100, uuid="u1")
+    path = write(tmp_path / "t.jsonl", [
+        first,
+        assistant(3, "m1", [text("ok")], usage(100, 0, 12000, 150), uuid="u2"),
+        first,
+    ])
+    with pytest.raises(IngestError, match="repeats uuid u1"):
+        build_session("s", path, config=CFG)

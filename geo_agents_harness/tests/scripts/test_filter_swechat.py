@@ -188,6 +188,13 @@ def snapshot(tmp_path):
         [nested],
     ))
 
+    # A transcript that re-appends earlier history (same uuid twice) is invalid.
+    repeated = simple_transcript()
+    for i, line in enumerate(repeated):
+        line["uuid"] = f"u{i}"
+
+    add("bad_repeated_lines", repeated + [dict(repeated[1]), dict(repeated[2])])
+
     # Any undecodable line rejects the session, at the end of the file or mid-file.
     add("ok_bad_tail", simple_transcript())
     with open(root / "transcripts" / "ok_bad_tail.jsonl", "a") as f:
@@ -224,8 +231,8 @@ def test_usable_set(snapshot, tmp_path):
     assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_inline",
                       "ok_failed_launch", "ok_background_dedicated", "ok_mixed"}
     assert summary["usable_sessions"] == 8
-    assert summary["total_sessions"] == 27
-    assert summary["claude_code_sessions"] == 26
+    assert summary["total_sessions"] == 28
+    assert summary["claude_code_sessions"] == 27
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -339,3 +346,11 @@ def test_multi_agent_summary(snapshot, tmp_path):
     assert multi["rejected_only_for_subagents"] == 9
     assert multi["rejected_sessions_with"]["missing_background"] == 1
     assert multi["rejected_sessions_with"]["inline_incomplete"] == 2
+
+
+def test_repeated_lines_reject_the_session(snapshot, tmp_path):
+    df, _, usable = run(snapshot, tmp_path)
+    row = df.set_index("session_id")
+    assert "bad_repeated_lines" not in usable
+    assert row.loc["bad_repeated_lines", "unique_lines"] in (False, 0)
+    assert row.loc["ok_plain", "unique_lines"] in (True, 1)

@@ -152,12 +152,15 @@ def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False)
 
     Any line that isn't a JSON object rejects the transcript: a lost line could
     be a prompt, a tool result or part of a call, which would skew the session.
+    So does a line repeating an earlier line's uuid: some transcripts re-append
+    earlier history, and those sessions are invalid.
 
     In a main transcript, ``isSidechain`` lines belong to a subagent written
     inline (an older format) and are skipped. In a subagent transcript every
     line is a sidechain line, so they are kept.
     """
     lines = []
+    seen_uuids = set()
     with open(path, encoding="utf-8", errors="replace") as f:
         for number, raw in enumerate(f, start=1):
             raw = raw.strip()
@@ -171,6 +174,12 @@ def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False)
 
             if not isinstance(obj, dict):
                 raise IngestError(f"{Path(path).name}: line {number} is not a JSON object")
+
+            if obj.get("uuid") in seen_uuids:
+                raise IngestError(f"{Path(path).name}: line {number} repeats uuid {obj['uuid']}")
+
+            if obj.get("uuid"):
+                seen_uuids.add(obj["uuid"])
 
             if obj.get("isSidechain") and not is_subagent:
                 skipped["sidechain"] += 1

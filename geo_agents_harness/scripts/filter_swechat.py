@@ -22,6 +22,8 @@ A session is usable when ALL of these hold:
 
   raw transcript (main + every subagent transcript)
     parses                no undecodable line in the main transcript
+    unique_lines          no line repeats another line's uuid (some sessions re-append earlier
+                          history; those sessions are invalid)
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
     timestamps_complete   every user/assistant line has a parseable timestamp
     min_requests          >= --min-requests API calls in the main transcript
@@ -82,7 +84,7 @@ REASON_COLUMNS = [
 ]
 
 FUNNEL_ORDER = [
-    "claude_code", "transcript_present", "parses", "usage_complete", "timestamps_complete",
+    "claude_code", "transcript_present", "parses", "unique_lines", "usage_complete", "timestamps_complete",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
 ]
 
@@ -135,6 +137,7 @@ def truthy(x: object) -> bool:
 class TranscriptStats:
     lines: int = 0
     bad_json: int = 0
+    repeated_lines: int = 0           # lines whose uuid already appeared in this file
     api_calls: int = 0
     synthetic_calls: int = 0          # Claude Code's local error messages (model "<synthetic>")
     calls_missing_usage: int = 0
@@ -167,6 +170,7 @@ def parse_transcript(path: Path) -> TranscriptStats:
     calls: dict[str, dict] = {}            # call key -> last usage seen (streamed blocks repeat it)
     tool_uses: dict[str, dict] = {}
     results: set[str] = set()
+    seen_uuids: set[str] = set()
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
             raw = raw.strip()
@@ -181,6 +185,11 @@ def parse_transcript(path: Path) -> TranscriptStats:
             if not isinstance(obj, dict):
                 st.bad_json += 1
                 continue
+
+            if obj.get("uuid") in seen_uuids:
+                st.repeated_lines += 1
+            elif obj.get("uuid"):
+                seen_uuids.add(obj["uuid"])
 
             typ = obj.get("type")
             if obj.get("isSidechain"):
@@ -276,6 +285,7 @@ def record_inline(st: TranscriptStats, obj: dict) -> None:
 def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
     return {
         "parses": st.bad_json == 0 and st.lines > 0,
+        "unique_lines": st.repeated_lines == 0,
         "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
         "timestamps_complete": st.lines_missing_ts == 0,
         "tools_paired": st.unmatched_tool_uses <= max_unmatched,
