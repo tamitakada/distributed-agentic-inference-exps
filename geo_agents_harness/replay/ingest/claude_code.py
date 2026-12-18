@@ -559,15 +559,27 @@ def _visible_output(assistant_lines: list[dict]) -> str:
     return "".join(parts)
 
 
-def wrapper_overhead(main_lines: list[dict], cfg: IngestConfig) -> tuple[float, int]:
-    """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps.
+@dataclass(frozen=True)
+class ToolLoopStep:
+    """A main-agent call followed by a call that extends its context with tool results only.
 
-    A step is a main call followed by a call that extends its context with tool
-    results only (no user prompt, no compaction). There output_tokens is final,
-    so growth - output - ctok(new content) is the message-wrapper overhead.
+    The main agent's output_tokens is final, so these steps are where the subagent
+    output estimate can be fitted and checked.
     """
+
+    call: int               # index of the first call among the transcript's calls
+    output_tokens: int      # the first call's recorded (final) output
+    growth: int             # next prompt - this prompt
+    content_tokens: int     # the next call's new content, counted with ctok
+    pieces: int             # number of new content pieces
+    version: str            # ctok tokenizer version of the first call's model
+
+
+def tool_loop_steps(main_lines: list[dict], cfg: IngestConfig) -> list[ToolLoopStep]:
+    """The main agent's tool-loop steps: no user prompt or compaction in between, growth >= 0,
+    and at least cfg.calibration_min_output output tokens."""
     calls = split_calls(main_lines, Counter())
-    per_piece = []
+    steps = []
     for k in range(len(calls) - 1):
         (_, out), (next_inp, next_out) = calls[k], calls[k + 1]
         try:
@@ -584,14 +596,31 @@ def wrapper_overhead(main_lines: list[dict], cfg: IngestConfig) -> tuple[float, 
         if record.output_tokens < cfg.calibration_min_output:
             continue
 
-        tokens, pieces = counted_content(next_inp, tokenizer_version(_message(out[0]).get("model")))
-        per_piece.append((growth - record.output_tokens - tokens) / max(1, pieces))
+        version = tokenizer_version(_message(out[0]).get("model"))
+        tokens, pieces = counted_content(next_inp, version)
+        steps.append(ToolLoopStep(k, record.output_tokens, growth, tokens, pieces, version))
 
-    if not per_piece:
-        return 0.0, 0
+    return steps
 
-    per_piece.sort()
-    return per_piece[len(per_piece) // 2], len(per_piece)
+
+def fit_overhead(steps: list[ToolLoopStep]) -> float:
+    """Message-wrapper tokens per new piece: the median of (growth - output - content) / pieces."""
+    if not steps:
+        return 0.0
+
+    per_piece = sorted((s.growth - s.output_tokens - s.content_tokens) / max(1, s.pieces) for s in steps)
+    return per_piece[len(per_piece) // 2]
+
+
+def growth_estimate(growth: int, content_tokens: int, pieces: int, overhead: float) -> int:
+    """Estimate (a) of a call's output: what the next prompt gained beyond its new content."""
+    return round(growth - content_tokens - overhead * pieces)
+
+
+def wrapper_overhead(main_lines: list[dict], cfg: IngestConfig) -> tuple[float, int]:
+    """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps."""
+    steps = tool_loop_steps(main_lines, cfg)
+    return fit_overhead(steps), len(steps)
 
 
 def _record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
@@ -907,7 +936,7 @@ def _subagent_outputs(records: list[LLMCallRecord], calls: list[tuple[list[dict]
         guess = 0
         if k < last and appends[k + 1]:
             tokens, pieces = counted_content(calls[k + 1][0], version)
-            guess = round(prompts[k + 1] - prompts[k] - tokens - overhead * pieces)
+            guess = growth_estimate(prompts[k + 1] - prompts[k], tokens, pieces, overhead)
 
         if guess <= 0:
             guess = ctok.token_count(_visible_output(calls[k][1]), version)

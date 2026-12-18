@@ -87,16 +87,22 @@ class SweChatIndex:
     def session_ids(self) -> list[str]:
         return list(self.meta)
 
-    def ingest(self, session_id: str, config: IngestConfig | None = None) -> tuple[Session, IngestReport]:
+    def main_transcript(self, session_id: str) -> Path:
+        """Path of a session's raw main transcript."""
         if session_id not in self.meta:
             raise IngestError(f"unknown session {session_id!r}")
 
-        main_path = self._resolve(self.transcript.get(session_id))
-        if main_path is None:
-            main_path = self._resolve(f"transcripts/{session_id}.jsonl")
+        path = self._resolve(self.transcript.get(session_id))
+        if path is None:
+            path = self._resolve(f"transcripts/{session_id}.jsonl")
 
-        if main_path is None:
+        if path is None:
             raise IngestError("raw transcript not found")
+
+        return path
+
+    def ingest(self, session_id: str, config: IngestConfig | None = None) -> tuple[Session, IngestReport]:
+        main_path = self.main_transcript(session_id)
 
         meta = self.meta[session_id]
         metadata = {
