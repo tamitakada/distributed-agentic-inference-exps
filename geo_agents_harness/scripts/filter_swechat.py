@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Filter SWE-chat down to sessions the replay harness can use, and count them.
+
+Run against a local snapshot of the dataset, e.g.:
+
+    huggingface-cli download SALT-NLP/SWE-chat --repo-type dataset --local-dir data/swe-chat
+    python scripts/filter_swechat.py data/swe-chat --out filter_out --workers 8
+
+Outputs (in --out):
+    per_session.csv     one row per session: every check (True/False/blank = not evaluated) + stats
+    usable_sessions.txt ids of sessions that pass every check
+    summary.json        totals, independent failure counts, sequential funnel, stats on usable sessions
+
+A session is usable when ALL of these hold:
+
+  metadata (parquet tables)
+    claude_code           sessions.agent is Claude Code
+    transcript_present    raw transcript (transcripts/{session_id}.jsonl) exists locally
+    repo_known            repo_id resolves to a repository with a URL
+    commit_known          the session's canonical checkpoint links to >= 1 commit SHA
+                          (needed to materialize repo@commit sandboxes)
+
+  raw transcript (main + every subagent transcript)
+    parses                at most one undecodable line (a truncated last line is common)
+    usage_complete        every API call has input/cache_read/cache_creation/output tokens
+    timestamps_complete   every user/assistant line has a parseable timestamp
+    min_requests          >= --min-requests API calls in the main transcript
+    tools_paired          unmatched tool_use blocks (no tool_result) <= --max-unmatched-tools
+    subagents_linked      every Agent/Task tool_use has a subagent_tasks row with a stored,
+                          finished (not in_flight) transcript, and every subagent_tasks row
+                          for the session matches a spawn. This is what makes isolation known:
+                          a linked spawn's input says worktree or not; an unlinked one is unknown.
+    subagents_valid       every subagent transcript passes parses/usage/timestamps/tools_paired
+
+Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
+The parser keys on fields that have been stable (type, timestamp, message.id/usage/content,
+requestId, tool_use/tool_result blocks). Run with --limit 200 first and check per_session.csv
+before trusting the full counts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import multiprocessing as mp
+import os
+import statistics
+import sys
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+SPAWN_TOOLS = {"Task", "Agent"}
+USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+
+FUNNEL_ORDER = [
+    "claude_code", "transcript_present", "parses", "usage_complete", "timestamps_complete",
+    "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
+]
+
+
+# --------------------------------------------------------------------------- tables
+
+def load_table(root: Path, name: str, columns: list[str] | None = None) -> pd.DataFrame:
+    """Load a table stored as {name}.parquet or as shards under a {name}/ directory."""
+    files = sorted(set(root.rglob(f"{name}.parquet")) | set(root.rglob(f"{name}/*.parquet"))
+                   | set(root.rglob(f"{name}-*.parquet")))
+    if not files:
+        raise FileNotFoundError(f"no parquet files for table {name!r} under {root}")
+    frames = []
+    for f in files:
+        df = pd.read_parquet(f)
+        if columns:
+            df = df[[c for c in columns if c in df.columns]]
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True)
+
+
+def resolve(root: Path, rel: object, fallback: Path | None = None) -> Path | None:
+    if isinstance(rel, str) and rel:
+        for cand in (root / rel, root / rel.lstrip("/")):
+            if cand.is_file():
+                return cand
+    if fallback is not None and fallback.is_file():
+        return fallback
+    return None
+
+
+def is_claude_code(agent: object) -> bool:
+    return isinstance(agent, str) and "claude" in agent.lower() and "code" in agent.lower()
+
+
+def truthy(x: object) -> bool:
+    if x is None:
+        return False
+    try:
+        if pd.isna(x):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return bool(x)
+
+
+# --------------------------------------------------------------------------- transcript parsing
+
+@dataclass
+class TranscriptStats:
+    lines: int = 0
+    bad_json: int = 0
+    api_calls: int = 0
+    synthetic_calls: int = 0          # Claude Code's local error messages (model "<synthetic>")
+    calls_missing_usage: int = 0
+    lines_missing_ts: int = 0
+    tool_uses: int = 0
+    unmatched_tool_uses: int = 0
+    compactions: int = 0
+    sidechain_lines: int = 0
+    first_ts: float | None = None
+    last_ts: float | None = None
+    spawns: list[dict] = field(default_factory=list)   # {"tool_use_id", "subagent_type", "isolation", "background"}
+
+
+def _ts(v: object) -> float | None:
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_transcript(path: Path) -> TranscriptStats:
+    st = TranscriptStats()
+    calls: dict[str, dict] = {}            # call key -> last usage seen (streamed blocks repeat it)
+    tool_uses: dict[str, dict] = {}
+    results: set[str] = set()
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            raw = raw.strip()
+            if not raw:
+                continue
+            st.lines += 1
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                st.bad_json += 1
+                continue
+            if not isinstance(obj, dict):
+                st.bad_json += 1
+                continue
+            typ = obj.get("type")
+            if obj.get("isSidechain"):
+                st.sidechain_lines += 1
+            if (typ == "system" and obj.get("subtype") == "compact_boundary") or obj.get("isCompactSummary"):
+                st.compactions += 1
+            if typ not in ("user", "assistant"):
+                continue
+
+            t = _ts(obj.get("timestamp"))
+            if t is None:
+                st.lines_missing_ts += 1
+            else:
+                st.first_ts = t if st.first_ts is None else min(st.first_ts, t)
+                st.last_ts = t if st.last_ts is None else max(st.last_ts, t)
+
+            msg = obj.get("message") or {}
+            content = msg.get("content")
+            blocks = content if isinstance(content, list) else []
+
+            if typ == "assistant":
+                if msg.get("model") == "<synthetic>":
+                    st.synthetic_calls += 1
+                else:
+                    key = msg.get("id") or obj.get("requestId") or obj.get("uuid") or f"line{st.lines}"
+                    usage = msg.get("usage")
+                    if usage or key not in calls:
+                        calls[key] = usage or {}
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                        tool_uses[b["id"]] = b
+            else:
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id"):
+                        results.add(b["tool_use_id"])
+
+    st.api_calls = len(calls)
+    st.calls_missing_usage = sum(
+        1 for u in calls.values() if not all(isinstance(u.get(k), int) for k in USAGE_FIELDS)
+    )
+    st.tool_uses = len(tool_uses)
+    st.unmatched_tool_uses = sum(1 for tid in tool_uses if tid not in results)
+    for tid, b in tool_uses.items():
+        if b.get("name") in SPAWN_TOOLS:
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+            st.spawns.append({
+                "tool_use_id": tid,
+                "subagent_type": inp.get("subagent_type"),
+                "isolation": "worktree" if inp.get("isolation") == "worktree" else "shared",
+                "background": bool(inp.get("run_in_background")),
+            })
+    return st
+
+
+def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
+    return {
+        "parses": st.bad_json <= 1 and st.lines > 0,
+        "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
+        "timestamps_complete": st.lines_missing_ts == 0,
+        "tools_paired": st.unmatched_tool_uses <= max_unmatched,
+    }
+
+
+# --------------------------------------------------------------------------- per-session work
+
+@dataclass
+class Job:
+    session_id: str
+    transcript: str | None
+    tasks: list[dict]          # {"tool_use_id", "path", "in_flight"}
+    min_requests: int
+    max_unmatched: int
+
+
+def evaluate(job: Job) -> dict:
+    row: dict = {"session_id": job.session_id}
+    if job.transcript is None:
+        return row
+    main = parse_transcript(Path(job.transcript))
+    ok = transcript_ok(main, job.max_unmatched)
+    row.update(ok)
+    row["min_requests"] = main.api_calls >= job.min_requests
+    row.update({
+        "n_requests": main.api_calls, "n_tool_uses": main.tool_uses,
+        "unmatched_tool_uses": main.unmatched_tool_uses, "bad_json": main.bad_json,
+        "calls_missing_usage": main.calls_missing_usage, "lines_missing_ts": main.lines_missing_ts,
+        "synthetic_calls": main.synthetic_calls, "n_compactions": main.compactions,
+        "sidechain_lines": main.sidechain_lines,
+        "duration_s": (main.last_ts - main.first_ts) if main.first_ts is not None else None,
+    })
+
+    # Walk subagents breadth-first so nested spawns are covered too.
+    tasks_by_id = {t["tool_use_id"]: t for t in job.tasks}
+    seen_tasks: set[str] = set()
+    pending = list(main.spawns)
+    linked, valid = True, True
+    n_sub, n_worktree, n_background, sub_requests = 0, 0, 0, 0
+    reasons: list[str] = []
+    while pending:
+        sp = pending.pop()
+        tid = sp["tool_use_id"]
+        task = tasks_by_id.get(tid)
+        if task is None:
+            linked = False
+            reasons.append(f"spawn {tid} has no subagent_tasks row")
+            continue
+        seen_tasks.add(tid)
+        if task["in_flight"] or task["path"] is None:
+            linked = False
+            reasons.append(f"spawn {tid} transcript {'in flight' if task['in_flight'] else 'missing'}")
+            continue
+        n_sub += 1
+        n_worktree += sp["isolation"] == "worktree"
+        n_background += sp["background"]
+        sub = parse_transcript(Path(task["path"]))
+        sub_requests += sub.api_calls
+        if not all(transcript_ok(sub, job.max_unmatched).values()):
+            valid = False
+            reasons.append(f"subagent transcript for {tid} fails checks")
+        pending.extend(sub.spawns)
+    orphans = set(tasks_by_id) - seen_tasks
+    if orphans:
+        linked = False
+        reasons.append(f"{len(orphans)} subagent_tasks rows match no spawn")
+
+    row.update({
+        "subagents_linked": linked, "subagents_valid": valid,
+        "n_subagents": n_sub, "n_worktree_subagents": n_worktree,
+        "n_background_subagents": n_background, "subagent_requests": sub_requests,
+        "subagent_issue": "; ".join(reasons[:3]) or None,
+    })
+    return row
+
+
+# --------------------------------------------------------------------------- main
+
+def build_jobs(root: Path, args: argparse.Namespace) -> tuple[pd.DataFrame, list[Job]]:
+    sessions = load_table(root, "sessions", ["session_id", "agent", "repo_id", "canonical_checkpoint_pk",
+                                             "transcript_path", "model"])
+    logs = load_table(root, "session_logs", ["session_id", "transcript_path"])
+    repos = load_table(root, "repositories", ["repo_id", "url"])
+    commits = load_table(root, "commits", ["checkpoint_pk", "commit_sha"])
+    try:
+        tasks = load_table(root, "subagent_tasks", ["session_id", "tool_use_id", "transcript_path", "in_flight"])
+    except FileNotFoundError:
+        print("warning: no subagent_tasks table; every subagent spawn will count as unlinked", file=sys.stderr)
+        tasks = pd.DataFrame(columns=["session_id", "tool_use_id", "transcript_path", "in_flight"])
+
+    if args.limit:
+        sessions = sessions.head(args.limit)
+
+    log_path = dict(zip(logs["session_id"], logs["transcript_path"]))
+    repo_url = dict(zip(repos["repo_id"], repos["url"]))
+    commit_cps = set(commits.loc[commits["commit_sha"].map(truthy), "checkpoint_pk"])
+    tasks_by_session: dict[str, list[dict]] = defaultdict(list)
+    for t in tasks.itertuples(index=False):
+        tasks_by_session[t.session_id].append({
+            "tool_use_id": t.tool_use_id,
+            "path": str(p) if (p := resolve(root, t.transcript_path)) else None,
+            "in_flight": truthy(t.in_flight),
+        })
+
+    meta_rows, jobs = [], []
+    for s in sessions.itertuples(index=False):
+        sid = s.session_id
+        rel = log_path.get(sid) or getattr(s, "transcript_path", None)
+        path = resolve(root, rel, fallback=root / "transcripts" / f"{sid}.jsonl")
+        cc = is_claude_code(s.agent)
+        meta_rows.append({
+            "session_id": sid, "agent": s.agent, "model": getattr(s, "model", None),
+            "claude_code": cc,
+            "transcript_present": path is not None,
+            "repo_known": truthy(repo_url.get(s.repo_id)),
+            "commit_known": s.canonical_checkpoint_pk in commit_cps,
+        })
+        # Parse transcripts only for Claude Code sessions: other agents use other formats.
+        jobs.append(Job(sid, str(path) if (path and cc) else None, tasks_by_session.get(sid, []),
+                        args.min_requests, args.max_unmatched_tools))
+    return pd.DataFrame(meta_rows), jobs
+
+
+def summarize(df: pd.DataFrame) -> dict:
+    checks = FUNNEL_ORDER
+    usable = df[checks].fillna(False).astype(bool).all(axis=1)
+    funnel, mask = [], pd.Series(True, index=df.index)
+    for c in checks:
+        mask &= df[c].fillna(False).astype(bool)
+        funnel.append({"check": c, "remaining": int(mask.sum())})
+    cc = df["claude_code"].astype(bool)
+    independent = {
+        c: int((df.loc[cc, c].notna() & ~df.loc[cc, c].fillna(True).astype(bool)).sum()) for c in checks
+    }
+    u = df[usable]
+
+    def med(col: str) -> float | None:
+        vals = u[col].dropna()
+        return float(statistics.median(vals)) if len(vals) else None
+
+    return {
+        "total_sessions": int(len(df)),
+        "claude_code_sessions": int(cc.sum()),
+        "usable_sessions": int(usable.sum()),
+        "funnel": funnel,
+        "independent_failures_among_claude_code": independent,
+        "usable_stats": {
+            "with_subagents": int((u["n_subagents"] > 0).sum()) if len(u) else 0,
+            "with_worktree_subagents": int((u["n_worktree_subagents"] > 0).sum()) if len(u) else 0,
+            "with_background_subagents": int((u["n_background_subagents"] > 0).sum()) if len(u) else 0,
+            "with_compactions": int((u["n_compactions"] > 0).sum()) if len(u) else 0,
+            "total_main_requests": int(u["n_requests"].sum()) if len(u) else 0,
+            "total_subagent_requests": int(u["subagent_requests"].sum()) if len(u) else 0,
+            "median_requests": med("n_requests"),
+            "median_duration_s": med("duration_s"),
+            "distinct_models": sorted(map(str, u["model"].dropna().unique()))[:20] if len(u) else [],
+        },
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("data_dir", type=Path, help="local snapshot of SALT-NLP/SWE-chat")
+    ap.add_argument("--out", type=Path, default=Path("filter_out"))
+    ap.add_argument("--workers", type=int, default=os.cpu_count() or 1)
+    ap.add_argument("--limit", type=int, default=0, help="only look at the first N sessions")
+    ap.add_argument("--min-requests", type=int, default=2)
+    ap.add_argument("--max-unmatched-tools", type=int, default=0,
+                    help="allowed tool_use blocks with no tool_result (e.g. 1 for an interrupted last call)")
+    args = ap.parse_args(argv)
+
+    meta, jobs = build_jobs(args.data_dir, args)
+    todo = [j for j in jobs if j.transcript is not None]
+    print(f"{len(meta)} sessions, parsing {len(todo)} Claude Code transcripts with {args.workers} workers...",
+          file=sys.stderr)
+    if args.workers > 1:
+        # spawn, not fork: pandas/pyarrow threads make fork() deadlock-prone
+        with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn")) as ex:
+            rows = list(ex.map(evaluate, todo, chunksize=16))
+    else:
+        rows = [evaluate(j) for j in todo]
+
+    df = meta.merge(pd.DataFrame(rows or [{"session_id": None}]), on="session_id", how="left")
+    for c in FUNNEL_ORDER + ["n_subagents", "n_worktree_subagents", "n_background_subagents",
+                             "n_compactions", "n_requests", "subagent_requests", "duration_s"]:
+        if c not in df.columns:
+            df[c] = None
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    df.to_csv(args.out / "per_session.csv", index=False)
+    summary = summarize(df)
+    usable_ids = df.loc[df[FUNNEL_ORDER].fillna(False).astype(bool).all(axis=1), "session_id"]
+    (args.out / "usable_sessions.txt").write_text("\n".join(map(str, usable_ids)) + ("\n" if len(usable_ids) else ""))
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
+
+    print(f"\n{'check':<22}{'remaining':>10}")
+    for f in summary["funnel"]:
+        print(f"{f['check']:<22}{f['remaining']:>10}")
+    print(f"\nusable: {summary['usable_sessions']} of {summary['total_sessions']} sessions "
+          f"({summary['claude_code_sessions']} Claude Code)")
+    print("independent failures among Claude Code sessions:")
+    for c, n in summary["independent_failures_among_claude_code"].items():
+        if n:
+            print(f"  {c:<22}{n:>8}")
+    print(f"\nwrote {args.out}/per_session.csv, usable_sessions.txt, summary.json")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
