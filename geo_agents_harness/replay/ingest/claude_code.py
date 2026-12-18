@@ -51,6 +51,10 @@ Those records stop before the subagent's final call, so a final call is added
 from the parent's tool_result (``toolUseResult.usage``, with the result text as
 its output and the result's timestamp as its end).
 
+When a subagent has both, the dedicated transcript is used. If the inline copy
+disagrees with it, a WARNING is printed with the diff size: calls present in
+only one source, plus the total prompt-token difference on calls in both.
+
 Character counts only split known totals; they never set a total.
 """
 
@@ -59,6 +63,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -115,6 +120,7 @@ class IngestReport:
     background_subagents: int = 0
     dedicated_subagents: int = 0
     inline_subagents: int = 0
+    source_disagreements: int = 0           # subagents whose dedicated and inline copies differ
     cache_read_above_structure: int = 0
     skipped_lines: Counter = field(default_factory=Counter)
 
@@ -325,14 +331,9 @@ def _spawn_outcomes(lines: list[dict]) -> dict[str, dict]:
     return outcomes
 
 
-def _inline_subagent(parent_lines: list[dict], tool_use_id: str, outcome: dict) -> list[dict] | None:
-    """A subagent's lines rebuilt from agent_progress records in its parent's transcript.
-
-    Returns None when the parent has no record of this spawn. The final call,
-    which the records don't include, is added from the spawn's tool_result.
-    """
+def _inline_records(parent_lines: list[dict], tool_use_id: str) -> list[dict]:
+    """A subagent's messages unwrapped from agent_progress records in its parent's transcript."""
     lines = []
-    model = None
     for line in parent_lines:
         data = line.get("data") or {}
         if line.get("type") != "progress" or data.get("type") != "agent_progress":
@@ -349,10 +350,20 @@ def _inline_subagent(parent_lines: list[dict], tool_use_id: str, outcome: dict) 
             "requestId": inner.get("requestId"),
             "uuid": inner.get("uuid"),
         })
-        model = model or (inner.get("message") or {}).get("model")
 
+    return lines
+
+
+def _inline_subagent(parent_lines: list[dict], tool_use_id: str, outcome: dict) -> list[dict] | None:
+    """A subagent's lines rebuilt from its parent's transcript, or None if there is no record.
+
+    The final call, which the records don't include, is added from the spawn's tool_result.
+    """
+    lines = _inline_records(parent_lines, tool_use_id)
     if not lines:
         return None
+
+    model = next((_message(line).get("model") for line in lines if _message(line).get("model")), None)
 
     if not isinstance(outcome.get("usage"), dict):
         raise IngestError(f"inline subagent {tool_use_id!r}: the parent's tool result has no final usage")
@@ -368,6 +379,52 @@ def _inline_subagent(parent_lines: list[dict], tool_use_id: str, outcome: dict) 
         },
     })
     return lines
+
+
+def _prompt_sizes(lines: list[dict]) -> dict[str, int]:
+    """Prompt tokens per call (keyed by message id), from whatever usage fields are present."""
+    sizes = {}
+    for _, out in split_calls(lines, Counter()):
+        usage = {}
+        for line in out:
+            if _message(line).get("usage"):
+                usage = _message(line)["usage"]
+
+        sizes[_call_key(out[0])] = sum(usage.get(f) or 0 for f in USAGE_FIELDS[:3])
+
+    return sizes
+
+
+def _source_diff(dedicated: list[dict], inline: list[dict], final_usage: object) -> tuple[int, int]:
+    """(calls in only one source, prompt-token difference on calls in both).
+
+    The inline records lack the final call; when the parent's tool result has its
+    usage, it stands in for the dedicated transcript's last call.
+    """
+    dedicated_sizes = _prompt_sizes(dedicated)
+    inline_sizes = _prompt_sizes(inline)
+    last_id = next(reversed(dedicated_sizes), None)
+    if isinstance(final_usage, dict) and last_id is not None and last_id not in inline_sizes:
+        inline_sizes[last_id] = sum(final_usage.get(f) or 0 for f in USAGE_FIELDS[:3])
+
+    only_one = len(dedicated_sizes.keys() ^ inline_sizes.keys())
+    shared = dedicated_sizes.keys() & inline_sizes.keys()
+    prompt_diff = sum(abs(dedicated_sizes[k] - inline_sizes[k]) for k in shared)
+    return only_one, prompt_diff
+
+
+def _warn_disagreement(session_id: str, sub_id: str, tool_use_id: str, only_one: int, prompt_diff: int) -> None:
+    rule = "=" * 78
+    message = [
+        "",
+        rule,
+        f"WARNING: session {session_id}: the dedicated log and the inline record disagree",
+        f"         for subagent {sub_id} (spawn {tool_use_id}). Using the dedicated log.",
+        f"         calls in only one source: {only_one}",
+        f"         prompt-token difference on calls in both: {prompt_diff}",
+        rule,
+    ]
+    print("\n".join(message), file=sys.stderr)
 
 
 def _text_of(content: object) -> str:
@@ -572,6 +629,12 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             if tid in subagents:
                 sub_lines, sub_id = subagents[tid]
                 report.dedicated_subagents += 1
+                inline_copy = _inline_records(lines, tid)
+                if inline_copy:
+                    only_one, prompt_diff = _source_diff(sub_lines, inline_copy, outcome.get("usage"))
+                    if only_one or prompt_diff:
+                        report.source_disagreements += 1
+                        _warn_disagreement(session.id, sub_id, tid, only_one, prompt_diff)
             else:
                 sub_lines = _inline_subagent(lines, tid, outcome)
                 if sub_lines is None:

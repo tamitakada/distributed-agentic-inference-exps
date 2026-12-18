@@ -489,3 +489,55 @@ def test_inline_subagent_without_cache_fields_raises(tmp_path):
     ])
     with pytest.raises(IngestError, match="usage is missing fields"):
         build_session("s", main, config=CFG)
+
+
+# --------------------------------------------------------------------------- dedicated vs inline
+
+def _dedicated_and_inline(tmp_path, inline_second_call_usage):
+    """A spawn with a dedicated transcript and an inline copy in the parent.
+
+    The dedicated transcript has 3 calls; the inline copy has the first 2 (the
+    final call comes from the tool result).
+    """
+    dedicated_lines = [
+        user_text(3.5, "t" * 90, isSidechain=True),
+        assistant(4.5, "sp1-x1", [tool_use("sp1-g1", "Grep")], usage(90, 0, 1500, 1), isSidechain=True),
+        tool_results(5, ("sp1-g1", "r" * 2000), isSidechain=True),
+        assistant(6.5, "sp1-x2", [tool_use("sp1-r1", "Read")], usage(0, 1590, 2050, 1), isSidechain=True),
+        tool_results(7, ("sp1-r1", "f" * 300), isSidechain=True),
+        assistant(8.5, "sp1-x3", [text("found")], usage(0, 3640, 350, 450), isSidechain=True),
+    ]
+    sub = write(tmp_path / "sub.jsonl", dedicated_lines)
+    inline_lines = [
+        agent_progress("sp1", user_text(3.5, "t" * 90)),
+        agent_progress("sp1", assistant(4.5, "sp1-x1", [tool_use("sp1-g1", "Grep")], usage(90, 0, 1500, 1))),
+        agent_progress("sp1", tool_results(5, ("sp1-g1", "r" * 2000))),
+        agent_progress("sp1", assistant(6.5, "sp1-x2", [tool_use("sp1-r1", "Read")], inline_second_call_usage)),
+    ]
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *inline_lines,
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    return build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+
+
+def test_matching_inline_copy_is_silent(tmp_path, capsys):
+    s, report = _dedicated_and_inline(tmp_path, usage(0, 1590, 2050, 1))
+    assert_exact(s)
+    assert report.dedicated_subagents == 1
+    assert report.source_disagreements == 0
+    assert "WARNING" not in capsys.readouterr().err
+    assert len(s.llm_calls_of("agent-abc")) == 3
+
+
+def test_disagreeing_inline_copy_warns_and_uses_dedicated(tmp_path, capsys):
+    s, report = _dedicated_and_inline(tmp_path, usage(0, 1590, 2000, 1))     # 50 tokens off
+    err = capsys.readouterr().err
+    assert report.source_disagreements == 1
+    assert "WARNING: session s: the dedicated log and the inline record disagree" in err
+    assert "calls in only one source: 0" in err
+    assert "prompt-token difference on calls in both: 50" in err
+    assert s.llm_calls["agent-abc/1"].recorded.prompt_tokens == 3640          # the dedicated value
