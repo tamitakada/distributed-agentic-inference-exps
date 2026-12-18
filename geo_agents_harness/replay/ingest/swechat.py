@@ -120,14 +120,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("data_dir", type=Path)
     ap.add_argument("--sessions", type=Path, help="file with one session id per line (default: all)")
     ap.add_argument("--out", type=Path, default=Path("ir"))
-    ap.add_argument("--chars-per-token", type=float, default=IngestConfig.chars_per_token)
     ap.add_argument("--min-calibration-steps", type=int, default=IngestConfig.min_calibration_steps,
                     help="main-agent tool-loop steps a multi-agent session needs to fit output estimates on")
     args = ap.parse_args(argv)
 
     index = SweChatIndex(args.data_dir)
     ids = args.sessions.read_text().split() if args.sessions else index.session_ids()
-    cfg = IngestConfig(chars_per_token=args.chars_per_token, min_calibration_steps=args.min_calibration_steps)
+    cfg = IngestConfig(min_calibration_steps=args.min_calibration_steps)
     args.out.mkdir(parents=True, exist_ok=True)
 
     rows = []

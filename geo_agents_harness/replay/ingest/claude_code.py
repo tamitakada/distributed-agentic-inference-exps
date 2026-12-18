@@ -17,19 +17,24 @@ Transcript lines used
 
 How prompts are built
 ---------------------
+Segment sizes come only from recorded token counts:
+
 1. Every call's segments sum exactly to its recorded usage
    (``input + cache_read + cache_creation``).
-2. For call k, ``growth = prompt_k - prompt_{k-1}`` is split into call k-1's
-   output coming back into context (at most its ``output_tokens``) and the new
-   content since call k-1, which shares the rest in proportion to its
-   character counts.
-3. Growth well beyond what the new content could explain goes into a PADDING
-   segment instead of inflating a known piece.
-4. The hidden prefix (system prompt + tool definitions) is whatever the first
-   call holds beyond its visible content. It is one segment per agent role,
-   reused by later subagents of the same role when it fits.
-5. A compaction starts a new context epoch. A prompt that shrinks without a
-   compaction makes the session invalid (IngestError).
+2. Call k's prompt is call k-1's prompt, then call k-1's output coming back
+   into context (its output_tokens, capped at the growth), then one segment for
+   everything new since call k-1 (the rest of the growth). How that new content
+   divides among tool results, prompts and inserted text isn't recorded, and it
+   doesn't change what a serving engine computes, so it isn't split.
+3. A shared prefix is only created where a recorded cache_read shows one: the
+   first call of an agent, or the first call after a compaction, that read
+   cached tokens. The hidden prefix of a role (system prompt + tool
+   definitions) is the smallest such cache_read among that role's agents in the
+   session, and every agent of that role whose first prompt is at least that
+   long starts with it. Without such evidence, a first call is one segment.
+4. A compaction starts a new context epoch: the hidden prefix (if known), then
+   one segment for the rest. A prompt that shrinks without a compaction makes
+   the session invalid (IngestError).
 
 Subagents
 ---------
@@ -71,14 +76,11 @@ call's output comes from the parent's tool result when its prompt matches.
 When a subagent has both, the dedicated transcript is used. If the inline copy
 disagrees with it, a WARNING is printed with the diff size: calls present in
 only one source, plus the total prompt-token difference on calls in both.
-
-Character counts only split known totals; they never set a total.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import re
 import sys
 from collections import Counter
@@ -95,11 +97,9 @@ from ..ir import (
 SPAWN_TOOLS = {"Task", "Agent"}
 USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 
-# Size stand-ins for an image block. Transcripts don't keep image dimensions, and
-# Claude's image cost is about (width x height) / 750 tokens, so a fixed size is
-# assumed: IMAGE_CHARS where pieces are split by characters, IMAGE_TOKENS where
-# they are counted with ctok.
-IMAGE_CHARS = 5000
+# Size stand-in for an image block when counting new content with ctok (for the
+# subagent output estimate). Transcripts don't keep image dimensions, and
+# Claude's image cost is about (width x height) / 750 tokens, so a fixed size is assumed.
 IMAGE_TOKENS = 1600
 
 # Model name -> Claude tokenizer generation, as ctok names them.
@@ -119,17 +119,6 @@ class IngestError(ValueError):
 
 @dataclass
 class IngestConfig:
-    chars_per_token: float = 3.5
-
-    # Growth beyond the new content's estimated size goes into a PADDING segment
-    # when it exceeds max(padding_min_tokens, padding_ratio * estimate).
-    padding_min_tokens: int = 32
-    padding_ratio: float = 0.25
-
-    # Allowed recorded cache_read above the structural shared prefix before a
-    # call is counted in IngestReport.cache_read_above_structure.
-    cache_check_slack: int = 64
-
     # Fitting the wrapper overhead for subagent output estimates: main-agent
     # tool-loop steps whose call produced at least calibration_min_output
     # tokens; a session with subagents needs min_calibration_steps of them.
@@ -142,8 +131,7 @@ class IngestReport:
     calls: int = 0
     prompt_tokens: int = 0
     hidden_tokens: int = 0
-    padding_tokens: int = 0
-    injected_tokens: int = 0
+    shared_roles: int = 0                   # roles whose hidden prefix a cache_read revealed
     compactions: int = 0
     clipped_gaps: int = 0                   # negative recorded gaps set to 0
     unanswered_tool_uses: int = 0
@@ -155,7 +143,7 @@ class IngestReport:
     estimated_outputs: int = 0              # subagent calls whose output_tokens is an estimate
     wrapper_overhead_tokens: float = 0.0    # fitted per new piece, used for estimate (a)
     calibration_steps: int = 0              # main-agent steps the overhead was fitted on
-    cache_read_above_structure: int = 0
+    cache_read_above_structure: int = 0     # calls reading more from cache than they share structurally
     skipped_lines: Counter = field(default_factory=Counter)
 
     def as_dict(self) -> dict:
@@ -335,15 +323,19 @@ def _content_pieces(input_lines: list[dict]) -> list[tuple[SegmentKind, str, int
     return pieces
 
 
-def new_content(input_lines: list[dict]) -> list[tuple[SegmentKind, int, float | None, str | None]]:
-    """What a call's prompt gained since the previous call, as ``(kind, chars, timestamp, tool_use_id)``.
+def new_content(input_lines: list[dict]) -> list[tuple[SegmentKind, float | None, str | None]]:
+    """What a call's prompt gained since the previous call, as ``(kind, timestamp, tool_use_id)``."""
+    return [(kind, ts, tool_use_id) for kind, _, _, ts, tool_use_id in _content_pieces(input_lines)]
 
-    Characters are used to split a known token total among the pieces.
-    """
-    return [
-        (kind, len(text) + images * IMAGE_CHARS, ts, tool_use_id)
-        for kind, text, images, ts, tool_use_id in _content_pieces(input_lines)
-    ]
+
+def _content_kind(content: list[tuple]) -> SegmentKind:
+    """Label for a call's new-content segment: the most telling kind among its pieces."""
+    kinds = {kind for kind, _, _ in content}
+    for kind in (SegmentKind.USER_PROMPT, SegmentKind.COMPACTION_SUMMARY, SegmentKind.TOOL_RESULT):
+        if kind in kinds:
+            return kind
+
+    return SegmentKind.INJECTED
 
 
 def tokenizer_version(model: str | None) -> str:
@@ -589,7 +581,7 @@ def tool_loop_steps(main_lines: list[dict], cfg: IngestConfig) -> list[ToolLoopS
             continue
 
         growth = next_record.prompt_tokens - record.prompt_tokens
-        user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _, _ in new_content(next_inp))
+        user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _ in new_content(next_inp))
         if _compacted(next_inp) or user_prompt or growth < 0:
             continue
 
@@ -638,88 +630,60 @@ def _record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
 
 # --------------------------------------------------------------------------- token splitting
 
-def estimate_tokens(chars: int, cfg: IngestConfig) -> int:
-    if chars <= 0:
-        return 1
-
-    return max(1, math.ceil(chars / cfg.chars_per_token))
-
-
-def allocate(weights: list[int], total: int) -> list[int]:
-    """Split ``total`` into integers proportional to ``weights`` (largest remainder).
-
-    The result sums to ``total``, or is all zeros when total <= 0.
-    """
-    if total <= 0 or not weights:
-        return [0] * len(weights)
-
-    if sum(weights) <= 0:
-        weights = [1] * len(weights)
-
-    raw = [total * w / sum(weights) for w in weights]
-    out = [math.floor(x) for x in raw]
-    short = total - sum(out)
-    by_remainder = sorted(range(len(raw)), key=lambda i: raw[i] - out[i], reverse=True)
-    for i in by_remainder[:short]:
-        out[i] += 1
-
-    return out
-
-
-def _add_segment(session: Session, report: IngestReport, sid: str, kind: SegmentKind, tokens: int) -> str:
+def _add_segment(session: Session, sid: str, kind: SegmentKind, tokens: int) -> str:
     session.add_segment(Segment(sid, kind, tokens))
-    if kind is SegmentKind.PADDING:
-        report.padding_tokens += tokens
-    elif kind is SegmentKind.INJECTED:
-        report.injected_tokens += tokens
-
     return sid
 
 
-def _add_content(session: Session, report: IngestReport, cfg: IngestConfig, prefix: str,
-                 content: list[tuple], total: int, results: dict[str, tuple[str, float | None]]) -> list[str]:
-    """Create segments for ``content`` that sum to exactly ``total`` tokens.
+def _subagent_lines(parent_lines: list[dict], tool_use: dict, outcome: dict,
+                    subagents: dict[str, tuple[list[dict], str]]) -> tuple[list[dict], str, bool]:
+    """(lines, agent id, from a dedicated transcript) for a spawn that ran."""
+    tid = tool_use["id"]
+    if tid in subagents:
+        sub_lines, sub_id = subagents[tid]
+        return sub_lines, sub_id, True
 
-    Tool-result segments are recorded in ``results`` (tool_use_id -> segment id, ts).
+    sub_lines = _inline_subagent(parent_lines, tid, outcome)
+    if sub_lines is None:
+        raise IngestError(f"spawn {tid!r} has no subagent transcript or inline record")
+
+    return sub_lines, outcome.get("agent_id") or f"sub-{tid}", False
+
+
+def _hidden_prefix_sizes(main_lines: list[dict], subagents: dict[str, tuple[list[dict], str]]) -> dict[str, int]:
+    """Hidden prefix size per agent role, from recorded cache reads.
+
+    Evidence is the cache_read of an agent's first call, or of a call right after
+    a compaction, when it read cached tokens: that many leading tokens were
+    shared with an earlier prompt. A role's hidden prefix is the smallest such
+    value among its agents; roles without evidence get none.
     """
-    if total <= 0:
-        return []
+    evidence: dict[str, list[int]] = {}
+    pending = [("main", main_lines)]
+    while pending:
+        role, lines = pending.pop()
+        calls = split_calls(lines, Counter())
+        for k, (inp, out) in enumerate(calls):
+            if k == 0 or _compacted(inp):
+                read = _record(out, f"{role}/{k}").cache_read_input_tokens
+                if read > 0:
+                    evidence.setdefault(role, []).append(read)
 
-    if not content:
-        return [_add_segment(session, report, f"{prefix}.pad", SegmentKind.PADDING, total)]
+        outcomes = _spawn_outcomes(lines)
+        for _, out in calls:
+            for tool_use in _tool_uses(out):
+                outcome = outcomes.get(tool_use["id"], {})
+                if tool_use.get("name") not in SPAWN_TOOLS or outcome.get("errored"):
+                    continue
 
-    estimates = [estimate_tokens(chars, cfg) for _, chars, _, _ in content]
-    excess = total - sum(estimates)
-    ids = []
-    if excess > max(cfg.padding_min_tokens, cfg.padding_ratio * sum(estimates)):
-        ids.append(_add_segment(session, report, f"{prefix}.pad", SegmentKind.PADDING, excess))
-        sizes = estimates
-    else:
-        sizes = allocate(estimates, total)
+                sub_lines, _, _ = _subagent_lines(lines, tool_use, outcome, subagents)
+                pending.append((_role(tool_use), sub_lines))
 
-    for i, ((kind, _, ts, tool_use_id), tokens) in enumerate(zip(content, sizes)):
-        if tokens <= 0:
-            continue
-
-        sid = _add_segment(session, report, f"{prefix}.in{i}", kind, tokens)
-        ids.append(sid)
-        if kind is SegmentKind.TOOL_RESULT and tool_use_id:
-            results[tool_use_id] = (sid, ts)
-
-    return ids
+    return {role: min(values) for role, values in evidence.items()}
 
 
-def _hidden_prefix(session: Session, report: IngestReport, agent_id: str, role: str,
-                   first_prompt: int, first_estimate: int, first_pieces: int) -> str:
-    """Hidden prefix segment for an agent: reuse the role's segment when it fits."""
-    shared = f"hidden.{role}"
-    if shared in session.segments and first_prompt - session.segments[shared].tokens >= first_pieces:
-        return shared
-
-    sid = shared if shared not in session.segments else f"hidden.{agent_id}"
-    tokens = max(1, first_prompt - first_estimate)
-    report.hidden_tokens += tokens
-    return _add_segment(session, report, sid, SegmentKind.SYSTEM_PROMPT, tokens)
+def _role(spawn: dict) -> str:
+    return str((spawn.get("input") or {}).get("subagent_type") or "general-purpose")
 
 
 def _gap(report: IngestReport, on: str, kind: GapKind, start: float | None, prev_end: float | None) -> Gap:
@@ -739,12 +703,15 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                lines: list[dict], subagents: dict[str, tuple[list[dict], str]], *,
                parent_id: str | None = None, spawn: dict | None = None,
                spawn_call_id: str | None = None, spawn_end: float | None = None,
-               final_usage: dict | None = None, overhead: float = 0.0) -> None:
+               final_usage: dict | None = None, overhead: float = 0.0,
+               hidden_sizes: dict[str, int] | None = None) -> None:
     """Add one agent, its calls, its tool calls and (recursively) its subagents.
 
     subagents: spawn tool_use_id -> (transcript lines, agent id), for the whole session.
     final_usage: for a subagent, the final call's usage from the parent's tool result.
+    hidden_sizes: hidden prefix size per role, from _hidden_prefix_sizes().
     """
+    hidden_sizes = hidden_sizes or {}
     calls = split_calls(lines, report.skipped_lines)
     if not calls:
         raise IngestError(f"agent {agent_id!r}: transcript has no API calls")
@@ -765,7 +732,6 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     contents = [new_content(inp) for inp, _ in calls]
     compacted = [_compacted(inp) for inp, _ in calls]
     prompts = [r.prompt_tokens for r in records]
-    estimates = [sum(estimate_tokens(chars, cfg) for _, chars, _, _ in c) for c in contents]
     starts = [_last_ts(inp) or _ts(out[0]) for inp, out in calls]
     ends = [_last_ts(out) for _, out in calls]
     appends = [k > 0 and not compacted[k] and prompts[k] >= prompts[k - 1] for k in range(len(calls))]
@@ -783,8 +749,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     returned = [0] * len(calls)
     for k in range(len(calls) - 1):
         if appends[k + 1]:
-            growth = prompts[k + 1] - prompts[k]
-            returned[k] = min(outputs[k], max(0, growth - estimates[k + 1]))
+            returned[k] = min(outputs[k], prompts[k + 1] - prompts[k])
 
     # Subagents spawned by this agent. The parent waits on a subagent's last call:
     #   foreground: at the call receiving the spawn's tool_result (joins, by tool_use_id)
@@ -805,8 +770,8 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                 report.failed_launches += 1
                 continue
 
-            if tid in subagents:
-                sub_lines, sub_id = subagents[tid]
+            sub_lines, sub_id, dedicated = _subagent_lines(lines, tool_use, outcome, subagents)
+            if dedicated:
                 report.dedicated_subagents += 1
                 inline_copy = _inline_records(lines, tid)
                 if inline_copy:
@@ -815,17 +780,12 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                         report.source_disagreements += 1
                         _warn_disagreement(session.id, sub_id, tid, only_one, prompt_diff)
             else:
-                sub_lines = _inline_subagent(lines, tid, outcome)
-                if sub_lines is None:
-                    raise IngestError(f"spawn {tid!r} has no subagent transcript or inline record")
-
-                sub_id = outcome.get("agent_id") or f"sub-{tid}"
                 report.inline_subagents += 1
 
             sub_input = tool_use.get("input") or {}
-            _add_agent(session, report, cfg, sub_id, str(sub_input.get("subagent_type") or "general-purpose"),
-                       sub_lines, subagents, parent_id=agent_id, spawn=tool_use, spawn_call_id=cid,
-                       spawn_end=end, final_usage=outcome.get("usage"), overhead=overhead)
+            _add_agent(session, report, cfg, sub_id, _role(tool_use), sub_lines, subagents, parent_id=agent_id,
+                       spawn=tool_use, spawn_call_id=cid, spawn_end=end, final_usage=outcome.get("usage"),
+                       overhead=overhead, hidden_sizes=hidden_sizes)
             spawned[tid] = sub_id
             last = session.llm_calls_of(sub_id)[-1]
             if sub_input.get("run_in_background") or outcome.get("async"):
@@ -841,38 +801,50 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     ]
 
     # Build the calls.
-    results: dict[str, tuple[str, float | None]] = {}
+    hidden = None
+    if role in hidden_sizes and prompts[0] >= hidden_sizes[role]:
+        hidden = f"hidden.{role}"
+        if hidden not in session.segments:
+            _add_segment(session, hidden, SegmentKind.SYSTEM_PROMPT, hidden_sizes[role])
+            report.hidden_tokens += hidden_sizes[role]
+            report.shared_roles += 1
+
+    answered = set()                                 # tool_use_ids with a tool_result
+    results: dict[str, tuple[str | None, float | None]] = {}
     prompt: tuple[str, ...] = ()
-    hidden = ""
     epoch = 0
     for k, cid in enumerate(ids):
         content = contents[k]
-        if k == 0:
-            hidden = _hidden_prefix(session, report, agent_id, role, prompts[0], estimates[0], len(content))
-            body = _add_content(session, report, cfg, cid, content, prompts[0] - session.segments[hidden].tokens,
-                                results)
-            prompt = (hidden, *body)
-        elif appends[k]:
-            tail = []
-            if returned[k - 1] > 0:
-                tail.append(f"{ids[k - 1]}.out")
+        if k == 0 or not appends[k]:
+            # A first call, or the first call after a compaction: the hidden prefix
+            # (when known and it fits), then one segment for the rest.
+            if k > 0:
+                epoch += 1
+                report.compactions += 1
 
-            growth = prompts[k] - prompts[k - 1]
-            tail += _add_content(session, report, cfg, cid, content, growth - returned[k - 1], results)
-            prompt = (*prompt, *tail)
+            head = (hidden,) if hidden is not None and prompts[k] >= session.segments[hidden].tokens else ()
+            new_tokens = prompts[k] - sum(session.segments[s].tokens for s in head)
+            prompt = head
         else:
-            # Compaction: the context restarts from the hidden prefix.
-            epoch += 1
-            report.compactions += 1
-            room = prompts[k] - session.segments[hidden].tokens
-            if room < 0:
-                raise IngestError(f"call {cid}: prompt after compaction is smaller than the hidden prefix")
+            # Extends the previous prompt: the previous output coming back, then what's new.
+            if returned[k - 1] > 0:
+                prompt = (*prompt, f"{ids[k - 1]}.out")
 
-            prompt = (hidden, *_add_content(session, report, cfg, cid, content, room, results))
+            new_tokens = prompts[k] - prompts[k - 1] - returned[k - 1]
+
+        new_segment = None
+        if new_tokens > 0:
+            new_segment = _add_segment(session, f"{cid}.in", _content_kind(content), new_tokens)
+            prompt = (*prompt, new_segment)
+
+        for kind, ts, tool_use_id in content:
+            if kind is SegmentKind.TOOL_RESULT and tool_use_id:
+                answered.add(tool_use_id)
+                results[tool_use_id] = (new_segment, ts)
 
         output_segment = None
         if returned[k] > 0:
-            output_segment = _add_segment(session, report, f"{cid}.out", SegmentKind.ASSISTANT_OUTPUT, returned[k])
+            output_segment = _add_segment(session, f"{cid}.out", SegmentKind.ASSISTANT_OUTPUT, returned[k])
 
         session.add_llm_call(LLMCall(
             id=cid,
@@ -896,10 +868,10 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     # Tool calls issued by this agent.
     for (_, out), cid, end in zip(calls, ids, ends):
         for tool_use in _tool_uses(out):
-            result_segment, result_ts = results.get(tool_use["id"], (None, None))
-            if result_segment is None:
+            if tool_use["id"] not in answered:
                 report.unanswered_tool_uses += 1
 
+            result_segment, result_ts = results.get(tool_use["id"], (None, None))
             duration = None
             if result_ts is not None and end is not None:
                 duration = max(0.0, result_ts - end)
@@ -963,8 +935,8 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
         return (_gap(report, spawn_call_id, GapKind.SPAWN, starts[0], spawn_end),)
 
     prev = ids[k - 1]
-    has_user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _, _ in content)
-    results = [(ts, tool_use_id) for kind, _, ts, tool_use_id in content if kind is SegmentKind.TOOL_RESULT]
+    has_user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _ in content)
+    results = [(ts, tool_use_id) for kind, ts, tool_use_id in content if kind is SegmentKind.TOOL_RESULT]
     joined = [joins[tool_use_id] for _, tool_use_id in results if tool_use_id in joins] + notified
     other_results = [(ts, tool_use_id) for ts, tool_use_id in results if tool_use_id not in joins]
     other_result_times = [ts for ts, _ in other_results if ts is not None]
@@ -1023,7 +995,9 @@ def build_session(session_id: str, main: str | Path,
     else:
         overhead = 0.0
 
-    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines, overhead=overhead)
+    hidden_sizes = _hidden_prefix_sizes(main_lines, sub_lines)
+    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines, overhead=overhead,
+               hidden_sizes=hidden_sizes)
 
     # A call can't read more from the cache than it shares with the previous call
     # of its agent (or, for a first call, its hidden prefix).
@@ -1031,11 +1005,12 @@ def build_session(session_id: str, main: str | Path,
         prev = None
         for call in session.llm_calls_of(agent.id):
             if prev is None:
-                shared = session.segments[call.input_segments[0]].tokens
+                first = call.input_segments[0] if call.input_segments else None
+                shared = session.segments[first].tokens if first and first.startswith("hidden.") else 0
             else:
                 shared = session.shared_prefix_tokens(prev.input_segments, call.input_segments)
 
-            if call.recorded.cache_read_input_tokens > shared + cfg.cache_check_slack:
+            if call.recorded.cache_read_input_tokens > shared:
                 report.cache_read_above_structure += 1
 
             prev = call

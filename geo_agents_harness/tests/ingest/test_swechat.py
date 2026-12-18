@@ -44,7 +44,7 @@ def snapshot(tmp_path):
 
 
 def test_index_ingests_session_with_metadata(snapshot):
-    s, rep = SweChatIndex(snapshot).ingest("s-ok", IngestConfig(chars_per_token=1.0, min_calibration_steps=0))
+    s, rep = SweChatIndex(snapshot).ingest("s-ok", IngestConfig(min_calibration_steps=0))
     assert s.source == "swe-chat"
     assert set(s.agents) == {"main", "agent-abc"}
     assert s.metadata["repo_url"] == "https://github.com/o/r1"

@@ -4,7 +4,7 @@ from collections import Counter
 import ctok
 import pytest
 
-from replay.ingest import IngestConfig, IngestError, allocate, build_session
+from replay.ingest import IngestConfig, IngestError, build_session
 from replay.ingest.claude_code import read_lines, tokenizer_version, wrapper_overhead
 from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
 
@@ -12,9 +12,9 @@ from .helpers import (
     agent_progress, assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
 )
 
-# 1 char = 1 token, so sizes are easy to check by hand. The test sessions' main agents make
-# only a few calls, too few to fit the subagent output overhead on, so that minimum is off.
-CFG = IngestConfig(chars_per_token=1.0, min_calibration_steps=0)
+# The test sessions' main agents make only a few calls, too few to fit the subagent output
+# overhead on, so that minimum is off.
+CFG = IngestConfig(min_calibration_steps=0)
 
 
 def sizes(session, call_id):
@@ -33,15 +33,6 @@ def assert_exact(session):
     issues = validate(session)
     assert errors(issues) == [], issues
     assert not [i for i in issues if i.code.endswith("token_mismatch")], issues
-
-
-# --------------------------------------------------------------------------- token splitting
-
-def test_allocate_sums_exactly():
-    assert allocate([1, 1, 1], 10) == [4, 3, 3]
-    assert sum(allocate([5, 3, 2], 7)) == 7
-    assert allocate([1, 2], 0) == [0, 0]
-    assert allocate([0, 0], 4) == [2, 2]
 
 
 # --------------------------------------------------------------------------- reading lines
@@ -64,16 +55,25 @@ def test_streamed_lines_merge_and_synthetic_skipped(tmp_path):
     assert s.metadata["cwd"] == "/repo"
 
 
-def test_meta_and_reminder_text_is_injected(tmp_path):
+def test_new_content_is_one_segment_labeled_by_its_kinds(tmp_path):
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "<system-reminder>todo list changed</system-reminder>"),
         user_text(0, "caveat text", isMeta=True),
-        user_text(1, "fix the bug"),
-        assistant(2, "m1", [text("ok")], usage(10, 0, 100, 5)),
+        assistant(1, "m1", [tool_use("t1")], usage(10, 0, 100, 5)),
+        tool_results(2, ("t1", "y" * 40)),
+        user_text(2, "<system-reminder>a file changed</system-reminder>"),
+        assistant(3, "m2", [tool_use("t2")], usage(0, 110, 50, 5)),
+        user_text(4, "<system-reminder>only a reminder</system-reminder>"),
+        assistant(5, "m3", [text("ok")], usage(0, 160, 30, 5)),
+        user_text(9, "now fix the bug"),
+        assistant(10, "m4", [text("ok")], usage(0, 190, 40, 5)),
     ])
     s, _ = build_session("s", path, config=CFG)
-    kinds = [kind for _, kind, _ in sizes(s, "main/0")[1:]]
-    assert kinds == ["injected", "injected", "user_prompt"]
+    assert_exact(s)
+    assert sizes(s, "main/0") == [("main/0.in", "injected", 110)]          # no cache read: no hidden prefix
+    assert sizes(s, "main/1")[-1] == ("main/1.in", "tool_result", 45)       # 50 growth - 5 returned output
+    assert sizes(s, "main/2")[-1] == ("main/2.in", "injected", 25)
+    assert sizes(s, "main/3")[-1] == ("main/3.in", "user_prompt", 35)
 
 
 def test_inline_sidechain_lines_skipped_in_main(tmp_path):
@@ -105,23 +105,20 @@ def main_only(tmp_path):
 def test_segments_and_exact_totals(main_only):
     s, report = build_session("s1", main_only, config=CFG)
     assert_exact(s)
-    assert sizes(s, "main/0") == [
-        ("hidden.main", "system_prompt", 12000),
-        ("main/0.in0", "user_prompt", 100),
-    ]
-    assert sizes(s, "main/1")[2:] == [
+    assert sizes(s, "main/0") == [("main/0.in", "user_prompt", 12100)]
+    assert sizes(s, "main/1") == [
+        ("main/0.in", "user_prompt", 12100),
         ("main/0.out", "assistant_output", 150),
-        ("main/1.in0", "tool_result", 400),
+        ("main/1.in", "tool_result", 400),
     ]
-    assert sizes(s, "main/2")[4:] == [
+    # growth 1120 = 80 returned output + 1040 new (the prompt plus anything the transcript doesn't show)
+    assert sizes(s, "main/2")[-2:] == [
         ("main/1.out", "assistant_output", 80),
-        ("main/2.pad", "padding", 1000),
-        ("main/2.in0", "user_prompt", 40),
+        ("main/2.in", "user_prompt", 1040),
     ]
     assert s.llm_calls["main/0"].output_segment == "main/0.out"
     assert s.llm_calls["main/2"].output_segment is None              # last call: nothing comes back
-    assert report.padding_tokens == 1000
-    assert report.hidden_tokens == 12000
+    assert report.hidden_tokens == 0
     assert report.calls == 3
     assert report.cache_read_above_structure == 0
 
@@ -138,25 +135,37 @@ def test_gaps_and_tool_calls(main_only):
 
     tc = s.tool_calls["t1"]
     assert tc.issued_by == "main/0"
-    assert tc.result_segment == "main/1.in0"
+    assert tc.result_segment == "main/1.in"
     assert tc.recorded_duration_s == pytest.approx(2.0)
     assert tc.input == {"command": "ls"}
 
 
-def test_stripped_output_shrinks_assistant_segment(tmp_path):
-    # growth 450 < output 150 + tool result 400: only 50 of the output came back.
+def test_returned_output_capped_at_growth(tmp_path):
+    # growth 100 < output 150: only 100 of the output can have come back, and nothing else is new.
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [tool_use("t1")], usage(100, 0, 12000, 150)),
         tool_results(5, ("t1", "y" * 400)),
-        assistant(7, "m2", [text("done")], usage(0, 12100, 450, 80)),
+        assistant(7, "m2", [text("done")], usage(0, 12100, 100, 80)),
     ])
-    s, _ = build_session("s", path, config=CFG)
+    s, report = build_session("s", path, config=CFG)
     assert_exact(s)
-    assert sizes(s, "main/1")[2:] == [
-        ("main/0.out", "assistant_output", 50),
-        ("main/1.in0", "tool_result", 400),
-    ]
+    assert sizes(s, "main/1")[1:] == [("main/0.out", "assistant_output", 100)]
+    assert s.tool_calls["t1"].result_segment is None                 # its tokens aren't separable
+    assert report.unanswered_tool_uses == 0
+
+
+def test_hidden_prefix_from_first_call_cache_read(tmp_path):
+    # The first call read 12000 cached tokens: that prefix was shared with an earlier prompt.
+    path = write(tmp_path / "t.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [text("ok")], usage(100, 12000, 0, 50)),
+    ])
+    s, report = build_session("s", path, config=CFG)
+    assert_exact(s)
+    assert sizes(s, "main/0") == [("hidden.main", "system_prompt", 12000), ("main/0.in", "user_prompt", 100)]
+    assert report.hidden_tokens == 12000
+    assert report.shared_roles == 1
 
 
 def test_compaction_starts_new_epoch(tmp_path):
@@ -173,11 +182,24 @@ def test_compaction_starts_new_epoch(tmp_path):
     assert s.llm_calls["main/1"].context_epoch == 1
     assert report.compactions == 1
     assert s.llm_calls["main/0"].output_segment is None              # output didn't survive compaction
-    assert sizes(s, "main/1") == [
-        ("hidden.main", "system_prompt", 12000),
-        ("main/1.in0", "compaction_summary", 500),
-        ("main/1.in1", "user_prompt", 20),
-    ]
+
+    # The post-compaction call read 12000 cached tokens: that is the hidden prefix, and the
+    # first call (12100 tokens) starts with it too.
+    assert sizes(s, "main/0") == [("hidden.main", "system_prompt", 12000), ("main/0.in", "user_prompt", 100)]
+    assert sizes(s, "main/1") == [("hidden.main", "system_prompt", 12000), ("main/1.in", "user_prompt", 520)]
+
+
+def test_compaction_without_cache_read_shares_nothing(tmp_path):
+    path = write(tmp_path / "t.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [text("ok")], usage(100, 0, 12000, 150)),
+        {"type": "system", "subtype": "compact_boundary", "timestamp": "2026-03-01T12:00:10.000Z"},
+        user_text(11, "s" * 500, isCompactSummary=True),
+        assistant(22, "m2", [text("ok")], usage(520, 0, 12000, 10)),
+    ])
+    s, _ = build_session("s", path, config=CFG)
+    assert_exact(s)
+    assert sizes(s, "main/1") == [("main/1.in", "compaction_summary", 12520)]
 
 
 def test_shrinking_context_without_compaction_is_invalid(tmp_path):
@@ -253,10 +275,7 @@ def test_subagent_structure_and_gaps(tmp_path):
     assert agent.parent_id == "main"
     assert agent.spawned_by_tool_call == "sp1"
     assert agent.isolation is SandboxKind.SHARED
-    assert sizes(s, "agent-abc/0") == [
-        ("hidden.Explore", "system_prompt", 1500),
-        ("agent-abc/0.in0", "user_prompt", 90),
-    ]
+    assert sizes(s, "agent-abc/0") == [("agent-abc/0.in", "user_prompt", 1590)]
 
     (spawn,) = s.llm_calls["agent-abc/0"].gaps
     assert (spawn.on, spawn.kind, spawn.gap_s) == ("main/0", GapKind.SPAWN, pytest.approx(0.5))
@@ -294,10 +313,12 @@ def test_parallel_subagents_share_hidden_prefix(tmp_path):
         assistant(12, "m2", [text("done")], usage(0, 12100, 260, 30)),
     ])
     subagents = {}
-    for tool_use_id, start in (("sp1", 3.2), ("sp2", 3.3)):
+    # sp2's first call read 1500 cached tokens that sp1 wrote: the Explore hidden prefix.
+    for tool_use_id, start, first_usage in (("sp1", 3.2, usage(90, 0, 1500, 50)),
+                                            ("sp2", 3.3, usage(90, 1500, 0, 50))):
         path = write(tmp_path / f"{tool_use_id}.jsonl", [
             user_text(start, "t" * 90, isSidechain=True),
-            assistant(start + 2, f"{tool_use_id}-x1", [text("ok")], usage(90, 0, 1500, 50), isSidechain=True),
+            assistant(start + 2, f"{tool_use_id}-x1", [text("ok")], first_usage, isSidechain=True),
         ])
         subagents[tool_use_id] = (path, None)
 
@@ -398,12 +419,12 @@ def test_background_subagent_without_notification_has_no_join(tmp_path):
 
 # --------------------------------------------------------------------------- inline subagents
 
-def _inline_records(tid, start):
+def _inline_records(tid, start, first_cache_read=0):
     """Two inline subagent calls (a Grep, then a Read) as forwarded into the parent."""
     return [
         agent_progress(tid, user_text(start, "t" * 90)),
         agent_progress(tid, assistant(start + 1, f"{tid}-x1", [tool_use(f"{tid}-g1", "Grep")],
-                                      usage(90, 0, 1500, 1))),
+                                      usage(90, first_cache_read, 1500 - first_cache_read, 1))),
         agent_progress(tid, tool_results(start + 1.5, (f"{tid}-g1", "r" * 2000))),
         agent_progress(tid, assistant(start + 3, f"{tid}-x2", [tool_use(f"{tid}-r1", "Read")],
                                       usage(0, 1590, 2050, 1))),
@@ -442,7 +463,7 @@ def test_inline_subagent_from_progress_records(tmp_path):
 
 def test_parallel_inline_subagents_are_separated(tmp_path):
     records_1 = _inline_records("sp1", 3.5)
-    records_2 = _inline_records("sp2", 3.6)
+    records_2 = _inline_records("sp2", 3.6, first_cache_read=1500)     # read the prefix sp1 cached
     interleaved = [line for pair in zip(records_1, records_2) for line in pair]
     main = write(tmp_path / "main.jsonl", [
         user_text(0, "x" * 100),
@@ -461,7 +482,8 @@ def test_parallel_inline_subagents_are_separated(tmp_path):
 
     joins = sorted(g.on for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
     assert joins == ["agent-sp1/2", "agent-sp2/2"]
-    assert s.llm_calls["agent-sp2/0"].input_segments[0] == "hidden.Explore"     # shared with sp1
+    assert s.llm_calls["agent-sp1/0"].input_segments[0] == "hidden.Explore"     # shared, revealed by sp2
+    assert s.llm_calls["agent-sp2/0"].input_segments[0] == "hidden.Explore"
 
 
 def test_inline_subagent_without_final_usage_raises(tmp_path):
@@ -655,3 +677,20 @@ def test_repeated_line_rejects_transcript(tmp_path):
     ])
     with pytest.raises(IngestError, match="repeats uuid u1"):
         build_session("s", path, config=CFG)
+
+
+def test_subagents_without_cache_evidence_share_nothing(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore"),
+                            tool_use("sp2", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *_inline_records("sp1", 3.5),
+        *_inline_records("sp2", 3.6),
+        spawn_result(9, "sp1", "a" * 100, final_usage=usage(0, 3640, 350, 450)),
+        spawn_result(9.5, "sp2", "b" * 100, final_usage=usage(0, 3640, 350, 400)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 260, 30)),
+    ])
+    s, report = build_session("s", main, config=CFG)
+    assert_exact(s)
+    assert "hidden.Explore" not in s.segments
+    assert report.shared_roles == 0
