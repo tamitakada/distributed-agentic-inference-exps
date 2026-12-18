@@ -72,10 +72,12 @@ def task_notification(t, agent_id):
                         f"<summary>Agent finished</summary>\n</task-notification>")
 
 
-def assistant(t, msg_id, blocks, u, model="claude-opus-4-6", **extra):
-    return {"type": "assistant", "timestamp": ts(t), "requestId": f"req-{msg_id}",
-            "message": {"id": msg_id, "model": model, "role": "assistant", "content": blocks, "usage": u},
-            **extra}
+def assistant(t, msg_id, blocks, u, model="claude-opus-4-6", stop_reason="end_turn", **extra):
+    message = {"id": msg_id, "model": model, "role": "assistant", "content": blocks, "usage": u}
+    if stop_reason is not None:
+        message["stop_reason"] = stop_reason
+
+    return {"type": "assistant", "timestamp": ts(t), "requestId": f"req-{msg_id}", "message": message, **extra}
 
 
 def tool_use(tid, name="Bash", **inp):

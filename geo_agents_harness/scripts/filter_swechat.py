@@ -27,6 +27,8 @@ A session is usable when ALL of these hold:
     no_context_rewrites   no call's prompt is smaller than the previous call's without a
                           compaction in between
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
+    outputs_final         every main-agent call ends with a stop_reason; without one, its output
+                          count is from the start of streaming, not final
     timestamps_complete   every user/assistant line has a parseable timestamp
     min_requests          >= --min-requests API calls in the main transcript
     tools_paired          unmatched tool_use blocks (no tool_result) <= --max-unmatched-tools
@@ -87,7 +89,7 @@ REASON_COLUMNS = [
 
 FUNNEL_ORDER = [
     "claude_code", "transcript_present", "parses", "unique_lines", "no_context_rewrites", "usage_complete",
-    "timestamps_complete",
+    "outputs_final", "timestamps_complete",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
 ]
 
@@ -142,6 +144,7 @@ class TranscriptStats:
     bad_json: int = 0
     repeated_lines: int = 0           # lines whose uuid already appeared in this file
     context_rewrites: int = 0         # calls whose prompt shrank with no compaction before them
+    calls_without_stop: int = 0       # calls with no stop_reason on any of their lines
     api_calls: int = 0
     synthetic_calls: int = 0          # Claude Code's local error messages (model "<synthetic>")
     calls_missing_usage: int = 0
@@ -175,6 +178,7 @@ def parse_transcript(path: Path) -> TranscriptStats:
     tool_uses: dict[str, dict] = {}
     results: set[str] = set()
     seen_uuids: set[str] = set()
+    stopped: dict[str, bool] = {}           # call key -> a line of the call has a stop_reason
     compacted_before: dict[str, bool] = {}  # call key -> a compaction came before the call
     compaction_pending = False
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -234,6 +238,8 @@ def parse_transcript(path: Path) -> TranscriptStats:
                     usage = msg.get("usage")
                     if usage or key not in calls:
                         calls[key] = usage or {}
+
+                    stopped[key] = stopped.get(key, False) or bool(msg.get("stop_reason"))
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
                         tool_uses[b["id"]] = b
@@ -245,6 +251,7 @@ def parse_transcript(path: Path) -> TranscriptStats:
                             st.spawn_results[b["tool_use_id"]] = spawn_result(b, obj.get("toolUseResult"))
 
     st.api_calls = len(calls)
+    st.calls_without_stop = sum(1 for done in stopped.values() if not done)
     prompts = [(prompt_tokens(u), compacted_before.get(k, False)) for k, u in calls.items()]
     st.context_rewrites = count_shrinks(prompts)
     st.calls_missing_usage = sum(
@@ -354,6 +361,8 @@ def evaluate(job: Job) -> dict:
     ok = transcript_ok(main, job.max_unmatched)
     row.update(ok)
     row["min_requests"] = main.api_calls >= job.min_requests
+    row["outputs_final"] = main.calls_without_stop == 0
+    row["calls_without_stop"] = main.calls_without_stop
     row.update({
         "n_requests": main.api_calls, "n_tool_uses": main.tool_uses,
         "unmatched_tool_uses": main.unmatched_tool_uses, "bad_json": main.bad_json,

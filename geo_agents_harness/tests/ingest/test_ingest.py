@@ -694,3 +694,33 @@ def test_subagents_without_cache_evidence_share_nothing(tmp_path):
     assert_exact(s)
     assert "hidden.Explore" not in s.segments
     assert report.shared_roles == 0
+
+
+def test_main_call_without_stop_reason_rejects_session(tmp_path):
+    # Its output count is from the start of streaming, not final.
+    path = write(tmp_path / "t.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [text("a long answer " * 50)], usage(100, 0, 12000, 8), stop_reason=None),
+        user_text(9, "thanks"),
+        assistant(10, "m2", [text("ok")], usage(0, 12100, 20, 5)),
+    ])
+    with pytest.raises(IngestError, match="no stop_reason"):
+        build_session("s", path, config=CFG)
+
+
+def test_subagent_calls_without_stop_reason_are_estimated_not_rejected(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 1590, 2050, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    sub = write(tmp_path / "sub.jsonl", [
+        user_text(3.5, "t" * 90, isSidechain=True),
+        assistant(4, "x1", [tool_use("g1", "Grep")], usage(90, 0, 1500, 1), stop_reason=None, isSidechain=True),
+        tool_results(4.5, ("g1", "r" * 2000), isSidechain=True),
+        assistant(9, "x2", [text("found")], usage(0, 1590, 2050, 3), stop_reason=None, isSidechain=True),
+    ])
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    assert_exact(s)
+    assert report.estimated_outputs == 1

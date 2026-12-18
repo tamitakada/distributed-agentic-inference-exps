@@ -22,9 +22,12 @@ def ts(i):
     return f"2026-03-01T12:00:{i:02d}.000Z"
 
 
-def assistant(i, msg_id, blocks, usage=USAGE, model="claude-x"):
-    return {"type": "assistant", "timestamp": ts(i), "requestId": f"req_{msg_id}",
-            "message": {"id": msg_id, "model": model, "role": "assistant", "content": blocks, "usage": usage}}
+def assistant(i, msg_id, blocks, usage=USAGE, model="claude-x", stop_reason="end_turn"):
+    message = {"id": msg_id, "model": model, "role": "assistant", "content": blocks, "usage": usage}
+    if stop_reason is not None:
+        message["stop_reason"] = stop_reason
+
+    return {"type": "assistant", "timestamp": ts(i), "requestId": f"req_{msg_id}", "message": message}
 
 
 def user(i, blocks):
@@ -212,6 +215,11 @@ def snapshot(tmp_path):
         [inline(3, "in4", "w1"), inline(4, "in4", "w2", usage=small)],
     ))
 
+    # A main-agent call without a stop_reason has a non-final output count: invalid.
+    unfinished = simple_transcript()
+    del unfinished[-1]["message"]["stop_reason"]
+    add("bad_unfinished_output", unfinished)
+
     # Any undecodable line rejects the session, at the end of the file or mid-file.
     add("ok_bad_tail", simple_transcript())
     with open(root / "transcripts" / "ok_bad_tail.jsonl", "a") as f:
@@ -248,8 +256,8 @@ def test_usable_set(snapshot, tmp_path):
     assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_inline",
                       "ok_failed_launch", "ok_background_dedicated", "ok_mixed", "ok_shrink_after_compaction"}
     assert summary["usable_sessions"] == 9
-    assert summary["total_sessions"] == 31
-    assert summary["claude_code_sessions"] == 30
+    assert summary["total_sessions"] == 32
+    assert summary["claude_code_sessions"] == 31
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -381,3 +389,12 @@ def test_context_shrink_rejects_unless_compacted(snapshot, tmp_path):
     assert row.loc["ok_shrink_after_compaction", "no_context_rewrites"] in (True, 1)
     assert row.loc["bad_inline_shrink", "inline_rewrites"] == 1
     assert row.loc["bad_inline_shrink", "subagents_valid"] in (False, 0)
+
+
+def test_main_call_without_stop_reason_rejects_session(snapshot, tmp_path):
+    df, _, usable = run(snapshot, tmp_path)
+    row = df.set_index("session_id")
+    assert "bad_unfinished_output" not in usable
+    assert row.loc["bad_unfinished_output", "outputs_final"] in (False, 0)
+    assert row.loc["bad_unfinished_output", "calls_without_stop"] == 1
+    assert row.loc["ok_plain", "outputs_final"] in (True, 1)

@@ -15,6 +15,13 @@ Transcript lines used
   ``isCompactSummary: true`` mark a context compaction.
 * ``attachment`` lines: content attached to the prompt (files, reminders).
 
+Main-agent output counts
+------------------------
+A main-agent call whose response has no ``stop_reason`` didn't finish streaming
+as recorded, so its output_tokens isn't final. Such a session is invalid
+(IngestError). Subagent calls are different: their counts are never final in
+the traces, so they are estimated (see below).
+
 How prompts are built
 ---------------------
 Segment sizes come only from recorded token counts:
@@ -119,10 +126,8 @@ class IngestError(ValueError):
 
 @dataclass
 class IngestConfig:
-    # Fitting the wrapper overhead for subagent output estimates: main-agent
-    # tool-loop steps whose call produced at least calibration_min_output
-    # tokens; a session with subagents needs min_calibration_steps of them.
-    calibration_min_output: int = 20
+    # A session with subagents needs at least this many main-agent tool-loop
+    # steps to fit the wrapper overhead (for subagent output estimates) on.
     min_calibration_steps: int = 10
 
 
@@ -568,8 +573,7 @@ class ToolLoopStep:
 
 
 def tool_loop_steps(main_lines: list[dict], cfg: IngestConfig) -> list[ToolLoopStep]:
-    """The main agent's tool-loop steps: no user prompt or compaction in between, growth >= 0,
-    and at least cfg.calibration_min_output output tokens."""
+    """The main agent's tool-loop steps: no user prompt or compaction in between, and growth >= 0."""
     calls = split_calls(main_lines, Counter())
     steps = []
     for k in range(len(calls) - 1):
@@ -583,9 +587,6 @@ def tool_loop_steps(main_lines: list[dict], cfg: IngestConfig) -> list[ToolLoopS
         growth = next_record.prompt_tokens - record.prompt_tokens
         user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _ in new_content(next_inp))
         if _compacted(next_inp) or user_prompt or growth < 0:
-            continue
-
-        if record.output_tokens < cfg.calibration_min_output:
             continue
 
         version = tokenizer_version(_message(out[0]).get("model"))
@@ -732,6 +733,10 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     contents = [new_content(inp) for inp, _ in calls]
     compacted = [_compacted(inp) for inp, _ in calls]
     prompts = [r.prompt_tokens for r in records]
+    if parent_id is None:
+        for (_, out), cid in zip(calls, ids):
+            if not any(_message(line).get("stop_reason") for line in out):
+                raise IngestError(f"call {cid}: no stop_reason, so its output count isn't final")
     starts = [_last_ts(inp) or _ts(out[0]) for inp, out in calls]
     ends = [_last_ts(out) for _, out in calls]
     appends = [k > 0 and not compacted[k] and prompts[k] >= prompts[k - 1] for k in range(len(calls))]
