@@ -51,6 +51,19 @@ Those records stop before the subagent's final call, so a final call is added
 from the parent's tool_result (``toolUseResult.usage``, with the result text as
 its output and the result's timestamp as its end).
 
+Subagent output tokens: Claude Code records a subagent call's usage from the
+start of streaming, so its output_tokens isn't final (in dedicated transcripts
+and inline records alike). Every subagent call except the final one gets an
+estimate, marked ``output_estimated``:
+
+  (a) the next call's prompt growth minus its new content, when the next call
+      extends this one's context; otherwise
+  (b) the call's output characters divided by the main agent's characters per
+      output token in the same session.
+
+Never below the recorded (partial) count. The final call's output comes from
+the parent's tool result when its prompt matches.
+
 When a subagent has both, the dedicated transcript is used. If the inline copy
 disagrees with it, a WARNING is printed with the diff size: calls present in
 only one source, plus the total prompt-token difference on calls in both.
@@ -121,6 +134,8 @@ class IngestReport:
     dedicated_subagents: int = 0
     inline_subagents: int = 0
     source_disagreements: int = 0           # subagents whose dedicated and inline copies differ
+    estimated_outputs: int = 0              # subagent calls whose output_tokens is an estimate
+    output_chars_per_token: float = 0.0     # main agent's ratio, used for estimate (b)
     cache_read_above_structure: int = 0
     skipped_lines: Counter = field(default_factory=Counter)
 
@@ -455,6 +470,47 @@ def _notified_agents(input_lines: list[dict]) -> list[str]:
     return agent_ids
 
 
+def _output_chars(assistant_lines: list[dict]) -> int:
+    """Characters a call generated: text, thinking and tool_use inputs."""
+    total = 0
+    for line in assistant_lines:
+        for block in _message(line).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+
+            if block.get("type") == "text":
+                total += len(block.get("text") or "")
+            elif block.get("type") == "thinking":
+                total += len(block.get("thinking") or "")
+            elif block.get("type") == "tool_use":
+                total += len(json.dumps(block.get("input") or {}))
+
+    return total
+
+
+def output_chars_per_token(lines: list[dict], cfg: IngestConfig) -> float:
+    """The main agent's generated characters per recorded output token.
+
+    Falls back to cfg.chars_per_token when the transcript has no output to measure.
+    """
+    chars = 0
+    tokens = 0
+    for _, out in split_calls(lines, Counter()):
+        usage = {}
+        for line in out:
+            if _message(line).get("usage"):
+                usage = _message(line)["usage"]
+
+        if isinstance(usage.get("output_tokens"), int) and usage["output_tokens"] > 0:
+            chars += _output_chars(out)
+            tokens += usage["output_tokens"]
+
+    if chars == 0 or tokens == 0:
+        return cfg.chars_per_token
+
+    return chars / tokens
+
+
 def _record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
     """Usage of a call: the last streamed line that carries usage has the final counts."""
     usage = {}
@@ -570,10 +626,12 @@ def _gap(report: IngestReport, on: str, kind: GapKind, start: float | None, prev
 def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_id: str, role: str,
                lines: list[dict], subagents: dict[str, tuple[list[dict], str]], *,
                parent_id: str | None = None, spawn: dict | None = None,
-               spawn_call_id: str | None = None, spawn_end: float | None = None) -> None:
+               spawn_call_id: str | None = None, spawn_end: float | None = None,
+               final_usage: dict | None = None, chars_per_output_token: float = 3.5) -> None:
     """Add one agent, its calls, its tool calls and (recursively) its subagents.
 
     subagents: spawn tool_use_id -> (transcript lines, agent id), for the whole session.
+    final_usage: for a subagent, the final call's usage from the parent's tool result.
     """
     calls = split_calls(lines, report.skipped_lines)
     if not calls:
@@ -601,11 +659,18 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     appends = [k > 0 and not compacted[k] and prompts[k] >= prompts[k - 1] for k in range(len(calls))]
 
     # How much of each call's output comes back into the next call's prompt.
+    outputs = [r.output_tokens for r in records]
+    estimated = [False] * len(calls)
+    if parent_id is not None:
+        outputs, estimated = _subagent_outputs(records, calls, prompts, estimates, appends, final_usage,
+                                               chars_per_output_token)
+        report.estimated_outputs += sum(estimated)
+
     returned = [0] * len(calls)
     for k in range(len(calls) - 1):
         if appends[k + 1]:
             growth = prompts[k + 1] - prompts[k]
-            returned[k] = min(records[k].output_tokens, max(0, growth - estimates[k + 1]))
+            returned[k] = min(outputs[k], max(0, growth - estimates[k + 1]))
 
     # Subagents spawned by this agent. The parent waits on a subagent's last call:
     #   foreground: at the call receiving the spawn's tool_result (joins, by tool_use_id)
@@ -646,7 +711,8 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             sub_input = tool_use.get("input") or {}
             _add_agent(session, report, cfg, sub_id, str(sub_input.get("subagent_type") or "general-purpose"),
                        sub_lines, subagents, parent_id=agent_id, spawn=tool_use, spawn_call_id=cid,
-                       spawn_end=end)
+                       spawn_end=end, final_usage=outcome.get("usage"),
+                       chars_per_output_token=chars_per_output_token)
             spawned[tid] = sub_id
             last = session.llm_calls_of(sub_id)[-1]
             if sub_input.get("run_in_background") or outcome.get("async"):
@@ -709,7 +775,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             agent_id=agent_id,
             seq=k,
             input_segments=prompt,
-            output_tokens=records[k].output_tokens,
+            output_tokens=outputs[k],
             output_segment=output_segment,
             gaps=_call_gaps(report, k, ids, content, starts, ends, joins, notified[k], spawn_call_id,
                             spawn_end),
@@ -718,6 +784,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             recorded_end=ends[k],
             model=_message(calls[k][1][0]).get("model"),
             context_epoch=epoch,
+            output_estimated=estimated[k],
         ))
         report.calls += 1
         report.prompt_tokens += prompts[k]
@@ -744,6 +811,35 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                 spawns_agent=spawned.get(tool_use["id"]),
                 background=tool_use["id"] in background_spawns,
             ))
+
+
+def _subagent_outputs(records: list[LLMCallRecord], calls: list[tuple[list[dict], list[dict]]],
+                      prompts: list[int], estimates: list[int], appends: list[bool],
+                      final_usage: dict | None, chars_per_output_token: float) -> tuple[list[int], list[bool]]:
+    """Output tokens for a subagent's calls, and which of them are estimates."""
+    outputs = []
+    estimated = []
+    last = len(calls) - 1
+    for k, record in enumerate(records):
+        if k == last and isinstance(final_usage, dict) and isinstance(final_usage.get("output_tokens"), int):
+            final_prompt = sum(final_usage.get(f) or 0 for f in USAGE_FIELDS[:3])
+            if final_prompt == prompts[k]:
+                outputs.append(final_usage["output_tokens"])
+                estimated.append(False)
+                continue
+
+        if k < last and appends[k + 1]:
+            guess = prompts[k + 1] - prompts[k] - estimates[k + 1]
+        else:
+            guess = 0
+
+        if guess <= 0:
+            guess = math.ceil(_output_chars(calls[k][1]) / chars_per_output_token)
+
+        outputs.append(max(1, record.output_tokens, guess))
+        estimated.append(True)
+
+    return outputs, estimated
 
 
 def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple],
@@ -809,7 +905,9 @@ def build_session(session_id: str, main: str | Path,
         tool_use_id: (read_lines(path, report.skipped_lines, is_subagent=True), agent_id or f"sub-{tool_use_id}")
         for tool_use_id, (path, agent_id) in (subagents or {}).items()
     }
-    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines)
+    report.output_chars_per_token = output_chars_per_token(main_lines, cfg)
+    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines,
+               chars_per_output_token=report.output_chars_per_token)
 
     # A call can't read more from the cache than it shares with the previous call
     # of its agent (or, for a first call, its hidden prefix).

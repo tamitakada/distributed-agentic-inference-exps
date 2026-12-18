@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 from replay.ingest import IngestConfig, IngestError, allocate, build_session
@@ -541,3 +543,58 @@ def test_disagreeing_inline_copy_warns_and_uses_dedicated(tmp_path, capsys):
     assert "calls in only one source: 0" in err
     assert "prompt-token difference on calls in both: 50" in err
     assert s.llm_calls["agent-abc/1"].recorded.prompt_tokens == 3640          # the dedicated value
+
+
+# --------------------------------------------------------------------------- subagent output estimates
+
+def test_inline_outputs_estimated_from_next_call_growth(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *_inline_records("sp1", 3.5),
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    s, report = build_session("s", main, config=CFG)
+    assert_exact(s)
+    calls = s.llm_calls_of("agent-sp1")
+
+    # recorded 1 token each (start of streaming); growth to the next call minus its
+    # new tool result: 3640 - 1590 - 2000 = 50 and 3990 - 3640 - 300 = 50
+    assert [c.recorded.output_tokens for c in calls] == [1, 1, 450]
+    assert [c.output_tokens for c in calls] == [50, 50, 450]
+    assert [c.output_estimated for c in calls] == [True, True, False]
+    assert report.estimated_outputs == 2
+    assert not any(c.output_estimated for c in s.llm_calls_of("main"))
+
+
+def test_output_estimated_from_chars_when_no_next_call(tmp_path):
+    # A background subagent's only call: no next call and no final usage, so the
+    # estimate comes from its output characters and the main agent's ratio.
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [text("p" * 300), tool_use("sp1", "Agent", subagent_type="Explore",
+                                                       run_in_background=True)], usage(100, 0, 12000, 100)),
+        spawn_result(3.5, "sp1", "a" * 40, status="async_launched"),
+        assistant(5, "m2", [text("q" * 200)], usage(0, 12100, 140, 50)),
+    ])
+    sub = write(tmp_path / "sub.jsonl", [
+        user_text(3.2, "t" * 90, isSidechain=True),
+        assistant(4.2, "x1", [text("z" * 600)], usage(90, 0, 1500, 3), isSidechain=True),
+    ])
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    assert_exact(s)
+
+    ratio = report.output_chars_per_token
+    assert ratio > 0
+    (call,) = s.llm_calls_of("agent-abc")
+    assert call.output_estimated
+    assert call.output_tokens == math.ceil(600 / ratio)
+
+
+def test_dedicated_final_call_uses_parent_usage(tmp_path):
+    s, report = _dedicated_and_inline(tmp_path, usage(0, 1590, 2050, 1))
+    calls = s.llm_calls_of("agent-abc")
+    assert calls[-1].output_tokens == 450
+    assert not calls[-1].output_estimated
+    assert all(c.output_estimated for c in calls[:-1])
