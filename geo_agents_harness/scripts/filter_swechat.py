@@ -24,6 +24,8 @@ A session is usable when ALL of these hold:
     parses                no undecodable line in the main transcript
     unique_lines          no line repeats another line's uuid (some sessions re-append earlier
                           history; those sessions are invalid)
+    no_context_rewrites   no call's prompt is smaller than the previous call's without a
+                          compaction in between
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
     timestamps_complete   every user/assistant line has a parseable timestamp
     min_requests          >= --min-requests API calls in the main transcript
@@ -49,7 +51,7 @@ Subagents
 
   per_session.csv has agent_mode (single / inline / dedicated / mixed) and one count column
   per problem: missing_background, missing_foreground, missing_in_flight, inline_incomplete,
-  dedicated_invalid, orphan_task_rows, nested_inline_spawns (spawns made inside an inline
+  inline_rewrites (an inline record whose prompt shrinks), dedicated_invalid, orphan_task_rows, nested_inline_spawns (spawns made inside an inline
   record; not followed, so they reject the session).
 
 Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
@@ -79,12 +81,13 @@ USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input
 PROMPT_FIELDS = USAGE_FIELDS[:3]
 
 REASON_COLUMNS = [
-    "missing_background", "missing_foreground", "missing_in_flight", "inline_incomplete",
+    "missing_background", "missing_foreground", "missing_in_flight", "inline_incomplete", "inline_rewrites",
     "dedicated_invalid", "orphan_task_rows", "nested_inline_spawns",
 ]
 
 FUNNEL_ORDER = [
-    "claude_code", "transcript_present", "parses", "unique_lines", "usage_complete", "timestamps_complete",
+    "claude_code", "transcript_present", "parses", "unique_lines", "no_context_rewrites", "usage_complete",
+    "timestamps_complete",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
 ]
 
@@ -138,6 +141,7 @@ class TranscriptStats:
     lines: int = 0
     bad_json: int = 0
     repeated_lines: int = 0           # lines whose uuid already appeared in this file
+    context_rewrites: int = 0         # calls whose prompt shrank with no compaction before them
     api_calls: int = 0
     synthetic_calls: int = 0          # Claude Code's local error messages (model "<synthetic>")
     calls_missing_usage: int = 0
@@ -151,7 +155,7 @@ class TranscriptStats:
     spawns: list[dict] = field(default_factory=list)   # {"tool_use_id", "subagent_type", "isolation", "background"}
     # spawn tool_use_id -> {"errored", "async", "final_usage_ok"} from the spawn's tool_result
     spawn_results: dict[str, dict] = field(default_factory=dict)
-    # spawn tool_use_id -> {"calls": message ids, "full": message ids with prompt-side usage}
+    # spawn tool_use_id -> {"calls": message id -> prompt tokens (in order), "full": ids with prompt-side usage}
     inline: dict[str, dict] = field(default_factory=dict)
     nested_inline_spawns: int = 0
 
@@ -171,6 +175,8 @@ def parse_transcript(path: Path) -> TranscriptStats:
     tool_uses: dict[str, dict] = {}
     results: set[str] = set()
     seen_uuids: set[str] = set()
+    compacted_before: dict[str, bool] = {}  # call key -> a compaction came before the call
+    compaction_pending = False
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
             raw = raw.strip()
@@ -196,6 +202,8 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 st.sidechain_lines += 1
             if (typ == "system" and obj.get("subtype") == "compact_boundary") or obj.get("isCompactSummary"):
                 st.compactions += 1
+                compaction_pending = True
+
             if typ == "progress":
                 record_inline(st, obj)
                 continue
@@ -219,6 +227,10 @@ def parse_transcript(path: Path) -> TranscriptStats:
                     st.synthetic_calls += 1
                 else:
                     key = msg.get("id") or obj.get("requestId") or obj.get("uuid") or f"line{st.lines}"
+                    if key not in compacted_before:
+                        compacted_before[key] = compaction_pending
+                        compaction_pending = False
+
                     usage = msg.get("usage")
                     if usage or key not in calls:
                         calls[key] = usage or {}
@@ -233,6 +245,8 @@ def parse_transcript(path: Path) -> TranscriptStats:
                             st.spawn_results[b["tool_use_id"]] = spawn_result(b, obj.get("toolUseResult"))
 
     st.api_calls = len(calls)
+    prompts = [(prompt_tokens(u), compacted_before.get(k, False)) for k, u in calls.items()]
+    st.context_rewrites = count_shrinks(prompts)
     st.calls_missing_usage = sum(
         1 for u in calls.values() if not all(isinstance(u.get(k), int) for k in USAGE_FIELDS)
     )
@@ -254,6 +268,31 @@ def has_fields(usage: object, fields: tuple[str, ...]) -> bool:
     return isinstance(usage, dict) and all(isinstance(usage.get(k), int) for k in fields)
 
 
+def prompt_tokens(usage: object) -> int | None:
+    """Prompt size of a call (input + cache read + cache write), or None if a field is missing."""
+    if not has_fields(usage, PROMPT_FIELDS):
+        return None
+
+    return sum(usage[k] for k in PROMPT_FIELDS)
+
+
+def count_shrinks(prompts: list[tuple[int | None, bool]]) -> int:
+    """Calls whose prompt is smaller than the previous call's, with no compaction before them.
+
+    prompts: (prompt tokens or None, compaction before this call) in call order.
+    """
+    shrinks = 0
+    previous = None
+    for size, compacted in prompts:
+        if size is not None and previous is not None and size < previous and not compacted:
+            shrinks += 1
+
+        if size is not None:
+            previous = size
+
+    return shrinks
+
+
 def spawn_result(block: dict, tool_use_result: object) -> dict:
     """What a spawn's tool_result says about the subagent."""
     info = tool_use_result if isinstance(tool_use_result, dict) else {}
@@ -272,9 +311,12 @@ def record_inline(st: TranscriptStats, obj: dict) -> None:
         return
 
     msg = inner.get("message") or {}
-    record = st.inline.setdefault(obj.get("parentToolUseID"), {"calls": set(), "full": set()})
-    record["calls"].add(msg.get("id"))
-    if has_fields(msg.get("usage"), PROMPT_FIELDS):
+    record = st.inline.setdefault(obj.get("parentToolUseID"), {"calls": {}, "full": set()})
+    size = prompt_tokens(msg.get("usage"))
+    if size is not None or msg.get("id") not in record["calls"]:
+        record["calls"][msg.get("id")] = size
+
+    if size is not None:
         record["full"].add(msg.get("id"))
 
     for b in msg.get("content") or []:
@@ -286,6 +328,7 @@ def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
     return {
         "parses": st.bad_json == 0 and st.lines > 0,
         "unique_lines": st.repeated_lines == 0,
+        "no_context_rewrites": st.context_rewrites == 0,
         "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
         "timestamps_complete": st.lines_missing_ts == 0,
         "tools_paired": st.unmatched_tool_uses <= max_unmatched,
@@ -355,8 +398,11 @@ def evaluate(job: Job) -> dict:
             sources["inline"] += 1
             record = parent.inline[tid]
             sub_requests += len(record["calls"]) + 1          # + the final call from the tool result
-            if record["full"] != record["calls"] or not result.get("final_usage_ok"):
+            if record["full"] != set(record["calls"]) or not result.get("final_usage_ok"):
                 problems["inline_incomplete"] += 1
+
+            if count_shrinks([(size, False) for size in record["calls"].values()]):
+                problems["inline_rewrites"] += 1
         elif task is not None and task["in_flight"]:
             problems["missing_in_flight"] += 1
             continue
@@ -387,7 +433,8 @@ def evaluate(job: Job) -> dict:
     row["bad_lines"] = sum(t.bad_json for t in transcripts)
     row.update({
         "subagents_linked": not any(problems[k] for k in linked_problems),
-        "subagents_valid": not (problems["inline_incomplete"] or problems["dedicated_invalid"]),
+        "subagents_valid": not (problems["inline_incomplete"] or problems["inline_rewrites"]
+                                or problems["dedicated_invalid"]),
         "agent_mode": agent_mode,
         "n_subagents": sources["dedicated"] + sources["inline"],
         "n_dedicated_subagents": sources["dedicated"],

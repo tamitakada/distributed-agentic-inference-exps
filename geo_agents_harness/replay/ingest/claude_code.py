@@ -28,8 +28,8 @@ How prompts are built
 4. The hidden prefix (system prompt + tool definitions) is whatever the first
    call holds beyond its visible content. It is one segment per agent role,
    reused by later subagents of the same role when it fits.
-5. A compaction, or a prompt that shrinks without one (a "rewrite"), starts a
-   new context epoch.
+5. A compaction starts a new context epoch. A prompt that shrinks without a
+   compaction makes the session invalid (IngestError).
 
 Subagents
 ---------
@@ -126,7 +126,6 @@ class IngestReport:
     padding_tokens: int = 0
     injected_tokens: int = 0
     compactions: int = 0
-    rewrites: int = 0                       # context shrank with no compaction marker
     clipped_gaps: int = 0                   # negative recorded gaps set to 0
     unanswered_tool_uses: int = 0
     failed_launches: int = 0                # spawns whose tool_result is an error: never ran
@@ -666,6 +665,9 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     starts = [_last_ts(inp) or _ts(out[0]) for inp, out in calls]
     ends = [_last_ts(out) for _, out in calls]
     appends = [k > 0 and not compacted[k] and prompts[k] >= prompts[k - 1] for k in range(len(calls))]
+    for k in range(1, len(calls)):
+        if not compacted[k] and prompts[k] < prompts[k - 1]:
+            raise IngestError(f"call {ids[k]}: context shrank without a compaction")
 
     # How much of each call's output comes back into the next call's prompt.
     outputs = [r.output_tokens for r in records]
@@ -756,24 +758,15 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             growth = prompts[k] - prompts[k - 1]
             tail += _add_content(session, report, cfg, cid, content, growth - returned[k - 1], results)
             prompt = (*prompt, *tail)
-        elif compacted[k]:
+        else:
+            # Compaction: the context restarts from the hidden prefix.
             epoch += 1
             report.compactions += 1
             room = prompts[k] - session.segments[hidden].tokens
-            prompt = (hidden, *_add_content(session, report, cfg, cid, content, room, results))
-        else:
-            # Shrank without a compaction marker: keep the new content, pad the rewritten history.
-            epoch += 1
-            report.rewrites += 1
-            room = prompts[k] - session.segments[hidden].tokens
-            new_tokens = min(estimates[k], room)
-            body = []
-            if room - new_tokens > 0:
-                body.append(_add_segment(session, report, f"{cid}.rewritten", SegmentKind.PADDING,
-                                         room - new_tokens))
+            if room < 0:
+                raise IngestError(f"call {cid}: prompt after compaction is smaller than the hidden prefix")
 
-            body += _add_content(session, report, cfg, cid, content, new_tokens, results)
-            prompt = (hidden, *body)
+            prompt = (hidden, *_add_content(session, report, cfg, cid, content, room, results))
 
         output_segment = None
         if returned[k] > 0:

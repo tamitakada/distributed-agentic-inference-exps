@@ -175,7 +175,7 @@ def test_compaction_starts_new_epoch(tmp_path):
     ]
 
 
-def test_shrinking_context_without_marker_is_a_rewrite(tmp_path):
+def test_shrinking_context_without_compaction_is_invalid(tmp_path):
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [text("ok")], usage(100, 0, 12000, 150)),
@@ -184,15 +184,8 @@ def test_shrinking_context_without_marker_is_a_rewrite(tmp_path):
         user_text(9, "q" * 30),
         assistant(11, "m3", [text("ok")], usage(500, 12000, 0, 20)),       # shrinks to 12500
     ])
-    s, report = build_session("s", path, config=CFG)
-    assert_exact(s)
-    assert report.rewrites == 1
-    assert s.llm_calls["main/2"].context_epoch == 1
-    assert sizes(s, "main/2") == [
-        ("hidden.main", "system_prompt", 12000),
-        ("main/2.rewritten", "padding", 470),
-        ("main/2.in0", "user_prompt", 30),
-    ]
+    with pytest.raises(IngestError, match="context shrank without a compaction"):
+        build_session("s", path, config=CFG)
 
 
 @pytest.mark.parametrize("position", ["end", "middle"])
