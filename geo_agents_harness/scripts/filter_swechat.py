@@ -26,12 +26,29 @@ A session is usable when ALL of these hold:
     timestamps_complete   every user/assistant line has a parseable timestamp
     min_requests          >= --min-requests API calls in the main transcript
     tools_paired          unmatched tool_use blocks (no tool_result) <= --max-unmatched-tools
-    subagents_linked      every Agent/Task tool_use has a subagent_tasks row with a stored,
-                          finished (not in_flight) transcript, and every subagent_tasks row
-                          for the session matches a spawn. This is what makes isolation known:
-                          a linked spawn's input says worktree or not; an unlinked one is unknown.
-    subagents_valid       every subagent transcript passes parses/usage/timestamps/tools_paired
-                          (so a bad line in a subagent transcript also rejects the session)
+    subagents_linked      every subagent that ran can be recovered (see "Subagents" below),
+                          and every subagent_tasks row for the session matches a spawn
+    subagents_valid       every dedicated subagent transcript passes parses/usage/timestamps/
+                          tools_paired, and every inline record has prompt-side usage on all
+                          of its calls plus final usage in the parent's tool result
+
+Subagents
+  A spawn is an Agent/Task tool_use. Spawns whose tool_result has is_error (e.g. "Sibling
+  tool call errored") never ran and are ignored. Every other spawn needs one source:
+
+    dedicated   a subagent_tasks row with a stored, finished (not in_flight) transcript
+    inline      foreground only: progress lines with data.type "agent_progress" in the
+                parent transcript whose parentToolUseID is the spawn (Claude Code 2.1.x
+                before dedicated logs). They miss the subagent's final call, so the
+                parent's tool result must carry its usage (toolUseResult.usage).
+
+  A spawn is background when its input sets run_in_background or its tool result says
+  async_launched. Background subagents leave no inline record, so they need a dedicated log.
+
+  per_session.csv has agent_mode (single / inline / dedicated / mixed) and one count column
+  per problem: missing_background, missing_foreground, missing_in_flight, inline_incomplete,
+  dedicated_invalid, orphan_task_rows, nested_inline_spawns (spawns made inside an inline
+  record; not followed, so they reject the session).
 
 Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
 The parser keys on fields that have been stable (type, timestamp, message.id/usage/content,
@@ -57,6 +74,12 @@ import pandas as pd
 
 SPAWN_TOOLS = {"Task", "Agent"}
 USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+PROMPT_FIELDS = USAGE_FIELDS[:3]
+
+REASON_COLUMNS = [
+    "missing_background", "missing_foreground", "missing_in_flight", "inline_incomplete",
+    "dedicated_invalid", "orphan_task_rows", "nested_inline_spawns",
+]
 
 FUNNEL_ORDER = [
     "claude_code", "transcript_present", "parses", "usage_complete", "timestamps_complete",
@@ -123,6 +146,11 @@ class TranscriptStats:
     first_ts: float | None = None
     last_ts: float | None = None
     spawns: list[dict] = field(default_factory=list)   # {"tool_use_id", "subagent_type", "isolation", "background"}
+    # spawn tool_use_id -> {"errored", "async", "final_usage_ok"} from the spawn's tool_result
+    spawn_results: dict[str, dict] = field(default_factory=dict)
+    # spawn tool_use_id -> {"calls": message ids, "full": message ids with prompt-side usage}
+    inline: dict[str, dict] = field(default_factory=dict)
+    nested_inline_spawns: int = 0
 
 
 def _ts(v: object) -> float | None:
@@ -159,6 +187,10 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 st.sidechain_lines += 1
             if (typ == "system" and obj.get("subtype") == "compact_boundary") or obj.get("isCompactSummary"):
                 st.compactions += 1
+            if typ == "progress":
+                record_inline(st, obj)
+                continue
+
             if typ not in ("user", "assistant"):
                 continue
 
@@ -188,6 +220,8 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id"):
                         results.add(b["tool_use_id"])
+                        if tool_uses.get(b["tool_use_id"], {}).get("name") in SPAWN_TOOLS:
+                            st.spawn_results[b["tool_use_id"]] = spawn_result(b, obj.get("toolUseResult"))
 
     st.api_calls = len(calls)
     st.calls_missing_usage = sum(
@@ -205,6 +239,38 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 "background": bool(inp.get("run_in_background")),
             })
     return st
+
+
+def has_fields(usage: object, fields: tuple[str, ...]) -> bool:
+    return isinstance(usage, dict) and all(isinstance(usage.get(k), int) for k in fields)
+
+
+def spawn_result(block: dict, tool_use_result: object) -> dict:
+    """What a spawn's tool_result says about the subagent."""
+    info = tool_use_result if isinstance(tool_use_result, dict) else {}
+    return {
+        "errored": bool(block.get("is_error")),
+        "async": info.get("status") == "async_launched" or bool(info.get("isAsync")),
+        "final_usage_ok": has_fields(info.get("usage"), USAGE_FIELDS),
+    }
+
+
+def record_inline(st: TranscriptStats, obj: dict) -> None:
+    """Record one inline subagent message (a progress line with data.type agent_progress)."""
+    data = obj.get("data") or {}
+    inner = data.get("message") or {}
+    if data.get("type") != "agent_progress" or inner.get("type") != "assistant":
+        return
+
+    msg = inner.get("message") or {}
+    record = st.inline.setdefault(obj.get("parentToolUseID"), {"calls": set(), "full": set()})
+    record["calls"].add(msg.get("id"))
+    if has_fields(msg.get("usage"), PROMPT_FIELDS):
+        record["full"].add(msg.get("id"))
+
+    for b in msg.get("content") or []:
+        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in SPAWN_TOOLS:
+            st.nested_inline_spawns += 1
 
 
 def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
@@ -244,50 +310,84 @@ def evaluate(job: Job) -> dict:
         "duration_s": (main.last_ts - main.first_ts) if main.first_ts is not None else None,
     })
 
-    # Walk subagents breadth-first so nested spawns are covered too.
+    # Subagents: every one that ran must come from a dedicated log or an inline record.
+    # Walk breadth-first so spawns made inside dedicated subagent transcripts are covered too.
     tasks_by_id = {t["tool_use_id"]: t for t in job.tasks}
     seen_tasks: set[str] = set()
-    pending = list(main.spawns)
-    linked, valid = True, True
-    n_sub, n_worktree, n_background, sub_requests = 0, 0, 0, 0
-    reasons: list[str] = []
+    pending = [(spawn, main) for spawn in main.spawns]
     transcripts = [main]                 # every transcript read for this session, for bad-line counts
+    sources: Counter = Counter()         # dedicated / inline / failed_launch
+    problems: Counter = Counter()        # REASON_COLUMNS
+    n_worktree, n_background, sub_requests = 0, 0, 0
     while pending:
-        sp = pending.pop()
-        tid = sp["tool_use_id"]
+        spawn, parent = pending.pop()
+        tid = spawn["tool_use_id"]
+        result = parent.spawn_results.get(tid, {})
         task = tasks_by_id.get(tid)
-        if task is None:
-            linked = False
-            reasons.append(f"spawn {tid} has no subagent_tasks row")
-            continue
-        seen_tasks.add(tid)
-        if task["in_flight"] or task["path"] is None:
-            linked = False
-            reasons.append(f"spawn {tid} transcript {'in flight' if task['in_flight'] else 'missing'}")
-            continue
-        n_sub += 1
-        n_worktree += sp["isolation"] == "worktree"
-        n_background += sp["background"]
-        sub = parse_transcript(Path(task["path"]))
-        transcripts.append(sub)
-        sub_requests += sub.api_calls
-        if not all(transcript_ok(sub, job.max_unmatched).values()):
-            valid = False
-            reasons.append(f"subagent transcript for {tid} fails checks")
-        pending.extend(sub.spawns)
-    orphans = set(tasks_by_id) - seen_tasks
-    if orphans:
-        linked = False
-        reasons.append(f"{len(orphans)} subagent_tasks rows match no spawn")
+        if task is not None:
+            seen_tasks.add(tid)
 
+        if result.get("errored"):
+            sources["failed_launch"] += 1
+            continue
+
+        background = spawn["background"] or result.get("async", False)
+        if task is not None and task["path"] is not None and not task["in_flight"]:
+            sources["dedicated"] += 1
+            sub = parse_transcript(Path(task["path"]))
+            transcripts.append(sub)
+            sub_requests += sub.api_calls
+            if not all(transcript_ok(sub, job.max_unmatched).values()):
+                problems["dedicated_invalid"] += 1
+
+            pending.extend((nested, sub) for nested in sub.spawns)
+        elif not background and tid in parent.inline:
+            sources["inline"] += 1
+            record = parent.inline[tid]
+            sub_requests += len(record["calls"]) + 1          # + the final call from the tool result
+            if record["full"] != record["calls"] or not result.get("final_usage_ok"):
+                problems["inline_incomplete"] += 1
+        elif task is not None and task["in_flight"]:
+            problems["missing_in_flight"] += 1
+            continue
+        elif background:
+            problems["missing_background"] += 1
+            continue
+        else:
+            problems["missing_foreground"] += 1
+            continue
+
+        n_worktree += spawn["isolation"] == "worktree"
+        n_background += background
+
+    problems["orphan_task_rows"] = len(set(tasks_by_id) - seen_tasks)
+    problems["nested_inline_spawns"] = sum(t.nested_inline_spawns for t in transcripts)
+
+    if sources["dedicated"] + sources["inline"] == 0:
+        agent_mode = "single"
+    elif sources["inline"] == 0:
+        agent_mode = "dedicated"
+    elif sources["dedicated"] == 0:
+        agent_mode = "inline"
+    else:
+        agent_mode = "mixed"
+
+    linked_problems = ("missing_background", "missing_foreground", "missing_in_flight",
+                       "orphan_task_rows", "nested_inline_spawns")
     row["bad_lines"] = sum(t.bad_json for t in transcripts)
-
     row.update({
-        "subagents_linked": linked, "subagents_valid": valid,
-        "n_subagents": n_sub, "n_worktree_subagents": n_worktree,
-        "n_background_subagents": n_background, "subagent_requests": sub_requests,
-        "subagent_issue": "; ".join(reasons[:3]) or None,
+        "subagents_linked": not any(problems[k] for k in linked_problems),
+        "subagents_valid": not (problems["inline_incomplete"] or problems["dedicated_invalid"]),
+        "agent_mode": agent_mode,
+        "n_subagents": sources["dedicated"] + sources["inline"],
+        "n_dedicated_subagents": sources["dedicated"],
+        "n_inline_subagents": sources["inline"],
+        "n_failed_launches": sources["failed_launch"],
+        "n_worktree_subagents": n_worktree,
+        "n_background_subagents": n_background,
+        "subagent_requests": sub_requests,
     })
+    row.update({k: problems[k] for k in REASON_COLUMNS})
     return row
 
 
@@ -342,6 +442,23 @@ def passes(df: pd.DataFrame, checks: list[str]) -> pd.Series:
     return df[checks].fillna(False).astype(bool).all(axis=1)
 
 
+def multi_agent_summary(df: pd.DataFrame) -> dict:
+    """Usable sessions by agent mode, and why multi-agent sessions were rejected.
+
+    Rejections count sessions that pass every check except the two subagent checks,
+    so each reason shows what that rule alone costs. A session can have several reasons.
+    """
+    usable = passes(df, FUNNEL_ORDER)
+    other_checks = [c for c in FUNNEL_ORDER if c not in ("subagents_linked", "subagents_valid")]
+    rejected = passes(df, other_checks) & ~usable
+    kinds = df.loc[usable, "agent_mode"].value_counts()
+    return {
+        "usable_by_mode": {k: int(kinds.get(k, 0)) for k in ("single", "inline", "dedicated", "mixed")},
+        "rejected_only_for_subagents": int(rejected.sum()),
+        "rejected_sessions_with": {c: int((rejected & (df[c].fillna(0) > 0)).sum()) for c in REASON_COLUMNS},
+    }
+
+
 def summarize(df: pd.DataFrame, checks: list[str]) -> dict:
     usable = passes(df, checks)
     funnel, mask = [], pd.Series(True, index=df.index)
@@ -364,6 +481,7 @@ def summarize(df: pd.DataFrame, checks: list[str]) -> dict:
         "usable_sessions": int(usable.sum()),
         "funnel": funnel,
         "independent_failures_among_claude_code": independent,
+        "multi_agent": multi_agent_summary(df),
         "usable_stats": {
             "with_subagents": int((u["n_subagents"] > 0).sum()) if len(u) else 0,
             "with_worktree_subagents": int((u["n_worktree_subagents"] > 0).sum()) if len(u) else 0,
@@ -402,7 +520,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = [evaluate(j) for j in todo]
 
     df = meta.merge(pd.DataFrame(rows or [{"session_id": None}]), on="session_id", how="left")
-    for c in checks + ["bad_lines", "n_subagents",
+    for c in checks + REASON_COLUMNS + ["agent_mode", "n_dedicated_subagents", "n_inline_subagents",
+                                        "n_failed_launches", "bad_lines", "n_subagents",
                        "n_worktree_subagents", "n_background_subagents", "n_compactions", "n_requests",
                        "subagent_requests", "duration_s"]:
         if c not in df.columns:
@@ -424,6 +543,16 @@ def main(argv: list[str] | None = None) -> int:
     for c, n in summary["independent_failures_among_claude_code"].items():
         if n:
             print(f"  {c:<22}{n:>8}")
+    multi = summary["multi_agent"]
+    print("\nusable sessions by agent mode:")
+    for mode, n in multi["usable_by_mode"].items():
+        print(f"  {mode:<22}{n:>8}")
+
+    print(f"\nrejected only for subagent reasons: {multi['rejected_only_for_subagents']}")
+    print("  sessions with each problem (a session can have several):")
+    for reason, n in multi["rejected_sessions_with"].items():
+        print(f"    {reason:<24}{n:>8}")
+
     print(f"\nwrote {args.out}/per_session.csv, usable_sessions.txt, summary.json")
     return 0
 

@@ -62,6 +62,42 @@ def with_spawn(tid, isolation=None):
     ]
 
 
+def inline(i, parent_tid, msg_id, usage=USAGE):
+    """A progress line carrying one inline subagent assistant message."""
+    return {"type": "progress", "timestamp": ts(i), "parentToolUseID": parent_tid,
+            "data": {"type": "agent_progress", "agentId": f"agent-{parent_tid}",
+                     "message": {"type": "assistant", "timestamp": ts(i),
+                                 "message": {"id": msg_id, "content": [], "usage": usage}}}}
+
+
+def spawn_result_line(i, tid, *, status="completed", final_usage=USAGE, is_error=False):
+    """The parent's tool_result for a spawn, with Claude Code's toolUseResult."""
+    block = {"type": "tool_result", "tool_use_id": tid, "content": "subagent output"}
+    if is_error:
+        block["is_error"] = True
+        return {**user(i, [block]), "toolUseResult": "Sibling tool call errored"}
+
+    tool_use_result = {"status": status, "agentId": f"agent-{tid}"}
+    if final_usage is not None:
+        tool_use_result["usage"] = final_usage
+
+    return {**user(i, [block]), "toolUseResult": tool_use_result}
+
+
+def spawn_session(spawns, results, inline_records=()):
+    """Main transcript: one assistant message making ``spawns``, then inline records, then results.
+
+    spawns: (tool_use_id, input) pairs. results: spawn_result_line(...) lines.
+    """
+    return [
+        user(0, [{"type": "text", "text": "hi"}]),
+        assistant(1, "s1", [tool_use(tid, "Agent", inp) for tid, inp in spawns]),
+        *inline_records,
+        *results,
+        assistant(20, "s2", [{"type": "text", "text": "done"}]),
+    ]
+
+
 def write_jsonl(path: Path, lines):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
@@ -107,6 +143,51 @@ def snapshot(tmp_path):
     synth = simple_transcript() + [assistant(6, "err", [], usage={}, model="<synthetic>")]
     add("ok_with_synthetic", synth)
 
+    # Inline subagents (agent_progress lines) and background subagents.
+    explore = {"subagent_type": "Explore", "prompt": "look"}
+    add("ok_inline", spawn_session(
+        [("in1", explore)],
+        [spawn_result_line(9, "in1")],
+        [inline(3, "in1", "x1"), inline(4, "in1", "x1"), inline(5, "in1", "x2")],
+    ))
+    no_cache = {"input_tokens": 10, "output_tokens": 1}
+    add("bad_inline_no_cache", spawn_session(
+        [("in2", explore)],
+        [spawn_result_line(9, "in2")],
+        [inline(3, "in2", "y1", usage=no_cache)],
+    ))
+    add("bad_inline_no_final_usage", spawn_session(
+        [("in3", explore)],
+        [spawn_result_line(9, "in3", final_usage=None)],
+        [inline(3, "in3", "z1")],
+    ))
+    add("bad_background_no_log", spawn_session(
+        [("bg1", explore)],
+        [spawn_result_line(2, "bg1", status="async_launched", final_usage=None)],
+    ))
+    add("ok_failed_launch", spawn_session(
+        [("fl1", explore)],
+        [spawn_result_line(2, "fl1", is_error=True)],
+    ))
+    add("ok_background_dedicated", spawn_session(
+        [("bg2", {**explore, "run_in_background": True})],
+        [spawn_result_line(2, "bg2", status="async_launched", final_usage=None)],
+    ))
+    add_task("ok_background_dedicated", "bg2", simple_transcript("b"))
+    add("ok_mixed", spawn_session(
+        [("mx1", explore), ("mx2", explore)],
+        [spawn_result_line(9, "mx1"), spawn_result_line(9, "mx2")],
+        [inline(3, "mx2", "q1")],
+    ))
+    add_task("ok_mixed", "mx1", simple_transcript("d"))
+    nested = inline(3, "ns1", "n1")
+    nested["data"]["message"]["message"]["content"] = [tool_use("deep", "Agent", explore)]
+    add("bad_nested_inline_spawn", spawn_session(
+        [("ns1", explore)],
+        [spawn_result_line(9, "ns1")],
+        [nested],
+    ))
+
     # Any undecodable line rejects the session, at the end of the file or mid-file.
     add("ok_bad_tail", simple_transcript())
     with open(root / "transcripts" / "ok_bad_tail.jsonl", "a") as f:
@@ -140,10 +221,11 @@ def run(snapshot, tmp_path, *extra):
 
 def test_usable_set(snapshot, tmp_path):
     df, summary, usable = run(snapshot, tmp_path)
-    assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic"}
-    assert summary["usable_sessions"] == 4
-    assert summary["total_sessions"] == 19
-    assert summary["claude_code_sessions"] == 18
+    assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_inline",
+                      "ok_failed_launch", "ok_background_dedicated", "ok_mixed"}
+    assert summary["usable_sessions"] == 8
+    assert summary["total_sessions"] == 27
+    assert summary["claude_code_sessions"] == 26
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -175,7 +257,7 @@ def test_isolation_and_usable_stats(snapshot, tmp_path):
     assert row.loc["ok_sub_worktree", "n_worktree_subagents"] == 1
     assert row.loc["ok_sub_shared", "n_worktree_subagents"] == 0
     stats = summary["usable_stats"]
-    assert stats["with_subagents"] == 2 and stats["with_worktree_subagents"] == 1
+    assert stats["with_subagents"] == 5 and stats["with_worktree_subagents"] == 1
 
 
 def test_funnel_is_monotone_and_ends_at_usable(snapshot, tmp_path):
@@ -215,3 +297,45 @@ def test_bad_line_in_subagent_transcript_counts(snapshot, tmp_path):
     assert row.loc["ok_sub_shared", "bad_lines"] == 1
     assert row.loc["ok_sub_shared", "subagents_valid"] in (False, 0)
     assert "ok_sub_shared" not in usable
+
+
+def test_subagent_sources_and_modes(snapshot, tmp_path):
+    df, _, _ = run(snapshot, tmp_path)
+    row = df.set_index("session_id")
+    expect_mode = {
+        "ok_plain": "single", "ok_failed_launch": "single", "ok_inline": "inline",
+        "ok_sub_shared": "dedicated", "ok_background_dedicated": "dedicated", "ok_mixed": "mixed",
+    }
+    for sid, mode in expect_mode.items():
+        assert row.loc[sid, "agent_mode"] == mode, sid
+
+    assert row.loc["ok_inline", "subagent_requests"] == 3        # 2 inline calls + the final call
+    assert row.loc["ok_failed_launch", "n_failed_launches"] == 1
+    assert row.loc["ok_background_dedicated", "n_background_subagents"] == 1
+
+
+def test_subagent_problems(snapshot, tmp_path):
+    df, _, _ = run(snapshot, tmp_path)
+    row = df.set_index("session_id")
+    expect = {
+        "bad_inline_no_cache": ("subagents_valid", "inline_incomplete"),
+        "bad_inline_no_final_usage": ("subagents_valid", "inline_incomplete"),
+        "bad_background_no_log": ("subagents_linked", "missing_background"),
+        "bad_spawn_unlinked": ("subagents_linked", "missing_foreground"),
+        "bad_sub_in_flight": ("subagents_linked", "missing_in_flight"),
+        "bad_orphan_task": ("subagents_linked", "orphan_task_rows"),
+        "bad_sub_invalid": ("subagents_valid", "dedicated_invalid"),
+        "bad_nested_inline_spawn": ("subagents_linked", "nested_inline_spawns"),
+    }
+    for sid, (check, reason) in expect.items():
+        assert row.loc[sid, check] in (False, 0), sid
+        assert row.loc[sid, reason] >= 1, sid
+
+
+def test_multi_agent_summary(snapshot, tmp_path):
+    _, summary, _ = run(snapshot, tmp_path)
+    multi = summary["multi_agent"]
+    assert multi["usable_by_mode"] == {"single": 3, "inline": 1, "dedicated": 3, "mixed": 1}
+    assert multi["rejected_only_for_subagents"] == 9
+    assert multi["rejected_sessions_with"]["missing_background"] == 1
+    assert multi["rejected_sessions_with"]["inline_incomplete"] == 2
