@@ -1,15 +1,20 @@
-import math
+import json
+from collections import Counter
 
+import ctok
 import pytest
 
 from replay.ingest import IngestConfig, IngestError, allocate, build_session
+from replay.ingest.claude_code import read_lines, tokenizer_version, wrapper_overhead
 from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
 
 from .helpers import (
     agent_progress, assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
 )
 
-CFG = IngestConfig(chars_per_token=1.0)   # 1 char = 1 token, so sizes are easy to check by hand
+# 1 char = 1 token, so sizes are easy to check by hand. The test sessions' main agents make
+# only a few calls, too few to fit the subagent output overhead on, so that minimum is off.
+CFG = IngestConfig(chars_per_token=1.0, min_calibration_steps=0)
 
 
 def sizes(session, call_id):
@@ -552,37 +557,85 @@ def test_inline_outputs_estimated_from_next_call_growth(tmp_path):
     assert_exact(s)
     calls = s.llm_calls_of("agent-sp1")
 
-    # recorded 1 token each (start of streaming); growth to the next call minus its
-    # new tool result: 3640 - 1590 - 2000 = 50 and 3990 - 3640 - 300 = 50
+    # (a): next prompt growth, minus the next call's new content counted with ctok, minus
+    # the fitted wrapper overhead (one new piece each). If that leaves nothing, (b) applies:
+    # ctok's count of the visible output.
+    overhead = report.wrapper_overhead_tokens
+    assert report.calibration_steps == 1
+    growth_estimates = [
+        round(2050 - ctok.token_count("r" * 2000, "3.0") - overhead),   # 3640 - 1590, minus the Grep result
+        round(350 - ctok.token_count("f" * 300, "3.0") - overhead),     # 3990 - 3640, minus the Read result
+    ]
+    visible = [ctok.token_count(json.dumps({}), "3.0")] * 2             # each call's only output: a tool_use
+    expected = [g if g > 0 else v for g, v in zip(growth_estimates, visible)]
     assert [c.recorded.output_tokens for c in calls] == [1, 1, 450]
-    assert [c.output_tokens for c in calls] == [50, 50, 450]
+    assert [c.output_tokens for c in calls] == [max(1, e) for e in expected] + [450]
     assert [c.output_estimated for c in calls] == [True, True, False]
     assert report.estimated_outputs == 2
     assert not any(c.output_estimated for c in s.llm_calls_of("main"))
 
 
-def test_output_estimated_from_chars_when_no_next_call(tmp_path):
+def test_output_estimated_from_visible_output_when_no_next_call(tmp_path):
     # A background subagent's only call: no next call and no final usage, so the
-    # estimate comes from its output characters and the main agent's ratio.
+    # estimate is ctok's count of what the call visibly generated.
     main = write(tmp_path / "main.jsonl", [
         user_text(0, "x" * 100),
-        assistant(3, "m1", [text("p" * 300), tool_use("sp1", "Agent", subagent_type="Explore",
-                                                       run_in_background=True)], usage(100, 0, 12000, 100)),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore", run_in_background=True)],
+                  usage(100, 0, 12000, 100)),
         spawn_result(3.5, "sp1", "a" * 40, status="async_launched"),
         assistant(5, "m2", [text("q" * 200)], usage(0, 12100, 140, 50)),
     ])
+    answer = "The handler is defined in src/server/routes.py and registered in app.py. " * 8
     sub = write(tmp_path / "sub.jsonl", [
         user_text(3.2, "t" * 90, isSidechain=True),
-        assistant(4.2, "x1", [text("z" * 600)], usage(90, 0, 1500, 3), isSidechain=True),
+        assistant(4.2, "x1", [text(answer)], usage(90, 0, 1500, 3), isSidechain=True),
     ])
-    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
+    s, _ = build_session("s", main, {"sp1": (sub, "agent-abc")}, config=CFG)
     assert_exact(s)
-
-    ratio = report.output_chars_per_token
-    assert ratio > 0
     (call,) = s.llm_calls_of("agent-abc")
     assert call.output_estimated
-    assert call.output_tokens == math.ceil(600 / ratio)
+    assert call.output_tokens == ctok.token_count(answer, "3.0")
+
+
+def test_tokenizer_version_by_model():
+    assert tokenizer_version("claude-opus-4-6") == "3.0"
+    assert tokenizer_version("claude-haiku-4-5-20251001") == "3.0"
+    assert tokenizer_version("anthropic/claude-haiku-4.5") == "3.0"
+    assert tokenizer_version("claude-opus-4-7") == "4.7"
+    assert tokenizer_version("claude-sonnet-5") == "4.8"
+    with pytest.raises(IngestError, match="doesn't identify a Claude version"):
+        tokenizer_version("exact-dodo")
+
+
+def test_wrapper_overhead_fitted_on_main_tool_loop_steps(tmp_path):
+    # Each step: output 100 tokens comes back, plus a tool result, plus a 30-token wrapper.
+    result = "def handler(request):\n    return render(request, 'index.html')\n" * 6
+    result_tokens = ctok.token_count(result, "3.0")
+    lines = [user_text(0, "x" * 100)]
+    prompt = 12100
+    for k in range(12):
+        lines.append(assistant(2 * k + 1, f"m{k}", [tool_use(f"t{k}", command="ls")],
+                               usage(0, prompt, 0, 100)))
+        lines.append(tool_results(2 * k + 2, (f"t{k}", result)))
+        prompt += 100 + result_tokens + 30
+
+    lines.append(assistant(30, "end", [text("done")], usage(0, prompt, 0, 10)))
+    path = write(tmp_path / "main.jsonl", lines)
+    overhead, steps = wrapper_overhead(read_lines(path, Counter()), IngestConfig())
+    assert steps == 12
+    assert overhead == pytest.approx(30.0)
+
+
+def test_too_few_calibration_steps_rejects_multi_agent_session(tmp_path):
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        *_inline_records("sp1", 3.5),
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 3640, 350, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    with pytest.raises(IngestError, match="main-agent tool-loop steps"):
+        build_session("s", main, config=IngestConfig())
 
 
 def test_dedicated_final_call_uses_parent_usage(tmp_path):

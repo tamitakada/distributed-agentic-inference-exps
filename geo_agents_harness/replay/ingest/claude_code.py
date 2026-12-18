@@ -56,13 +56,17 @@ start of streaming, so its output_tokens isn't final (in dedicated transcripts
 and inline records alike). Every subagent call except the final one gets an
 estimate, marked ``output_estimated``:
 
-  (a) the next call's prompt growth minus its new content, when the next call
-      extends this one's context; otherwise
-  (b) the call's output characters divided by the main agent's characters per
-      output token in the same session.
+  (a) when the next call extends this one's context: the next call's prompt
+      growth, minus its new content counted with ctok (an offline
+      reconstruction of Claude's tokenizer), minus a per-piece message-wrapper
+      overhead; otherwise
+  (b) ctok's count of the call's visible output (text, thinking, tool inputs),
+      a lower bound since transcripts hold summarized or omitted thinking.
 
-Never below the recorded (partial) count. The final call's output comes from
-the parent's tool result when its prompt matches.
+The overhead is fitted per session on the main agent's tool-loop steps, where
+output_tokens is final: the median of (growth - output - counted content) per
+new piece. Estimates are never below the recorded (partial) count. The final
+call's output comes from the parent's tool result when its prompt matches.
 
 When a subagent has both, the dedicated transcript is used. If the inline copy
 disagrees with it, a WARNING is printed with the diff size: calls present in
@@ -82,6 +86,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+import ctok
+
 from ..ir import (
     Agent, Gap, GapKind, LLMCall, LLMCallRecord, SandboxKind, Segment, SegmentKind, Session, ToolCall,
 )
@@ -89,8 +95,15 @@ from ..ir import (
 SPAWN_TOOLS = {"Task", "Agent"}
 USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 
-# Size stand-in for an image block, in characters (converted to tokens like text).
+# Size stand-ins for an image block. Transcripts don't keep image dimensions, and
+# Claude's image cost is about (width x height) / 750 tokens, so a fixed size is
+# assumed: IMAGE_CHARS where pieces are split by characters, IMAGE_TOKENS where
+# they are counted with ctok.
 IMAGE_CHARS = 5000
+IMAGE_TOKENS = 1600
+
+# Model name -> Claude tokenizer generation, as ctok names them.
+MODEL_VERSION = re.compile(r"claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2})(?!\d))?")
 
 # Text that Claude Code inserts into user messages rather than the user typing it.
 INJECTED_PREFIXES = ("<system-reminder>", "<command-", "<local-command-", "Caveat:", "<task-notification>")
@@ -117,6 +130,12 @@ class IngestConfig:
     # call is counted in IngestReport.cache_read_above_structure.
     cache_check_slack: int = 64
 
+    # Fitting the wrapper overhead for subagent output estimates: main-agent
+    # tool-loop steps whose call produced at least calibration_min_output
+    # tokens; a session with subagents needs min_calibration_steps of them.
+    calibration_min_output: int = 20
+    min_calibration_steps: int = 10
+
 
 @dataclass
 class IngestReport:
@@ -134,7 +153,8 @@ class IngestReport:
     inline_subagents: int = 0
     source_disagreements: int = 0           # subagents whose dedicated and inline copies differ
     estimated_outputs: int = 0              # subagent calls whose output_tokens is an estimate
-    output_chars_per_token: float = 0.0     # main agent's ratio, used for estimate (b)
+    wrapper_overhead_tokens: float = 0.0    # fitted per new piece, used for estimate (a)
+    calibration_steps: int = 0              # main-agent steps the overhead was fitted on
     cache_read_above_structure: int = 0
     skipped_lines: Counter = field(default_factory=Counter)
 
@@ -239,29 +259,32 @@ def _last_ts(lines: list[dict]) -> float | None:
     return stamps[-1] if stamps else None
 
 
-def _chars(content: object) -> int:
-    """Characters in a message or tool_result content (string or list of blocks)."""
+def _text_and_images(content: object) -> tuple[str, int]:
+    """Text in a message or tool_result content (string or list of blocks), and its image count."""
     if content is None:
-        return 0
+        return "", 0
 
     if isinstance(content, str):
-        return len(content)
+        return content, 0
 
     if not isinstance(content, list):
-        return len(json.dumps(content))
+        return json.dumps(content), 0
 
-    total = 0
+    texts = []
+    images = 0
     for block in content:
         if isinstance(block, str):
-            total += len(block)
+            texts.append(block)
         elif isinstance(block, dict) and block.get("type") == "image":
-            total += IMAGE_CHARS
+            images += 1
         elif isinstance(block, dict) and isinstance(block.get("text"), str):
-            total += len(block["text"])
+            texts.append(block["text"])
         elif isinstance(block, dict):
-            total += _chars(block.get("content"))
+            text, inner_images = _text_and_images(block.get("content"))
+            texts.append(text)
+            images += inner_images
 
-    return total
+    return "".join(texts), images
 
 
 def _text_kind(text: str, is_meta: bool) -> SegmentKind:
@@ -271,17 +294,18 @@ def _text_kind(text: str, is_meta: bool) -> SegmentKind:
     return SegmentKind.USER_PROMPT
 
 
-def new_content(input_lines: list[dict]) -> list[tuple[SegmentKind, int, float | None, str | None]]:
+def _content_pieces(input_lines: list[dict]) -> list[tuple[SegmentKind, str, int, float | None, str | None]]:
     """What a call's prompt gained since the previous call, in order.
 
-    Each entry is ``(kind, chars, timestamp, tool_use_id)``; tool_use_id is set
-    only for tool results.
+    Each entry is ``(kind, text, images, timestamp, tool_use_id)``; tool_use_id
+    is set only for tool results.
     """
-    content = []
+    pieces = []
     for line in input_lines:
         ts = _ts(line)
         if line.get("type") == "attachment":
-            content.append((SegmentKind.INJECTED, _chars(line.get("attachment")), ts, None))
+            text, images = _text_and_images(line.get("attachment"))
+            pieces.append((SegmentKind.INJECTED, text, images, ts, None))
             continue
 
         if line.get("type") != "user":
@@ -290,24 +314,63 @@ def new_content(input_lines: list[dict]) -> list[tuple[SegmentKind, int, float |
         body = _message(line).get("content")
         is_meta = bool(line.get("isMeta"))
         if line.get("isCompactSummary"):
-            content.append((SegmentKind.COMPACTION_SUMMARY, _chars(body), ts, None))
+            text, images = _text_and_images(body)
+            pieces.append((SegmentKind.COMPACTION_SUMMARY, text, images, ts, None))
         elif isinstance(body, str):
-            content.append((_text_kind(body, is_meta), len(body), ts, None))
+            pieces.append((_text_kind(body, is_meta), body, 0, ts, None))
         elif isinstance(body, list):
             for block in body:
                 if not isinstance(block, dict):
                     continue
 
                 if block.get("type") == "tool_result":
-                    content.append((SegmentKind.TOOL_RESULT, _chars(block.get("content")), ts,
-                                    block.get("tool_use_id")))
+                    text, images = _text_and_images(block.get("content"))
+                    pieces.append((SegmentKind.TOOL_RESULT, text, images, ts, block.get("tool_use_id")))
                 elif block.get("type") == "text":
                     text = block.get("text") or ""
-                    content.append((_text_kind(text, is_meta), len(text), ts, None))
+                    pieces.append((_text_kind(text, is_meta), text, 0, ts, None))
                 elif block.get("type") == "image":
-                    content.append((SegmentKind.USER_PROMPT, IMAGE_CHARS, ts, None))
+                    pieces.append((SegmentKind.USER_PROMPT, "", 1, ts, None))
 
-    return content
+    return pieces
+
+
+def new_content(input_lines: list[dict]) -> list[tuple[SegmentKind, int, float | None, str | None]]:
+    """What a call's prompt gained since the previous call, as ``(kind, chars, timestamp, tool_use_id)``.
+
+    Characters are used to split a known token total among the pieces.
+    """
+    return [
+        (kind, len(text) + images * IMAGE_CHARS, ts, tool_use_id)
+        for kind, text, images, ts, tool_use_id in _content_pieces(input_lines)
+    ]
+
+
+def tokenizer_version(model: str | None) -> str:
+    """The ctok tokenizer version for a Claude model name.
+
+    Raises IngestError for a model name that doesn't identify a Claude version
+    (e.g. an internal code name).
+    """
+    match = MODEL_VERSION.search(model or "")
+    if match is None:
+        raise IngestError(f"model {model!r} doesn't identify a Claude version, so it can't be tokenized")
+
+    version = float(f"{match.group(1)}.{match.group(2) or 0}")
+    if version < 4.7:
+        return "3.0"
+
+    if version < 4.8:
+        return "4.7"
+
+    return "4.8"
+
+
+def counted_content(input_lines: list[dict], version: str) -> tuple[int, int]:
+    """(tokens, pieces) of a call's new content, counted with ctok."""
+    pieces = _content_pieces(input_lines)
+    tokens = sum(ctok.token_count(text, version) + images * IMAGE_TOKENS for _, text, images, _, _ in pieces)
+    return tokens, len(pieces)
 
 
 def _compacted(input_lines: list[dict]) -> bool:
@@ -478,45 +541,57 @@ def _notified_agents(input_lines: list[dict]) -> list[str]:
     return agent_ids
 
 
-def _output_chars(assistant_lines: list[dict]) -> int:
-    """Characters a call generated: text, thinking and tool_use inputs."""
-    total = 0
+def _visible_output(assistant_lines: list[dict]) -> str:
+    """What a call visibly generated: text, thinking text and tool_use inputs."""
+    parts = []
     for line in assistant_lines:
         for block in _message(line).get("content") or []:
             if not isinstance(block, dict):
                 continue
 
             if block.get("type") == "text":
-                total += len(block.get("text") or "")
+                parts.append(block.get("text") or "")
             elif block.get("type") == "thinking":
-                total += len(block.get("thinking") or "")
+                parts.append(block.get("thinking") or "")
             elif block.get("type") == "tool_use":
-                total += len(json.dumps(block.get("input") or {}))
+                parts.append(json.dumps(block.get("input") or {}))
 
-    return total
+    return "".join(parts)
 
 
-def output_chars_per_token(lines: list[dict], cfg: IngestConfig) -> float:
-    """The main agent's generated characters per recorded output token.
+def wrapper_overhead(main_lines: list[dict], cfg: IngestConfig) -> tuple[float, int]:
+    """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps.
 
-    Falls back to cfg.chars_per_token when the transcript has no output to measure.
+    A step is a main call followed by a call that extends its context with tool
+    results only (no user prompt, no compaction). There output_tokens is final,
+    so growth - output - ctok(new content) is the message-wrapper overhead.
     """
-    chars = 0
-    tokens = 0
-    for _, out in split_calls(lines, Counter()):
-        usage = {}
-        for line in out:
-            if _message(line).get("usage"):
-                usage = _message(line)["usage"]
+    calls = split_calls(main_lines, Counter())
+    per_piece = []
+    for k in range(len(calls) - 1):
+        (_, out), (next_inp, next_out) = calls[k], calls[k + 1]
+        try:
+            record = _record(out, str(k))
+            next_record = _record(next_out, str(k + 1))
+        except IngestError:
+            continue
 
-        if isinstance(usage.get("output_tokens"), int) and usage["output_tokens"] > 0:
-            chars += _output_chars(out)
-            tokens += usage["output_tokens"]
+        growth = next_record.prompt_tokens - record.prompt_tokens
+        user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _, _ in new_content(next_inp))
+        if _compacted(next_inp) or user_prompt or growth < 0:
+            continue
 
-    if chars == 0 or tokens == 0:
-        return cfg.chars_per_token
+        if record.output_tokens < cfg.calibration_min_output:
+            continue
 
-    return chars / tokens
+        tokens, pieces = counted_content(next_inp, tokenizer_version(_message(out[0]).get("model")))
+        per_piece.append((growth - record.output_tokens - tokens) / max(1, pieces))
+
+    if not per_piece:
+        return 0.0, 0
+
+    per_piece.sort()
+    return per_piece[len(per_piece) // 2], len(per_piece)
 
 
 def _record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
@@ -635,7 +710,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
                lines: list[dict], subagents: dict[str, tuple[list[dict], str]], *,
                parent_id: str | None = None, spawn: dict | None = None,
                spawn_call_id: str | None = None, spawn_end: float | None = None,
-               final_usage: dict | None = None, chars_per_output_token: float = 3.5) -> None:
+               final_usage: dict | None = None, overhead: float = 0.0) -> None:
     """Add one agent, its calls, its tool calls and (recursively) its subagents.
 
     subagents: spawn tool_use_id -> (transcript lines, agent id), for the whole session.
@@ -673,8 +748,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
     outputs = [r.output_tokens for r in records]
     estimated = [False] * len(calls)
     if parent_id is not None:
-        outputs, estimated = _subagent_outputs(records, calls, prompts, estimates, appends, final_usage,
-                                               chars_per_output_token)
+        outputs, estimated = _subagent_outputs(records, calls, prompts, appends, final_usage, overhead)
         report.estimated_outputs += sum(estimated)
 
     returned = [0] * len(calls)
@@ -722,8 +796,7 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
             sub_input = tool_use.get("input") or {}
             _add_agent(session, report, cfg, sub_id, str(sub_input.get("subagent_type") or "general-purpose"),
                        sub_lines, subagents, parent_id=agent_id, spawn=tool_use, spawn_call_id=cid,
-                       spawn_end=end, final_usage=outcome.get("usage"),
-                       chars_per_output_token=chars_per_output_token)
+                       spawn_end=end, final_usage=outcome.get("usage"), overhead=overhead)
             spawned[tid] = sub_id
             last = session.llm_calls_of(sub_id)[-1]
             if sub_input.get("run_in_background") or outcome.get("async"):
@@ -816,8 +889,8 @@ def _add_agent(session: Session, report: IngestReport, cfg: IngestConfig, agent_
 
 
 def _subagent_outputs(records: list[LLMCallRecord], calls: list[tuple[list[dict], list[dict]]],
-                      prompts: list[int], estimates: list[int], appends: list[bool],
-                      final_usage: dict | None, chars_per_output_token: float) -> tuple[list[int], list[bool]]:
+                      prompts: list[int], appends: list[bool], final_usage: dict | None,
+                      overhead: float) -> tuple[list[int], list[bool]]:
     """Output tokens for a subagent's calls, and which of them are estimates."""
     outputs = []
     estimated = []
@@ -830,13 +903,14 @@ def _subagent_outputs(records: list[LLMCallRecord], calls: list[tuple[list[dict]
                 estimated.append(False)
                 continue
 
+        version = tokenizer_version(_message(calls[k][1][0]).get("model"))
+        guess = 0
         if k < last and appends[k + 1]:
-            guess = prompts[k + 1] - prompts[k] - estimates[k + 1]
-        else:
-            guess = 0
+            tokens, pieces = counted_content(calls[k + 1][0], version)
+            guess = round(prompts[k + 1] - prompts[k] - tokens - overhead * pieces)
 
         if guess <= 0:
-            guess = math.ceil(_output_chars(calls[k][1]) / chars_per_output_token)
+            guess = ctok.token_count(_visible_output(calls[k][1]), version)
 
         outputs.append(max(1, record.output_tokens, guess))
         estimated.append(True)
@@ -907,9 +981,20 @@ def build_session(session_id: str, main: str | Path,
         tool_use_id: (read_lines(path, report.skipped_lines, is_subagent=True), agent_id or f"sub-{tool_use_id}")
         for tool_use_id, (path, agent_id) in (subagents or {}).items()
     }
-    report.output_chars_per_token = output_chars_per_token(main_lines, cfg)
-    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines,
-               chars_per_output_token=report.output_chars_per_token)
+    spawns = [t for _, out in split_calls(main_lines, Counter()) for t in _tool_uses(out)
+              if t.get("name") in SPAWN_TOOLS]
+    if spawns:
+        overhead, steps = wrapper_overhead(main_lines, cfg)
+        if steps < cfg.min_calibration_steps:
+            raise IngestError(f"only {steps} main-agent tool-loop steps to fit subagent output estimates on "
+                              f"(need {cfg.min_calibration_steps})")
+
+        report.wrapper_overhead_tokens = overhead
+        report.calibration_steps = steps
+    else:
+        overhead = 0.0
+
+    _add_agent(session, report, cfg, "main", "main", main_lines, sub_lines, overhead=overhead)
 
     # A call can't read more from the cache than it shares with the previous call
     # of its agent (or, for a first call, its hidden prefix).
