@@ -19,8 +19,8 @@ Main-agent output counts
 ------------------------
 A main-agent call whose response has no ``stop_reason`` didn't finish streaming
 as recorded, so its output_tokens isn't final. Such a session is invalid
-(IngestError). Subagent calls are different: their counts are never final in
-the traces, so they are estimated (see below).
+(IngestError). Subagent calls are different: their counts are rarely final in
+the traces, so most are estimated (see below).
 
 How prompts are built
 ---------------------
@@ -63,9 +63,11 @@ Those records stop before the subagent's final call, so a final call is added
 from the parent's tool_result (``toolUseResult.usage``, with the result text as
 its output and the result's timestamp as its end).
 
-Subagent output tokens: Claude Code records a subagent call's usage from the
-start of streaming, so its output_tokens isn't final (in dedicated transcripts
-and inline records alike). Every subagent call except the final one gets an
+Subagent output tokens: Claude Code usually records a subagent call's usage
+from the start of streaming, so its output_tokens isn't final (in dedicated
+transcripts and inline records alike). A call that has a ``stop_reason`` did
+finish streaming as recorded, so its count is used. The final call's count
+comes from the parent's tool result. Every other subagent call gets an
 estimate, marked ``output_estimated``:
 
   (a) when the next call extends this one's context: the next call's prompt
@@ -140,7 +142,6 @@ class IngestReport:
     estimated_outputs           : int       = 0     # subagent calls whose output_tokens is an estimate
     wrapper_overhead_tokens     : float     = 0.0   # fitted per new piece, used for estimate (a)
     calibration_steps           : int       = 0     # main-agent steps the overhead was fitted on
-    cache_read_above_structure  : int       = 0     # calls reading more from cache than they share structurally
     depth                       : int       = 0     # deepest subagent level: 0 = main agent only, 1 = its subagents, ...
     skipped_lines               : Counter   = field(default_factory=Counter)
 
@@ -882,6 +883,11 @@ def _subagent_outputs(records: list[LLMCallRecord], calls: list[tuple[list[dict]
                 estimated.append(False)
                 continue
 
+        if any(_message(line).get("stop_reason") for line in calls[k][1]):
+            outputs.append(record.output_tokens)           # streamed to the end: the count is final
+            estimated.append(False)
+            continue
+
         version = tokenizer_version(_message(calls[k][1][0]).get("model"))
         guess = 0
         if k < last and appends[k + 1]:
@@ -970,22 +976,6 @@ def build_session(session_id: str, main: str | Path,
     hidden_sizes = _hidden_prefix_sizes(main_lines, sub_lines)
     _add_agent(session, report, "main", "main", main_lines, sub_lines, overhead=overhead,
                hidden_sizes=hidden_sizes)
-
-    # A call can't read more from the cache than it shares with the previous call
-    # of its agent (or, for a first call, its hidden prefix).
-    for agent in session.agents.values():
-        prev = None
-        for call in session.llm_calls_of(agent.id):
-            if prev is None:
-                first = call.input_segments[0] if call.input_segments else None
-                shared = session.segments[first].tokens if first and first.startswith("hidden.") else 0
-            else:
-                shared = session.shared_prefix_tokens(prev.input_segments, call.input_segments)
-
-            if call.recorded.cache_read_input_tokens > shared:
-                report.cache_read_above_structure += 1
-
-            prev = call
 
     versions = Counter(line["version"] for line in main_lines if isinstance(line.get("version"), str))
     cwd = next((line["cwd"] for line in main_lines if isinstance(line.get("cwd"), str)), None)

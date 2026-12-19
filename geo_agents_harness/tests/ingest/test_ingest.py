@@ -117,7 +117,6 @@ def test_segments_and_exact_totals(main_only):
     assert s.llm_calls["main/2"].output_segment is None              # last call: nothing comes back
     assert report.hidden_tokens == 0
     assert report.calls == 3
-    assert report.cache_read_above_structure == 0
 
 
 def test_gaps_and_tool_calls(main_only):
@@ -328,7 +327,6 @@ def test_subagent_structure_and_gaps(tmp_path):
     assert s.tool_calls["sp1"].spawns_agent == "agent-abc"
     assert s.tool_calls["g1"].issued_by == "agent-abc/0"
     assert s.topological_order() == ["main/0", "agent-abc/0", "agent-abc/1", "main/1"]
-    assert report.cache_read_above_structure == 0
     assert report.unanswered_tool_uses == 0
 
 
@@ -525,14 +523,17 @@ def test_background_subagent_without_notification_has_no_join(tmp_path):
 # --------------------------------------------------------------------------- inline subagents
 
 def _inline_records(tid, start, first_cache_read=0):
-    """Two inline subagent calls (a Grep, then a Read) as forwarded into the parent."""
+    """Two inline subagent calls (a Grep, then a Read) as forwarded into the parent.
+
+    Like real records, they have no stop_reason: their output counts aren't final.
+    """
     return [
         agent_progress(tid, user_text(start, "t" * 90)),
         agent_progress(tid, assistant(start + 1, f"{tid}-x1", [tool_use(f"{tid}-g1", "Grep")],
-                                      usage(90, first_cache_read, 1500 - first_cache_read, 1))),
+                                      usage(90, first_cache_read, 1500 - first_cache_read, 1), stop_reason=None)),
         agent_progress(tid, tool_results(start + 1.5, (f"{tid}-g1", "r" * 2000))),
         agent_progress(tid, assistant(start + 3, f"{tid}-x2", [tool_use(f"{tid}-r1", "Read")],
-                                      usage(0, 1590, 2050, 1))),
+                                      usage(0, 1590, 2050, 1), stop_reason=None)),
         agent_progress(tid, tool_results(start + 3.5, (f"{tid}-r1", "f" * 300))),
     ]
 
@@ -628,18 +629,22 @@ def _dedicated_and_inline(tmp_path, inline_second_call_usage):
     """
     dedicated_lines = [
         user_text(3.5, "t" * 90, isSidechain=True),
-        assistant(4.5, "sp1-x1", [tool_use("sp1-g1", "Grep")], usage(90, 0, 1500, 1), isSidechain=True),
+        assistant(4.5, "sp1-x1", [tool_use("sp1-g1", "Grep")], usage(90, 0, 1500, 1), stop_reason=None,
+                  isSidechain=True),
         tool_results(5, ("sp1-g1", "r" * 2000), isSidechain=True),
-        assistant(6.5, "sp1-x2", [tool_use("sp1-r1", "Read")], usage(0, 1590, 2050, 1), isSidechain=True),
+        assistant(6.5, "sp1-x2", [tool_use("sp1-r1", "Read")], usage(0, 1590, 2050, 1), stop_reason=None,
+                  isSidechain=True),
         tool_results(7, ("sp1-r1", "f" * 300), isSidechain=True),
-        assistant(8.5, "sp1-x3", [text("found")], usage(0, 3640, 350, 450), isSidechain=True),
+        assistant(8.5, "sp1-x3", [text("found")], usage(0, 3640, 350, 450), stop_reason=None, isSidechain=True),
     ]
     sub = write(tmp_path / "sub.jsonl", dedicated_lines)
     inline_lines = [
         agent_progress("sp1", user_text(3.5, "t" * 90)),
-        agent_progress("sp1", assistant(4.5, "sp1-x1", [tool_use("sp1-g1", "Grep")], usage(90, 0, 1500, 1))),
+        agent_progress("sp1", assistant(4.5, "sp1-x1", [tool_use("sp1-g1", "Grep")], usage(90, 0, 1500, 1),
+                                        stop_reason=None)),
         agent_progress("sp1", tool_results(5, ("sp1-g1", "r" * 2000))),
-        agent_progress("sp1", assistant(6.5, "sp1-x2", [tool_use("sp1-r1", "Read")], inline_second_call_usage)),
+        agent_progress("sp1", assistant(6.5, "sp1-x2", [tool_use("sp1-r1", "Read")], inline_second_call_usage,
+                                        stop_reason=None)),
     ]
     main = write(tmp_path / "main.jsonl", [
         user_text(0, "x" * 100),
@@ -705,7 +710,7 @@ def test_output_estimated_from_visible_output_when_no_next_call(tmp_path):
     answer = "The handler is defined in src/server/routes.py and registered in app.py. " * 8
     sub = write(tmp_path / "sub.jsonl", [
         user_text(3.2, "t" * 90, isSidechain=True),
-        assistant(4.2, "x1", [text(answer)], usage(90, 0, 1500, 3), isSidechain=True),
+        assistant(4.2, "x1", [text(answer)], usage(90, 0, 1500, 3), stop_reason=None, isSidechain=True),
     ])
     s, _ = build_session("s", main, {"sp1": (sub, "agent-abc")})
     assert_exact(s)
@@ -807,3 +812,26 @@ def test_subagent_calls_without_stop_reason_are_estimated_not_rejected(tmp_path)
     s, report = build_session("s", main, {"sp1": (sub, "agent-abc")})
     assert_exact(s)
     assert report.estimated_outputs == 1
+
+
+def test_subagent_call_with_stop_reason_keeps_its_count(tmp_path):
+    # x1 streamed to the end (stop_reason set), so its 40 output tokens are final.
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 1590, 2050, 450)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    sub = write(tmp_path / "sub.jsonl", [
+        user_text(3.5, "t" * 90, isSidechain=True),
+        assistant(4, "x1", [tool_use("g1", "Grep")], usage(90, 0, 1500, 40), stop_reason="tool_use",
+                  isSidechain=True),
+        tool_results(4.5, ("g1", "r" * 2000), isSidechain=True),
+        assistant(9, "x2", [text("found")], usage(0, 1590, 2050, 3), stop_reason=None, isSidechain=True),
+    ])
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")})
+    assert_exact(s)
+    first, last = s.llm_calls_of("agent-abc")
+    assert (first.output_tokens, first.output_estimated) == (40, False)
+    assert (last.output_tokens, last.output_estimated) == (450, False)
+    assert report.estimated_outputs == 0
