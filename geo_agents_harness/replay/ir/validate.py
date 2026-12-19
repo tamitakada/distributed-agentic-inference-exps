@@ -99,19 +99,6 @@ def validate(session: Session, *, token_tolerance: float = 0.02, token_slack: in
         if a.id not in by_agent:
             warn("agent.no_llm_calls", "agent has no llm_calls", a.id)
 
-    # Within an agent and epoch, context should only grow: each llm_call's prompt
-    # starts with the previous llm_call's prompt. A violation isn't fatal
-    # (Claude Code can rewrite context), but it costs prefix-cache hits, so flag it.
-    for agent_id in by_agent:
-        prev = None
-        for r in session.llm_calls_of(agent_id):
-            if prev is not None and prev.context_epoch == r.context_epoch:
-                n = len(prev.input_segments)
-                if r.input_segments[:n] != prev.input_segments:
-                    warn("llm_call.non_append_context",
-                         f"prompt does not extend previous llm_call {prev.id!r} in the same epoch", r.id)
-            prev = r
-
     # --- tool calls -----------------------------------------------------------
     for tc in session.tool_calls.values():
         if tc.issued_by not in session.llm_calls:

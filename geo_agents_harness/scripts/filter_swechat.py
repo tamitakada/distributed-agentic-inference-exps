@@ -26,8 +26,6 @@ A session is usable when ALL of these hold:
                           history; those sessions are invalid)
     calls_identified      every assistant line (inline records included) has a message.id, and
                           no call's id reappears after another call started
-    no_context_rewrites   no call's prompt is smaller than the previous call's without a
-                          compaction in between
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
     outputs_final         every main-agent call ends with a stop_reason; without one, its output
                           count is from the start of streaming, not final
@@ -69,7 +67,7 @@ Subagents
 
   per_session.csv has agent_mode (single / inline / dedicated / mixed) and one count column
   per problem: missing_background, missing_foreground, missing_in_flight, inline_incomplete,
-  inline_rewrites (an inline record whose prompt shrinks), dedicated_invalid, orphan_task_rows.
+  dedicated_invalid, orphan_task_rows.
 
 Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
 The parser keys on fields that have been stable (type, timestamp, message.id/usage/content,
@@ -101,12 +99,12 @@ USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input
 PROMPT_FIELDS = USAGE_FIELDS[:3]
 
 REASON_COLUMNS = [
-    "missing_background", "missing_foreground", "missing_in_flight", "inline_incomplete", "inline_rewrites",
+    "missing_background", "missing_foreground", "missing_in_flight", "inline_incomplete",
     "dedicated_invalid", "orphan_task_rows",
 ]
 
 FUNNEL_ORDER = [
-    "claude_code", "transcript_present", "parses", "unique_lines", "calls_identified", "no_context_rewrites",
+    "claude_code", "transcript_present", "parses", "unique_lines", "calls_identified",
     "usage_complete",
     "outputs_final", "timestamps_complete", "timestamps_ordered",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
@@ -235,7 +233,6 @@ class TranscriptStats:
     repeated_lines: int = 0           # lines whose uuid already appeared in this file
     calls_without_id: int = 0         # assistant lines (inline records included) with no message.id
     split_calls: int = 0              # call ids that reappear after another call started
-    context_rewrites: int = 0         # calls whose prompt shrank with no compaction before them
     calls_without_stop: int = 0       # calls with no stop_reason on any of their lines
     call_prompts: dict[str, int | None] = field(default_factory=dict)  # call key -> prompt tokens, in order
     api_calls: int = 0
@@ -276,8 +273,6 @@ def parse_transcript(path: Path, is_subagent: bool = False) -> TranscriptStats:
     results: set[str] = set()
     seen_uuids: set[str] = set()
     stopped: dict[str, bool] = {}           # call key -> a line of the call has a stop_reason
-    compacted_before: dict[str, bool] = {}  # call key -> a compaction came before the call
-    compaction_pending = False
     last_key = None
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
@@ -309,7 +304,6 @@ def parse_transcript(path: Path, is_subagent: bool = False) -> TranscriptStats:
                 st.sidechain_lines += 1
             if (typ == "system" and obj.get("subtype") == "compact_boundary") or obj.get("isCompactSummary"):
                 st.compactions += 1
-                compaction_pending = True
 
             if typ == "progress":
                 record_inline(st, obj)
@@ -339,10 +333,6 @@ def parse_transcript(path: Path, is_subagent: bool = False) -> TranscriptStats:
                         st.split_calls += 1
                     last_key = key
 
-                    if key not in compacted_before:
-                        compacted_before[key] = compaction_pending
-                        compaction_pending = False
-
                     usage = msg.get("usage")
                     if usage or key not in calls:
                         calls[key] = usage or {}
@@ -370,8 +360,6 @@ def parse_transcript(path: Path, is_subagent: bool = False) -> TranscriptStats:
     st.api_calls = len(calls)
     st.call_prompts = {k: prompt_tokens(u) for k, u in calls.items()}
     st.calls_without_stop = sum(1 for done in stopped.values() if not done)
-    prompts = [(prompt_tokens(u), compacted_before.get(k, False)) for k, u in calls.items()]
-    st.context_rewrites = count_shrinks(prompts)
     st.calls_missing_usage = sum(
         1 for u in calls.values() if not all(isinstance(u.get(k), int) for k in USAGE_FIELDS)
     )
@@ -404,23 +392,6 @@ def prompt_tokens(usage: object) -> int | None:
         return None
 
     return sum(usage[k] for k in PROMPT_FIELDS)
-
-
-def count_shrinks(prompts: list[tuple[int | None, bool]]) -> int:
-    """Calls whose prompt is smaller than the previous call's, with no compaction before them.
-
-    prompts: (prompt tokens or None, compaction before this call) in call order.
-    """
-    shrinks = 0
-    previous = None
-    for size, compacted in prompts:
-        if size is not None and previous is not None and size < previous and not compacted:
-            shrinks += 1
-
-        if size is not None:
-            previous = size
-
-    return shrinks
 
 
 def spawn_result(block: dict, tool_use_result: object, timestamp: object = None) -> dict:
@@ -508,7 +479,6 @@ def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
         "parses": st.bad_json == 0 and st.lines > 0,
         "unique_lines": st.repeated_lines == 0,
         "calls_identified": st.calls_without_id == 0 and st.split_calls == 0,
-        "no_context_rewrites": st.context_rewrites == 0,
         "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
         "timestamps_complete": st.lines_missing_ts == 0 and st.timer.bad_timestamps == 0,
         "tools_paired": st.unmatched_tool_uses <= max_unmatched,
@@ -600,9 +570,6 @@ def evaluate(job: Job) -> dict:
             if record["full"] != set(record["calls"]) or not result.get("final_usage_ok"):
                 problems["inline_incomplete"] += 1
 
-            if count_shrinks([(size, False) for size in record["calls"].values()]):
-                problems["inline_rewrites"] += 1
-
             # Ingest adds the final call from the tool result, at the result's timestamp.
             timer = parent.inline_timers[tid]
             timer.line({"type": "assistant", "timestamp": result.get("timestamp"),
@@ -643,8 +610,7 @@ def evaluate(job: Job) -> dict:
     row["bad_lines"] = sum(t.bad_json for t in transcripts)
     row.update({
         "subagents_linked": not any(problems[k] for k in linked_problems),
-        "subagents_valid": not (problems["inline_incomplete"] or problems["inline_rewrites"]
-                                or problems["dedicated_invalid"]),
+        "subagents_valid": not (problems["inline_incomplete"] or problems["dedicated_invalid"]),
         "agent_mode": agent_mode,
         "n_subagents": sources["dedicated"] + sources["inline"],
         "n_dedicated_subagents": sources["dedicated"],

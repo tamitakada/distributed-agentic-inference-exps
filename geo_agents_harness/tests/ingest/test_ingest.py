@@ -67,10 +67,10 @@ def test_new_content_is_one_segment_labeled_by_its_kinds(tmp_path):
     ])
     s, _ = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/0") == [("main/0.in", "injected", 110)]          # no cache read: no hidden prefix
-    assert sizes(s, "main/1")[-1] == ("main/1.in", "tool_result", 45)       # 50 growth - 5 returned output
-    assert sizes(s, "main/2")[-1] == ("main/2.in", "injected", 25)
-    assert sizes(s, "main/3")[-1] == ("main/3.in", "user_prompt", 35)
+    assert sizes(s, "main/0") == [("main/0.in", "injected", 110)]          # no cache read: all fresh
+    assert sizes(s, "main/1")[-1] == ("main/1.in", "tool_result", 50)       # everything it didn't read from cache
+    assert sizes(s, "main/2")[-1] == ("main/2.in", "injected", 30)
+    assert sizes(s, "main/3")[-1] == ("main/3.in", "user_prompt", 40)
 
 
 def test_inline_sidechain_lines_skipped_in_main(tmp_path):
@@ -99,23 +99,18 @@ def main_only(tmp_path):
     ])
 
 
-def test_segments_and_exact_totals(main_only):
+def test_prompt_is_cached_prefix_of_donor_then_fresh(main_only):
+    # Each call reads the whole previous prompt from cache, then adds what it didn't read.
     s, report = build_session("s1", main_only)
     assert_exact(s)
     assert sizes(s, "main/0") == [("main/0.in", "user_prompt", 12100)]
-    assert sizes(s, "main/1") == [
+    assert sizes(s, "main/1") == [("main/0.in", "user_prompt", 12100), ("main/1.in", "tool_result", 550)]
+    assert sizes(s, "main/2") == [
         ("main/0.in", "user_prompt", 12100),
-        ("main/0.out", "assistant_output", 150),
-        ("main/1.in", "tool_result", 400),
+        ("main/1.in", "tool_result", 550),
+        ("main/2.in", "user_prompt", 1120),
     ]
-    # growth 1120 = 80 returned output + 1040 new (the prompt plus anything the transcript doesn't show)
-    assert sizes(s, "main/2")[-2:] == [
-        ("main/1.out", "assistant_output", 80),
-        ("main/2.in", "user_prompt", 1040),
-    ]
-    assert s.llm_calls["main/0"].output_segment == "main/0.out"
-    assert s.llm_calls["main/2"].output_segment is None              # last call: nothing comes back
-    assert report.hidden_tokens == 0
+    assert report.warm_prefix_tokens == 0
     assert report.calls == 3
 
 
@@ -131,40 +126,60 @@ def test_gaps_and_tool_calls(main_only):
 
     tc = s.tool_calls["t1"]
     assert tc.issued_by == "main/0"
-    assert tc.result_segment == "main/1.in"
     assert tc.recorded_duration_s == pytest.approx(2.0)
     assert tc.input == {"command": "ls"}
 
 
-def test_returned_output_capped_at_growth(tmp_path):
-    # growth 100 < output 150: only 100 of the output can have come back, and nothing else is new.
+def test_partial_cache_read_splits_the_donor_segment(tmp_path):
+    # m2 read only the first 5000 of m1's 12100 tokens: m1's fresh segment is split there.
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [tool_use("t1")], usage(100, 0, 12000, 150)),
         tool_results(5, ("t1", "y" * 400)),
-        assistant(7, "m2", [text("done")], usage(0, 12100, 100, 80)),
+        assistant(7, "m2", [text("done")], usage(7300, 5000, 0, 80)),
     ])
     s, report = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/1")[1:] == [("main/0.out", "assistant_output", 100)]
-    assert s.tool_calls["t1"].result_segment is None                 # its tokens aren't separable
+    assert sizes(s, "main/0") == [("main/0.in.0", "user_prompt", 5000), ("main/0.in.1", "user_prompt", 7100)]
+    assert sizes(s, "main/1") == [("main/0.in.0", "user_prompt", 5000), ("main/1.in", "tool_result", 7300)]
     assert report.unanswered_tool_uses == 0
 
 
-def test_hidden_prefix_from_first_call_cache_read(tmp_path):
-    # The first call read 12000 cached tokens: that prefix was shared with an earlier prompt.
+def test_cache_read_without_a_donor_comes_from_the_warm_prefix(tmp_path):
+    # The first call read 12000 cached tokens that an earlier session wrote.
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [text("ok")], usage(100, 12000, 0, 50)),
     ])
     s, report = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/0") == [("hidden.main", "system_prompt", 12000), ("main/0.in", "user_prompt", 100)]
-    assert report.hidden_tokens == 12000
-    assert report.shared_roles == 1
+    assert sizes(s, "main/0") == [("warm", "warm", 12000), ("main/0.in", "user_prompt", 100)]
+    assert (report.warm_prefix_tokens, report.warm_calls) == (12000, 1)
 
 
-def test_compaction_starts_new_epoch(tmp_path):
+def test_warm_prefix_is_split_for_shorter_reads(tmp_path):
+    # main/0 read 12000 warm tokens; the subagent's first call read 15000, more than
+    # main/0's whole prompt, so it also reads from the warm prefix, which grows to 15000.
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 12000, 0, 60)),
+        tool_results(9, ("sp1", "a" * 100)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 160, 30)),
+    ])
+    sub = write(tmp_path / "sub.jsonl", [
+        user_text(3.5, "t" * 90, isSidechain=True),
+        assistant(5, "x1", [text("found")], usage(90, 15000, 0, 50), isSidechain=True),
+    ])
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc")})
+    assert_exact(s)
+    assert (report.warm_prefix_tokens, report.warm_calls) == (15000, 2)
+    assert sizes(s, "main/0")[0] == ("warm.0", "warm", 12000)
+    assert sizes(s, "agent-abc/0")[:2] == [("warm.0", "warm", 12000), ("warm.1", "warm", 3000)]
+    assert sizes(s, "main/1")[:2] == [("warm.0", "warm", 12000), ("main/0.in", "user_prompt", 100)]
+
+
+def test_compaction_reuses_the_cached_prefix(tmp_path):
+    # After the compaction, m2 read 12000 cached tokens: the first 12000 of m1's prompt.
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [text("ok")], usage(100, 0, 12000, 150)),
@@ -173,16 +188,9 @@ def test_compaction_starts_new_epoch(tmp_path):
         user_text(20, "q" * 20),
         assistant(22, "m2", [text("ok")], usage(520, 12000, 0, 10)),
     ])
-    s, report = build_session("s", path)
+    s, _ = build_session("s", path)
     assert_exact(s)
-    assert s.llm_calls["main/1"].context_epoch == 1
-    assert report.compactions == 1
-    assert s.llm_calls["main/0"].output_segment is None              # output didn't survive compaction
-
-    # The post-compaction call read 12000 cached tokens: that is the hidden prefix, and the
-    # first call (12100 tokens) starts with it too.
-    assert sizes(s, "main/0") == [("hidden.main", "system_prompt", 12000), ("main/0.in", "user_prompt", 100)]
-    assert sizes(s, "main/1") == [("hidden.main", "system_prompt", 12000), ("main/1.in", "user_prompt", 520)]
+    assert sizes(s, "main/1") == [("main/0.in.0", "user_prompt", 12000), ("main/1.in", "user_prompt", 520)]
 
 
 def test_compaction_without_cache_read_shares_nothing(tmp_path):
@@ -198,7 +206,8 @@ def test_compaction_without_cache_read_shares_nothing(tmp_path):
     assert sizes(s, "main/1") == [("main/1.in", "compaction_summary", 12520)]
 
 
-def test_shrinking_context_without_compaction_is_invalid(tmp_path):
+def test_shrinking_context_is_valid(tmp_path):
+    # m3's prompt is smaller than m2's: only its first 12000 tokens are reused.
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [text("ok")], usage(100, 0, 12000, 150)),
@@ -207,8 +216,9 @@ def test_shrinking_context_without_compaction_is_invalid(tmp_path):
         user_text(9, "q" * 30),
         assistant(11, "m3", [text("ok")], usage(500, 12000, 0, 20)),       # shrinks to 12500
     ])
-    with pytest.raises(IngestError, match="context shrank without a compaction"):
-        build_session("s", path)
+    s, _ = build_session("s", path)
+    assert_exact(s)
+    assert sizes(s, "main/2") == [("main/0.in.0", "user_prompt", 12000), ("main/2.in", "user_prompt", 500)]
 
 
 @pytest.mark.parametrize("position", ["end", "middle"])
@@ -274,13 +284,13 @@ def test_human_prompt_before_previous_call_ended_raises(tmp_path):
 
 @pytest.mark.parametrize("line, message", [
     ({"type": "brand-new-line", "timestamp": "2026-03-01T12:00:00Z"}, "unknown line type 'brand-new-line'"),
-    ({"type": "system", "subtype": "microcompact_boundary"}, "unknown system subtype 'microcompact_boundary'"),
+    ({"type": "system", "subtype": "new_marker"}, "unknown system subtype 'new_marker'"),
     ({"type": "progress", "data": {"type": "new_progress"}}, "unknown progress type 'new_progress'"),
     ({"type": "attachment", "attachment": {"type": "new_attachment"}}, "unknown attachment type 'new_attachment'"),
     ({"type": "user", "message": {"content": [{"type": "document"}]}}, "unknown user content block 'document'"),
     ({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t",
-                                               "content": [{"type": "tool_reference", "tool_name": "X"}]}]}},
-     "unknown tool_result content block 'tool_reference'"),
+                                               "content": [{"type": "document"}]}]}},
+     "unknown tool_result content block 'document'"),
     ({"type": "assistant", "message": {"id": "m", "content": [{"type": "redacted_thinking"}]}},
      "unknown assistant content block 'redacted_thinking'"),
     ({"type": "progress", "parentToolUseID": "sp1",
@@ -383,7 +393,7 @@ def test_background_subagent_has_no_join(tmp_path):
     assert s.tool_calls["sp1"].background
 
 
-def test_parallel_subagents_share_hidden_prefix(tmp_path):
+def test_parallel_subagents_take_cached_tokens_from_what_they_wait_on(tmp_path):
     main = write(tmp_path / "main.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [
@@ -406,8 +416,10 @@ def test_parallel_subagents_share_hidden_prefix(tmp_path):
     s, _ = build_session("s", main, subagents)
     assert_exact(s)
 
-    first_segments = {s.llm_calls[f"sub-{t}/0"].input_segments[0] for t in ("sp1", "sp2")}
-    assert first_segments == {"hidden.Explore"}
+    # sp2's 1500 cached tokens come from main/0, which it waits on (sp1 runs alongside it,
+    # so sp1's prompt isn't guaranteed to be cached when sp2 starts).
+    assert sizes(s, "sub-sp2/0") == [("main/0.in.0", "user_prompt", 1500), ("sub-sp2/0.in", "user_prompt", 90)]
+    assert sizes(s, "sub-sp1/0") == [("sub-sp1/0.in", "user_prompt", 1590)]
 
     joins = sorted(g.on for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
     assert joins == ["sub-sp1/0", "sub-sp2/0"]
@@ -630,8 +642,8 @@ def test_parallel_inline_subagents_are_separated(tmp_path):
 
     joins = sorted(g.on for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
     assert joins == ["agent-sp1/2", "agent-sp2/2"]
-    assert s.llm_calls["agent-sp1/0"].input_segments[0] == "hidden.Explore"     # shared, revealed by sp2
-    assert s.llm_calls["agent-sp2/0"].input_segments[0] == "hidden.Explore"
+    assert s.llm_calls["agent-sp1/0"].input_segments == ("agent-sp1/0.in",)
+    assert s.llm_calls["agent-sp2/0"].input_segments[0] == "main/0.in.0"          # its 1500 cached tokens
 
 
 def test_inline_subagent_without_final_usage_raises(tmp_path):
@@ -809,7 +821,7 @@ def test_repeated_line_rejects_transcript(tmp_path):
         build_session("s", path)
 
 
-def test_subagents_without_cache_evidence_share_nothing(tmp_path):
+def test_first_calls_without_cache_reads_are_all_fresh(tmp_path):
     main = write(tmp_path / "main.jsonl", [
         user_text(0, "x" * 100),
         assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore"),
@@ -822,8 +834,9 @@ def test_subagents_without_cache_evidence_share_nothing(tmp_path):
     ])
     s, report = build_session("s", main)
     assert_exact(s)
-    assert "hidden.Explore" not in s.segments
-    assert report.shared_roles == 0
+    for tid in ("sp1", "sp2"):
+        assert s.llm_calls[f"agent-{tid}/0"].input_segments == (f"agent-{tid}/0.in",)
+    assert report.warm_prefix_tokens == 0
 
 
 def test_main_call_without_stop_reason_rejects_session(tmp_path):
@@ -877,3 +890,11 @@ def test_subagent_call_with_stop_reason_keeps_its_count(tmp_path):
     assert (first.output_tokens, first.output_estimated) == (40, False)
     assert (last.output_tokens, last.output_estimated) == (450, False)
     assert report.estimated_outputs == 0
+
+
+def test_tool_reference_content_is_not_counted(tmp_path):
+    from replay.ingest.claude_code import counted_content
+    line = tool_results(1, ("t1", "x"))
+    line["message"]["content"][0]["content"] = [{"type": "tool_reference", "tool_name": "WebFetch"}]
+    assert counted_content([line], "3.0") is None
+    assert counted_content([tool_results(1, ("t1", "x"))], "3.0") is not None

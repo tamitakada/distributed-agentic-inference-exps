@@ -93,20 +93,6 @@ def test_warns_on_token_mismatch(session):
     assert errors(issues) == []  # a warning, not an error
 
 
-def test_warns_on_non_append_context(session):
-    m2 = session.llm_calls["m2"]
-    session.llm_calls["m2"] = replace(m2, input_segments=("sys", "tools", "u0", "a1", "r_agent"))
-    assert "llm_call.non_append_context" in _codes(session)
-
-
-def test_non_append_allowed_across_compaction(session):
-    session.add_segment(Segment("summary", SegmentKind.COMPACTION_SUMMARY, 900))
-    m3 = session.llm_calls["m3"]
-    session.llm_calls["m3"] = replace(m3, input_segments=("sys", "tools", "summary", "u1"), context_epoch=1,
-                                     recorded=None)
-    assert "llm_call.non_append_context" not in _codes(session)
-
-
 def test_requires_single_root_agent(session):
     from replay.ir import Agent
     session.add_agent(Agent("Z", "main"))

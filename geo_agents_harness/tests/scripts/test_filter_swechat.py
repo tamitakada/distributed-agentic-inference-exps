@@ -248,18 +248,18 @@ def snapshot(tmp_path):
         [inline_no_id],
     ))
 
-    # A prompt that shrinks without a compaction is invalid; after a compaction it's fine.
+    # Prompts that shrink, with or without a compaction before them: all usable.
     small = {**USAGE, "cache_read_input_tokens": 10}
     shrink = simple_transcript()
     shrink[-1]["message"]["usage"] = small
-    add("bad_context_shrink", shrink)
+    add("ok_context_shrink", shrink)
 
     compacted = simple_transcript()
     compacted[-1]["message"]["usage"] = small
     compacted.insert(4, {"type": "system", "subtype": "compact_boundary", "timestamp": ts(3)})
     add("ok_shrink_after_compaction", compacted)
 
-    add("bad_inline_shrink", spawn_session(
+    add("ok_inline_shrink", spawn_session(
         [("in4", explore)],
         [spawn_result_line(9, "in4")],
         [inline(3, "in4", "w1"), inline(4, "in4", "w2", usage=small)],
@@ -320,8 +320,8 @@ def test_usable_set(snapshot, tmp_path):
     assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_inline",
                       "ok_failed_launch", "ok_background_dedicated", "ok_mixed", "ok_shrink_after_compaction",
                       "ok_sources_agree", "ok_sources_disagree", "ok_tool_overlap",
-                      "ok_results_out_of_order"}
-    assert summary["usable_sessions"] == 13
+                      "ok_results_out_of_order", "ok_context_shrink", "ok_inline_shrink"}
+    assert summary["usable_sessions"] == 15
     assert summary["total_sessions"] == 41
     assert summary["claude_code_sessions"] == 40
 
@@ -355,7 +355,7 @@ def test_isolation_and_usable_stats(snapshot, tmp_path):
     assert row.loc["ok_sub_worktree", "n_worktree_subagents"] == 1
     assert row.loc["ok_sub_shared", "n_worktree_subagents"] == 0
     stats = summary["usable_stats"]
-    assert stats["with_subagents"] == 8 and stats["with_worktree_subagents"] == 1
+    assert stats["with_subagents"] == 9 and stats["with_worktree_subagents"] == 1
 
 
 def test_funnel_is_monotone_and_ends_at_usable(snapshot, tmp_path):
@@ -432,8 +432,8 @@ def test_subagent_problems(snapshot, tmp_path):
 def test_multi_agent_summary(snapshot, tmp_path):
     _, summary, _ = run(snapshot, tmp_path)
     multi = summary["multi_agent"]
-    assert multi["usable_by_mode"] == {"single": 5, "inline": 1, "dedicated": 6, "mixed": 1}
-    assert multi["rejected_only_for_subagents"] == 9
+    assert multi["usable_by_mode"] == {"single": 6, "inline": 2, "dedicated": 6, "mixed": 1}
+    assert multi["rejected_only_for_subagents"] == 8
     assert multi["rejected_sessions_with"]["missing_background"] == 1
     assert multi["rejected_sessions_with"]["inline_incomplete"] == 2
 
@@ -475,14 +475,10 @@ def test_negative_gaps(snapshot, tmp_path):
     assert row.loc["ok_inline", "timestamps_ordered"] in (True, 1)
 
 
-def test_context_shrink_rejects_unless_compacted(snapshot, tmp_path):
-    df, _, usable = run(snapshot, tmp_path)
-    row = df.set_index("session_id")
-    assert row.loc["bad_context_shrink", "no_context_rewrites"] in (False, 0)
-    assert "bad_context_shrink" not in usable
-    assert row.loc["ok_shrink_after_compaction", "no_context_rewrites"] in (True, 1)
-    assert row.loc["bad_inline_shrink", "inline_rewrites"] == 1
-    assert row.loc["bad_inline_shrink", "subagents_valid"] in (False, 0)
+def test_shrinking_prompts_are_usable(snapshot, tmp_path):
+    # The replay reuses each call's recorded cache read, so a smaller prompt is fine.
+    _, _, usable = run(snapshot, tmp_path)
+    assert {"ok_context_shrink", "ok_shrink_after_compaction", "ok_inline_shrink"} <= usable
 
 
 def test_main_call_without_stop_reason_rejects_session(snapshot, tmp_path):
