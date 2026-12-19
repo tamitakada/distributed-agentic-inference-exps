@@ -198,6 +198,21 @@ def snapshot(tmp_path):
 
     add("bad_repeated_lines", repeated + [dict(repeated[1]), dict(repeated[2])])
 
+    # Calls are identified by message.id only: a missing id, or an id that reappears after
+    # another call started, is invalid (in the main transcript and in inline records).
+    no_id = simple_transcript()
+    del no_id[4]["message"]["id"]
+    add("bad_missing_id", no_id)
+    split = simple_transcript()
+    add("bad_split_call", split + [assistant(5, "m1", [{"type": "text", "text": "again"}])])
+    inline_no_id = inline(3, "ni1", "x1")
+    del inline_no_id["data"]["message"]["message"]["id"]
+    add("bad_inline_missing_id", spawn_session(
+        [("ni1", explore)],
+        [spawn_result_line(9, "ni1")],
+        [inline_no_id],
+    ))
+
     # A prompt that shrinks without a compaction is invalid; after a compaction it's fine.
     small = {**USAGE, "cache_read_input_tokens": 10}
     shrink = simple_transcript()
@@ -271,8 +286,8 @@ def test_usable_set(snapshot, tmp_path):
                       "ok_failed_launch", "ok_background_dedicated", "ok_mixed", "ok_shrink_after_compaction",
                       "ok_sources_agree", "ok_sources_disagree"}
     assert summary["usable_sessions"] == 11
-    assert summary["total_sessions"] == 34
-    assert summary["claude_code_sessions"] == 33
+    assert summary["total_sessions"] == 37
+    assert summary["claude_code_sessions"] == 36
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -394,6 +409,17 @@ def test_repeated_lines_reject_the_session(snapshot, tmp_path):
     assert "bad_repeated_lines" not in usable
     assert row.loc["bad_repeated_lines", "unique_lines"] in (False, 0)
     assert row.loc["ok_plain", "unique_lines"] in (True, 1)
+
+
+def test_calls_need_a_message_id_that_does_not_reappear(snapshot, tmp_path):
+    df, _, usable = run(snapshot, tmp_path)
+    row = df.set_index("session_id")
+    for sid in ("bad_missing_id", "bad_split_call", "bad_inline_missing_id"):
+        assert sid not in usable
+        assert row.loc[sid, "calls_identified"] in (False, 0)
+
+    assert row.loc["ok_plain", "calls_identified"] in (True, 1)
+    assert row.loc["ok_inline", "calls_identified"] in (True, 1)
 
 
 def test_context_shrink_rejects_unless_compacted(snapshot, tmp_path):

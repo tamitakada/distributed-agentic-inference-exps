@@ -229,6 +229,25 @@ def test_bad_line_rejects_transcript(tmp_path, position):
         build_session("s", path)
 
 
+def test_assistant_line_without_message_id_raises(tmp_path):
+    line = assistant(1, "m1", [text("ok")], usage(10, 0, 0, 2))
+    del line["message"]["id"]
+    path = write(tmp_path / "t.jsonl", [user_text(0, "x"), line])
+    with pytest.raises(IngestError, match="no message.id"):
+        build_session("s", path)
+
+
+def test_call_id_reappearing_after_another_call_raises(tmp_path):
+    path = write(tmp_path / "t.jsonl", [
+        user_text(0, "x"),
+        assistant(1, "m1", [text("a")], usage(10, 0, 0, 2)),
+        assistant(2, "m2", [text("b")], usage(12, 0, 0, 2)),
+        assistant(3, "m1", [text("c")], usage(10, 0, 0, 2)),
+    ])
+    with pytest.raises(IngestError, match="m1 reappears"):
+        build_session("s", path)
+
+
 def test_missing_usage_raises(tmp_path):
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x"),

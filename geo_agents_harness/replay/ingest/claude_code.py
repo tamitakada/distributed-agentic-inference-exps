@@ -197,20 +197,29 @@ def split_calls(lines: list[dict], skipped: Counter) -> list[tuple[list[dict], l
     """Group lines into API calls.
 
     Each call is ``(input_lines, assistant_lines)``: the lines since the previous
-    call, and the call's own assistant lines (several when streamed).
+    call, and the call's own assistant lines (several when streamed). A call is
+    identified by ``message.id``; an assistant line without one, or an id that
+    reappears after another call started, makes the session invalid (IngestError).
     """
     calls = []
     pending = []
+    started = set()
     for line in lines:
         if line.get("type") != "assistant":
             pending.append(line)
             continue
 
-        if calls and _call_key(calls[-1][1][-1]) == _call_key(line):
+        call_id = _call_id(line)
+        if calls and _call_id(calls[-1][1][-1]) == call_id:
             calls[-1][1].append(line)
-        else:
-            calls.append((pending, [line]))
-            pending = []
+            continue
+
+        if call_id in started:
+            raise IngestError(f"call {call_id} reappears after another call started")
+
+        started.add(call_id)
+        calls.append((pending, [line]))
+        pending = []
 
     if pending:
         skipped["trailing_lines"] += len(pending)
@@ -222,8 +231,12 @@ def _message(line: dict) -> dict:
     return line.get("message") or {}
 
 
-def _call_key(line: dict) -> str:
-    return _message(line).get("id") or line.get("requestId") or line.get("uuid") or ""
+def _call_id(line: dict) -> str:
+    call_id = _message(line).get("id")
+    if not call_id:
+        raise IngestError(f"assistant line {line.get('uuid')} has no message.id")
+
+    return call_id
 
 
 def _ts(line: dict) -> float | None:
@@ -420,7 +433,6 @@ def _inline_records(parent_lines: list[dict], tool_use_id: str) -> list[dict]:
             "type": inner.get("type"),
             "timestamp": inner.get("timestamp") or line.get("timestamp"),
             "message": inner.get("message") or {},
-            "requestId": inner.get("requestId"),
             "uuid": inner.get("uuid"),
         })
 

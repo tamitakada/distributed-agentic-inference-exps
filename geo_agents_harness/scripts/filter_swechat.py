@@ -24,6 +24,8 @@ A session is usable when ALL of these hold:
     parses                no undecodable line in the main transcript
     unique_lines          no line repeats another line's uuid (some sessions re-append earlier
                           history; those sessions are invalid)
+    calls_identified      every assistant line (inline records included) has a message.id, and
+                          no call's id reappears after another call started
     no_context_rewrites   no call's prompt is smaller than the previous call's without a
                           compaction in between
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
@@ -65,7 +67,7 @@ Subagents
 
 Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
 The parser keys on fields that have been stable (type, timestamp, message.id/usage/content,
-requestId, tool_use/tool_result blocks). Run with --limit 200 first and check per_session.csv
+tool_use/tool_result blocks). Run with --limit 200 first and check per_session.csv
 before trusting the full counts.
 """
 
@@ -95,7 +97,8 @@ REASON_COLUMNS = [
 ]
 
 FUNNEL_ORDER = [
-    "claude_code", "transcript_present", "parses", "unique_lines", "no_context_rewrites", "usage_complete",
+    "claude_code", "transcript_present", "parses", "unique_lines", "calls_identified", "no_context_rewrites",
+    "usage_complete",
     "outputs_final", "timestamps_complete",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
 ]
@@ -150,6 +153,8 @@ class TranscriptStats:
     lines: int = 0
     bad_json: int = 0
     repeated_lines: int = 0           # lines whose uuid already appeared in this file
+    calls_without_id: int = 0         # assistant lines (inline records included) with no message.id
+    split_calls: int = 0              # call ids that reappear after another call started
     context_rewrites: int = 0         # calls whose prompt shrank with no compaction before them
     calls_without_stop: int = 0       # calls with no stop_reason on any of their lines
     call_prompts: dict[str, int | None] = field(default_factory=dict)  # call key -> prompt tokens, in order
@@ -166,7 +171,8 @@ class TranscriptStats:
     spawns: list[dict] = field(default_factory=list)   # {"tool_use_id", "subagent_type", "isolation", "background"}
     # spawn tool_use_id -> {"errored", "async", "final_usage_ok"} from the spawn's tool_result
     spawn_results: dict[str, dict] = field(default_factory=dict)
-    # spawn tool_use_id -> {"calls": message id -> prompt tokens (in order), "full": ids with prompt-side usage}
+    # spawn tool_use_id -> {"calls": message id -> prompt tokens (in order), "full": ids with prompt-side usage,
+    #                       "last": the previous record's message id}
     inline: dict[str, dict] = field(default_factory=dict)
     nested_inline_spawns: int = 0
 
@@ -189,6 +195,7 @@ def parse_transcript(path: Path) -> TranscriptStats:
     stopped: dict[str, bool] = {}           # call key -> a line of the call has a stop_reason
     compacted_before: dict[str, bool] = {}  # call key -> a compaction came before the call
     compaction_pending = False
+    last_key = None
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
             raw = raw.strip()
@@ -237,8 +244,14 @@ def parse_transcript(path: Path) -> TranscriptStats:
             if typ == "assistant":
                 if msg.get("model") == "<synthetic>":
                     st.synthetic_calls += 1
+                elif not msg.get("id"):
+                    st.calls_without_id += 1
                 else:
-                    key = msg.get("id") or obj.get("requestId") or obj.get("uuid") or f"line{st.lines}"
+                    key = msg["id"]
+                    if key != last_key and key in calls:
+                        st.split_calls += 1
+                    last_key = key
+
                     if key not in compacted_before:
                         compacted_before[key] = compaction_pending
                         compaction_pending = False
@@ -359,13 +372,22 @@ def record_inline(st: TranscriptStats, obj: dict) -> None:
         return
 
     msg = inner.get("message") or {}
-    record = st.inline.setdefault(obj.get("parentToolUseID"), {"calls": {}, "full": set()})
+    key = msg.get("id")
+    if not key:
+        st.calls_without_id += 1
+        return
+
+    record = st.inline.setdefault(obj.get("parentToolUseID"), {"calls": {}, "full": set(), "last": None})
+    if key != record["last"] and key in record["calls"]:
+        st.split_calls += 1
+    record["last"] = key
+
     size = prompt_tokens(msg.get("usage"))
-    if size is not None or msg.get("id") not in record["calls"]:
-        record["calls"][msg.get("id")] = size
+    if size is not None or key not in record["calls"]:
+        record["calls"][key] = size
 
     if size is not None:
-        record["full"].add(msg.get("id"))
+        record["full"].add(key)
 
     for b in msg.get("content") or []:
         if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in SPAWN_TOOLS:
@@ -376,6 +398,7 @@ def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
     return {
         "parses": st.bad_json == 0 and st.lines > 0,
         "unique_lines": st.repeated_lines == 0,
+        "calls_identified": st.calls_without_id == 0 and st.split_calls == 0,
         "no_context_rewrites": st.context_rewrites == 0,
         "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
         "timestamps_complete": st.lines_missing_ts == 0,
