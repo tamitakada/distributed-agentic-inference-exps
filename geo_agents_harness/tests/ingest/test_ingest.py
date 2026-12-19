@@ -248,6 +248,31 @@ def test_call_id_reappearing_after_another_call_raises(tmp_path):
         build_session("s", path)
 
 
+def _overlap_session(tmp_path, next_input):
+    """m1 streams until t=5; next_input (timestamped t=3) comes before m2."""
+    return write(tmp_path / "t.jsonl", [
+        user_text(0, "x"),
+        assistant(1, "m1", [text("a")], usage(10, 0, 0, 2)),
+        assistant(5, "m1", [tool_use("t1")], usage(10, 0, 0, 5)),
+        next_input,
+        assistant(6, "m2", [text("b")], usage(0, 10, 30, 2)),
+    ])
+
+
+def test_tool_result_before_stream_end_is_a_zero_tool_gap(tmp_path):
+    # The tool ran while the model was still streaming: valid, and m2 waits 0s after m1.
+    s, report = build_session("s", _overlap_session(tmp_path, tool_results(3, ("t1", "r" * 40))))
+    assert_exact(s)
+    assert [(g.kind, g.gap_s) for g in s.llm_calls["main/1"].gaps] == [(GapKind.TOOL, 0.0)]
+    assert report.tools_overlapping_stream == 1
+
+
+def test_human_prompt_before_previous_call_ended_raises(tmp_path):
+    path = _overlap_session(tmp_path, user_text(3, "next"))
+    with pytest.raises(IngestError, match="human gap .* is negative"):
+        build_session("s", path)
+
+
 def test_missing_usage_raises(tmp_path):
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "x"),
@@ -405,6 +430,29 @@ def test_nested_subagent(tmp_path):
     assert s.tool_calls["sp2"].spawns_agent == "agent-def"
     assert [g.kind for g in s.llm_calls["agent-def/0"].gaps] == [GapKind.SPAWN]
     assert GapKind.JOIN in [g.kind for g in s.llm_calls["agent-abc/1"].gaps]
+
+
+def test_parallel_results_written_out_of_time_order(tmp_path):
+    # sp1 finishes at 9 and sp2 at 7.9, but Claude Code writes sp1's result first. m2
+    # starts once both results exist (9.2), so neither JOIN is negative.
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [
+            tool_use("sp1", "Agent", subagent_type="Explore"),
+            tool_use("sp2", "Agent", subagent_type="Explore"),
+        ], usage(100, 0, 12000, 60)),
+        tool_results(9.2, ("sp1", "a" * 100)),
+        tool_results(8.0, ("sp2", "b" * 100)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 260, 30)),
+    ])
+    subagents = {
+        "sp1": (_sub_transcript(tmp_path, "sub1", 8, "p"), None),
+        "sp2": (_sub_transcript(tmp_path, "sub2", 6.9, "q"), None),
+    }
+    s, _ = build_session("s", main, subagents)
+    assert_exact(s)
+    joins = sorted(round(g.gap_s, 3) for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
+    assert joins == [0.2, 1.3]
 
 
 def _sub_transcript(tmp_path, name, start, prefix):

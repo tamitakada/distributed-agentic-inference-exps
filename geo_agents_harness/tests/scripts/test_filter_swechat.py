@@ -183,13 +183,44 @@ def snapshot(tmp_path):
         [inline(3, "mx2", "q1")],
     ))
     add_task("ok_mixed", "mx1", simple_transcript("d"))
-    nested = inline(3, "ns1", "n1")
-    nested["data"]["message"]["message"]["content"] = [tool_use("deep", "Agent", explore)]
-    add("bad_nested_inline_spawn", spawn_session(
-        [("ns1", explore)],
-        [spawn_result_line(9, "ns1")],
-        [nested],
+
+    # A tool result timestamped before its call's stream ended: the tool ran while the
+    # model was still streaming (valid). A human prompt before the previous call ended,
+    # or a subagent ending after its parent resumed, is out of order (invalid).
+    add("ok_tool_overlap", [
+        user(0, [{"type": "text", "text": "hi"}]),
+        assistant(1, "o1", [{"type": "text", "text": "running"}]),
+        assistant(5, "o1", [tool_use("o_t1")]),
+        user(3, [tool_result("o_t1")]),
+        assistant(6, "o2", [{"type": "text", "text": "done"}]),
+    ])
+    add("bad_human_before_end", [
+        user(0, [{"type": "text", "text": "hi"}]),
+        assistant(1, "h1", [{"type": "text", "text": "a"}]),
+        assistant(4, "h1", [{"type": "text", "text": "b"}]),
+        user(3, [{"type": "text", "text": "next"}]),
+        assistant(5, "h2", [{"type": "text", "text": "done"}]),
+    ])
+    add("ok_results_out_of_order", spawn_session(
+        [("po1", explore), ("po2", explore)],
+        [spawn_result_line(9, "po1"), spawn_result_line(8, "po2")],
     ))
+    add_task("ok_results_out_of_order", "po1", [
+        user(2, [{"type": "text", "text": "look"}]),
+        assistant(9, "pa1", [{"type": "text", "text": "found"}]),
+    ])
+    add_task("ok_results_out_of_order", "po2", [
+        user(2, [{"type": "text", "text": "look"}]),
+        assistant(7, "pb1", [{"type": "text", "text": "found"}]),
+    ])
+    add("bad_join_before_end", spawn_session(
+        [("jb1", explore)],
+        [spawn_result_line(9, "jb1")],
+    ))
+    add_task("bad_join_before_end", "jb1", [
+        user(2, [{"type": "text", "text": "look"}]),
+        assistant(25, "jj1", [{"type": "text", "text": "found"}]),
+    ])
 
     # A transcript that re-appends earlier history (same uuid twice) is invalid.
     repeated = simple_transcript()
@@ -284,10 +315,11 @@ def test_usable_set(snapshot, tmp_path):
     df, summary, usable = run(snapshot, tmp_path)
     assert usable == {"ok_plain", "ok_sub_shared", "ok_sub_worktree", "ok_with_synthetic", "ok_inline",
                       "ok_failed_launch", "ok_background_dedicated", "ok_mixed", "ok_shrink_after_compaction",
-                      "ok_sources_agree", "ok_sources_disagree"}
-    assert summary["usable_sessions"] == 11
-    assert summary["total_sessions"] == 37
-    assert summary["claude_code_sessions"] == 36
+                      "ok_sources_agree", "ok_sources_disagree", "ok_tool_overlap",
+                      "ok_results_out_of_order"}
+    assert summary["usable_sessions"] == 13
+    assert summary["total_sessions"] == 40
+    assert summary["claude_code_sessions"] == 39
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -319,7 +351,7 @@ def test_isolation_and_usable_stats(snapshot, tmp_path):
     assert row.loc["ok_sub_worktree", "n_worktree_subagents"] == 1
     assert row.loc["ok_sub_shared", "n_worktree_subagents"] == 0
     stats = summary["usable_stats"]
-    assert stats["with_subagents"] == 7 and stats["with_worktree_subagents"] == 1
+    assert stats["with_subagents"] == 8 and stats["with_worktree_subagents"] == 1
 
 
 def test_funnel_is_monotone_and_ends_at_usable(snapshot, tmp_path):
@@ -387,7 +419,6 @@ def test_subagent_problems(snapshot, tmp_path):
         "bad_sub_in_flight": ("subagents_linked", "missing_in_flight"),
         "bad_orphan_task": ("subagents_linked", "orphan_task_rows"),
         "bad_sub_invalid": ("subagents_valid", "dedicated_invalid"),
-        "bad_nested_inline_spawn": ("subagents_linked", "nested_inline_spawns"),
     }
     for sid, (check, reason) in expect.items():
         assert row.loc[sid, check] in (False, 0), sid
@@ -397,8 +428,8 @@ def test_subagent_problems(snapshot, tmp_path):
 def test_multi_agent_summary(snapshot, tmp_path):
     _, summary, _ = run(snapshot, tmp_path)
     multi = summary["multi_agent"]
-    assert multi["usable_by_mode"] == {"single": 4, "inline": 1, "dedicated": 5, "mixed": 1}
-    assert multi["rejected_only_for_subagents"] == 10
+    assert multi["usable_by_mode"] == {"single": 5, "inline": 1, "dedicated": 6, "mixed": 1}
+    assert multi["rejected_only_for_subagents"] == 9
     assert multi["rejected_sessions_with"]["missing_background"] == 1
     assert multi["rejected_sessions_with"]["inline_incomplete"] == 2
 
@@ -420,6 +451,22 @@ def test_calls_need_a_message_id_that_does_not_reappear(snapshot, tmp_path):
 
     assert row.loc["ok_plain", "calls_identified"] in (True, 1)
     assert row.loc["ok_inline", "calls_identified"] in (True, 1)
+
+
+def test_negative_gaps(snapshot, tmp_path):
+    df, _, usable = run(snapshot, tmp_path)
+    row = df.set_index("session_id")
+    assert "ok_tool_overlap" in usable
+    assert row.loc["ok_tool_overlap", "tools_overlapping_stream"] == 1
+    assert row.loc["ok_tool_overlap", "negative_gaps"] == 0
+    assert "ok_results_out_of_order" in usable         # results written in spawn order, not time order
+    for sid in ("bad_human_before_end", "bad_join_before_end"):
+        assert sid not in usable
+        assert row.loc[sid, "timestamps_ordered"] in (False, 0)
+        assert row.loc[sid, "negative_gaps"] == 1
+
+    assert row.loc["ok_plain", "timestamps_ordered"] in (True, 1)
+    assert row.loc["ok_inline", "timestamps_ordered"] in (True, 1)
 
 
 def test_context_shrink_rejects_unless_compacted(snapshot, tmp_path):

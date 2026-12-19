@@ -32,6 +32,12 @@ A session is usable when ALL of these hold:
     outputs_final         every main-agent call ends with a stop_reason; without one, its output
                           count is from the start of streaming, not final
     timestamps_complete   every user/assistant line has a parseable timestamp
+    timestamps_ordered    no gap that ingest computes is negative, except a tool or spawn gap:
+                          Claude Code runs a tool as soon as its tool_use block has streamed, so a
+                          tool can finish before the call that made it ends (counted in
+                          tools_overlapping_stream). A negative human, join or other gap means the
+                          timestamps are out of order. Uses ingest's own helpers, so the replay
+                          package must be importable (pip install -e .).
     min_requests          >= --min-requests API calls in the main transcript
     tools_paired          unmatched tool_use blocks (no tool_result) <= --max-unmatched-tools
     subagents_linked      every subagent that ran can be recovered (see "Subagents" below),
@@ -62,8 +68,7 @@ Subagents
 
   per_session.csv has agent_mode (single / inline / dedicated / mixed) and one count column
   per problem: missing_background, missing_foreground, missing_in_flight, inline_incomplete,
-  inline_rewrites (an inline record whose prompt shrinks), dedicated_invalid, orphan_task_rows, nested_inline_spawns (spawns made inside an inline
-  record; not followed, so they reject the session).
+  inline_rewrites (an inline record whose prompt shrinks), dedicated_invalid, orphan_task_rows.
 
 Unknown-format notes: the Claude Code JSONL schema is internal and changed during 2026.
 The parser keys on fields that have been stable (type, timestamp, message.id/usage/content,
@@ -87,19 +92,22 @@ from pathlib import Path
 
 import pandas as pd
 
+from replay.ingest.claude_code import _latest_ts, _notified_agents, new_content
+from replay.ir import SegmentKind
+
 SPAWN_TOOLS = {"Task", "Agent"}
 USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 PROMPT_FIELDS = USAGE_FIELDS[:3]
 
 REASON_COLUMNS = [
     "missing_background", "missing_foreground", "missing_in_flight", "inline_incomplete", "inline_rewrites",
-    "dedicated_invalid", "orphan_task_rows", "nested_inline_spawns",
+    "dedicated_invalid", "orphan_task_rows",
 ]
 
 FUNNEL_ORDER = [
     "claude_code", "transcript_present", "parses", "unique_lines", "calls_identified", "no_context_rewrites",
     "usage_complete",
-    "outputs_final", "timestamps_complete",
+    "outputs_final", "timestamps_complete", "timestamps_ordered",
     "min_requests", "tools_paired", "subagents_linked", "subagents_valid", "repo_known", "commit_known",
 ]
 
@@ -149,6 +157,71 @@ def truthy(x: object) -> bool:
 # --------------------------------------------------------------------------- transcript parsing
 
 @dataclass
+class CallTimer:
+    """Ingest's gap rules, applied to one agent's lines as they are read.
+
+    Feed it the lines ingest keeps for the agent, in order. At each call's first
+    line it classifies the gap from the previous call the way ingest does.
+    """
+    joins: set[str] = field(default_factory=set)              # foreground spawns that ran: results are JOINs
+    background_agents: set[str] = field(default_factory=set)  # agent ids of background spawns that ran
+    pending: list[dict] = field(default_factory=list)         # input lines of the next call
+    key: str | None = None                                    # message id of the current call
+    end: float | None = None                                  # last timestamp of the current call
+    calls: int = 0
+    negative_gaps: int = 0
+    tools_overlapping_stream: int = 0
+    join_starts: dict[str, float | None] = field(default_factory=dict)      # spawn id -> start of the call taking its result
+    notified_starts: dict[str, float | None] = field(default_factory=dict)  # agent id -> start of the call notified of it
+
+    def line(self, obj: dict) -> None:
+        if obj.get("type") != "assistant":
+            self.pending.append(obj)
+            return
+
+        t = _ts(obj.get("timestamp"))
+        key = (obj.get("message") or {}).get("id")
+        if self.calls and key == self.key:
+            if t is not None:
+                self.end = t
+
+            return
+
+        start = _latest_ts(self.pending) or t
+        content = new_content(self.pending)
+        results = [(ts, tid) for kind, ts, tid in content if kind is SegmentKind.TOOL_RESULT]
+        notified = [a for a in _notified_agents(self.pending) if a in self.background_agents]
+        if self.calls:
+            self._check(start, content, results, notified)
+
+        for _, tid in results:
+            if tid in self.joins:
+                self.join_starts[tid] = start
+
+        for agent_id in notified:
+            self.notified_starts[agent_id] = start
+
+        self.pending = []
+        self.calls += 1
+        self.key = key
+        self.end = t
+
+    def _check(self, start: float | None, content: list, results: list, notified: list) -> None:
+        """Ingest's _call_gaps: which gap call k has, and whether it is negative."""
+        other_results = [ts for ts, tid in results if tid not in self.joins]
+        joined = len(other_results) < len(results) or notified
+        if any(kind is SegmentKind.USER_PROMPT for kind, _, _ in content) or not (other_results or joined):
+            # HUMAN, or OTHER: from the previous call's end to this call's start
+            if start is not None and self.end is not None and start < self.end:
+                self.negative_gaps += 1
+        elif other_results:
+            # TOOL: from the previous call's end to the last tool result
+            last = max((ts for ts in other_results if ts is not None), default=start)
+            if last is not None and self.end is not None and last < self.end:
+                self.tools_overlapping_stream += 1
+
+
+@dataclass
 class TranscriptStats:
     lines: int = 0
     bad_json: int = 0
@@ -174,7 +247,9 @@ class TranscriptStats:
     # spawn tool_use_id -> {"calls": message id -> prompt tokens (in order), "full": ids with prompt-side usage,
     #                       "last": the previous record's message id}
     inline: dict[str, dict] = field(default_factory=dict)
-    nested_inline_spawns: int = 0
+    # spawn tool_use_id -> CallTimer over its inline records
+    inline_timers: dict[str, CallTimer] = field(default_factory=dict)
+    timer: CallTimer = field(default_factory=CallTimer)
 
 
 def _ts(v: object) -> float | None:
@@ -186,8 +261,9 @@ def _ts(v: object) -> float | None:
         return None
 
 
-def parse_transcript(path: Path) -> TranscriptStats:
+def parse_transcript(path: Path, is_subagent: bool = False) -> TranscriptStats:
     st = TranscriptStats()
+    timer = st.timer
     calls: dict[str, dict] = {}            # call key -> last usage seen (streamed blocks repeat it)
     tool_uses: dict[str, dict] = {}
     results: set[str] = set()
@@ -217,6 +293,11 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 seen_uuids.add(obj["uuid"])
 
             typ = obj.get("type")
+            msg = obj.get("message") or {}
+            synthetic = typ == "assistant" and msg.get("model") == "<synthetic>"
+            if not synthetic and not (obj.get("isSidechain") and not is_subagent):
+                timer.line(obj)                 # the lines ingest keeps (read_lines)
+
             if obj.get("isSidechain"):
                 st.sidechain_lines += 1
             if (typ == "system" and obj.get("subtype") == "compact_boundary") or obj.get("isCompactSummary"):
@@ -237,7 +318,6 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 st.first_ts = t if st.first_ts is None else min(st.first_ts, t)
                 st.last_ts = t if st.last_ts is None else max(st.last_ts, t)
 
-            msg = obj.get("message") or {}
             content = msg.get("content")
             blocks = content if isinstance(content, list) else []
 
@@ -268,8 +348,17 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id"):
                         results.add(b["tool_use_id"])
-                        if tool_uses.get(b["tool_use_id"], {}).get("name") in SPAWN_TOOLS:
-                            st.spawn_results[b["tool_use_id"]] = spawn_result(b, obj.get("toolUseResult"))
+                        spawn = tool_uses.get(b["tool_use_id"], {})
+                        if spawn.get("name") in SPAWN_TOOLS:
+                            result = spawn_result(b, obj.get("toolUseResult"), obj.get("timestamp"))
+                            st.spawn_results[b["tool_use_id"]] = result
+                            if result["errored"]:
+                                continue
+
+                            if (spawn.get("input") or {}).get("run_in_background") or result["async"]:
+                                timer.background_agents.add(result["agent_id"])
+                            else:
+                                timer.joins.add(b["tool_use_id"])
 
     st.api_calls = len(calls)
     st.call_prompts = {k: prompt_tokens(u) for k, u in calls.items()}
@@ -291,6 +380,11 @@ def parse_transcript(path: Path) -> TranscriptStats:
                 "background": bool(inp.get("run_in_background")),
             })
     return st
+
+
+def is_before(start: float | None, end: float | None) -> bool:
+    """A JOIN gap from end to start is negative."""
+    return start is not None and end is not None and start < end
 
 
 def has_fields(usage: object, fields: tuple[str, ...]) -> bool:
@@ -322,10 +416,12 @@ def count_shrinks(prompts: list[tuple[int | None, bool]]) -> int:
     return shrinks
 
 
-def spawn_result(block: dict, tool_use_result: object) -> dict:
+def spawn_result(block: dict, tool_use_result: object, timestamp: object = None) -> dict:
     """What a spawn's tool_result says about the subagent."""
     info = tool_use_result if isinstance(tool_use_result, dict) else {}
     return {
+        "timestamp": timestamp,
+        "agent_id": info.get("agentId"),
         "errored": bool(block.get("is_error")),
         "async": info.get("status") == "async_launched" or bool(info.get("isAsync")),
         "final_usage_ok": has_fields(info.get("usage"), USAGE_FIELDS),
@@ -368,7 +464,17 @@ def record_inline(st: TranscriptStats, obj: dict) -> None:
     """Record one inline subagent message (a progress line with data.type agent_progress)."""
     data = obj.get("data") or {}
     inner = data.get("message") or {}
-    if data.get("type") != "agent_progress" or inner.get("type") != "assistant":
+    if data.get("type") != "agent_progress":
+        return
+
+    # Ingest rebuilds the subagent's lines from these records (_inline_records).
+    timer = st.inline_timers.setdefault(obj.get("parentToolUseID"), CallTimer())
+    timer.line({
+        "type": inner.get("type"),
+        "timestamp": inner.get("timestamp") or obj.get("timestamp"),
+        "message": inner.get("message") or {},
+    })
+    if inner.get("type") != "assistant":
         return
 
     msg = inner.get("message") or {}
@@ -388,10 +494,6 @@ def record_inline(st: TranscriptStats, obj: dict) -> None:
 
     if size is not None:
         record["full"].add(key)
-
-    for b in msg.get("content") or []:
-        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in SPAWN_TOOLS:
-            st.nested_inline_spawns += 1
 
 
 def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
@@ -446,6 +548,8 @@ def evaluate(job: Job) -> dict:
     problems: Counter = Counter()        # REASON_COLUMNS
     n_worktree, n_background, sub_requests = 0, 0, 0
     disagreements = []                   # dedicated logs whose inline copy differs
+    timers = [main.timer]                # every agent's CallTimer, for gap counts
+    negative_joins = 0
     while pending:
         spawn, parent = pending.pop()
         tid = spawn["tool_use_id"]
@@ -461,8 +565,15 @@ def evaluate(job: Job) -> dict:
         background = spawn["background"] or result.get("async", False)
         if task is not None and task["path"] is not None and not task["in_flight"]:
             sources["dedicated"] += 1
-            sub = parse_transcript(Path(task["path"]))
+            sub = parse_transcript(Path(task["path"]), is_subagent=True)
             transcripts.append(sub)
+            timers.append(sub.timer)
+            if background:
+                join_start = parent.timer.notified_starts.get(result.get("agent_id"))
+            else:
+                join_start = parent.timer.join_starts.get(tid)
+
+            negative_joins += is_before(join_start, sub.timer.end)
             sub_requests += sub.api_calls
             if not all(transcript_ok(sub, job.max_unmatched).values()):
                 problems["dedicated_invalid"] += 1
@@ -484,6 +595,13 @@ def evaluate(job: Job) -> dict:
 
             if count_shrinks([(size, False) for size in record["calls"].values()]):
                 problems["inline_rewrites"] += 1
+
+            # Ingest adds the final call from the tool result, at the result's timestamp.
+            timer = parent.inline_timers[tid]
+            timer.line({"type": "assistant", "timestamp": result.get("timestamp"),
+                        "message": {"id": f"{tid}/final"}})
+            timers.append(timer)
+            negative_joins += is_before(parent.timer.join_starts.get(tid), timer.end)
         elif task is not None and task["in_flight"]:
             problems["missing_in_flight"] += 1
             continue
@@ -498,7 +616,10 @@ def evaluate(job: Job) -> dict:
         n_background += background
 
     problems["orphan_task_rows"] = len(set(tasks_by_id) - seen_tasks)
-    problems["nested_inline_spawns"] = sum(t.nested_inline_spawns for t in transcripts)
+    negative_gaps = sum(t.negative_gaps for t in timers) + negative_joins
+    row["timestamps_ordered"] = negative_gaps == 0
+    row["negative_gaps"] = negative_gaps
+    row["tools_overlapping_stream"] = sum(t.tools_overlapping_stream for t in timers)
 
     if sources["dedicated"] + sources["inline"] == 0:
         agent_mode = "single"
@@ -509,8 +630,7 @@ def evaluate(job: Job) -> dict:
     else:
         agent_mode = "mixed"
 
-    linked_problems = ("missing_background", "missing_foreground", "missing_in_flight",
-                       "orphan_task_rows", "nested_inline_spawns")
+    linked_problems = ("missing_background", "missing_foreground", "missing_in_flight", "orphan_task_rows")
     row["bad_lines"] = sum(t.bad_json for t in transcripts)
     row.update({
         "subagents_linked": not any(problems[k] for k in linked_problems),
@@ -666,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
     for c in checks + REASON_COLUMNS + ["agent_mode", "n_dedicated_subagents", "n_inline_subagents",
                                         "n_failed_launches", "bad_lines", "n_subagents",
                        "source_disagreements", "source_diff_calls", "source_diff_tokens",
+                       "negative_gaps", "tools_overlapping_stream",
                        "n_worktree_subagents", "n_background_subagents", "n_compactions", "n_requests",
                        "subagent_requests", "duration_s"]:
         if c not in df.columns:

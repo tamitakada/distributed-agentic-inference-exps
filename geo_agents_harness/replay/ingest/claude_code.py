@@ -131,7 +131,7 @@ class IngestReport:
     hidden_tokens               : int       = 0     # total num tokens hidden from transcript (e.g. system prompt, tool defs)
     shared_roles                : int       = 0     # roles whose hidden prefix a cache_read revealed
     compactions                 : int       = 0     # total compaction events across all agents
-    clipped_gaps                : int       = 0     # negative recorded gaps set to 0
+    tools_overlapping_stream    : int       = 0     # tool/spawn gaps that are 0: the tool finished before the call's stream ended
     unanswered_tool_uses        : int       = 0
     failed_launches             : int       = 0     # total spawns whose tool_result is error: never ran
     background_subagents        : int       = 0     # num distinct subagents executed asynchronously
@@ -248,6 +248,12 @@ def _ts(line: dict) -> float | None:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def _latest_ts(lines: list[dict]) -> float | None:
+    """The latest timestamp among lines. Claude Code writes parallel results in
+    spawn order, not completion order, so the last line isn't always the latest."""
+    return max((t for t in map(_ts, lines) if t is not None), default=None)
 
 
 def _last_ts(lines: list[dict]) -> float | None:
@@ -648,14 +654,25 @@ def _role(spawn: dict) -> str:
 
 
 def _gap(report: IngestReport, on: str, kind: GapKind, start: float | None, prev_end: float | None) -> Gap:
+    """A gap from prev_end to start.
+
+    Claude Code runs a tool (a spawn included) as soon as its tool_use block has
+    streamed, so a tool can finish before the call that made it does: a TOOL or
+    SPAWN gap that comes out negative is 0. Any other negative gap means the
+    timestamps are out of order, and the session is invalid (IngestError).
+    """
     if start is None or prev_end is None:
         return Gap(on, kind, 0.0)
 
-    if start < prev_end:
-        report.clipped_gaps += 1
+    if start >= prev_end:
+        return Gap(on, kind, start - prev_end)
+
+    if kind in (GapKind.TOOL, GapKind.SPAWN):
+        report.tools_overlapping_stream += 1
         return Gap(on, kind, 0.0)
 
-    return Gap(on, kind, start - prev_end)
+    raise IngestError(f"{kind.name.lower()} gap on {on} is negative ({start - prev_end:.3f}s): "
+                      "timestamps are out of order")
 
 
 # --------------------------------------------------------------------------- building
@@ -699,7 +716,7 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
         for (_, out), cid in zip(calls, ids):
             if not any(_message(line).get("stop_reason") for line in out):
                 raise IngestError(f"call {cid}: no stop_reason, so its output count isn't final")
-    starts = [_last_ts(inp) or _ts(out[0]) for inp, out in calls]
+    starts = [_latest_ts(inp) or _ts(out[0]) for inp, out in calls]      # a call starts once all its input exists
     ends = [_last_ts(out) for _, out in calls]
     appends = [k > 0 and not compacted[k] and prompts[k] >= prompts[k - 1] for k in range(len(calls))]
     for k in range(1, len(calls)):
