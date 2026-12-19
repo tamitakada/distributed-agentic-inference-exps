@@ -240,15 +240,9 @@ def _message(line: dict) -> dict:
     return line.get("message") or {}
 
 
-def _ts(line: dict) -> float | None:
+def _ts(line: dict) -> float:
     value = line.get("timestamp")
-    if not isinstance(value, str) or not value:
-        return None
-
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
 def _latest_ts(lines: list[dict]) -> float | None:
@@ -389,12 +383,10 @@ def _compacted(input_lines: list[dict]) -> bool:
 
 
 def _tool_uses(assistant_lines: list[dict]) -> list[dict]:
-    return [
-        block
-        for line in assistant_lines
-        for block in _message(line).get("content") or []
-        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id")
-    ]
+    """All tool invocations in [assistant_lines], marked by type `tool_use`."""
+    return [block for line in assistant_lines 
+            for block in (line.get("message") or {}).get("content") or []
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id")]
 
 
 def _spawn_outcomes(lines: list[dict]) -> dict[str, dict]:
@@ -535,17 +527,14 @@ class ToolLoopStep:
     version: str            # ctok tokenizer version of the first call's model
 
 
-def tool_loop_steps(main_lines: list[dict]) -> list[ToolLoopStep]:
+def tool_loop_steps(tool_calls: list[tuple[list[dict], list[dict]]]) -> list[ToolLoopStep]:
     """The main agent's tool-loop steps: no user prompt or compaction in between, and growth >= 0."""
-    calls = split_calls(main_lines, Counter())
     steps = []
-    for k in range(len(calls) - 1):
-        (_, out), (next_inp, next_out) = calls[k], calls[k + 1]
-        try:
-            record = _record(out, str(k))
-            next_record = _record(next_out, str(k + 1))
-        except IngestError:
-            continue
+    for k in range(len(tool_calls) - 1):
+        (_, out), (next_inp, next_out) = tool_calls[k], tool_calls[k + 1]
+
+        record = _build_call_record(out, str(k))
+        next_record = _build_call_record(next_out, str(k + 1))
 
         growth = next_record.prompt_tokens - record.prompt_tokens
         user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _ in new_content(next_inp))
@@ -573,22 +562,20 @@ def growth_estimate(growth: int, content_tokens: int, pieces: int, overhead: flo
     return round(growth - content_tokens - overhead * pieces)
 
 
-def wrapper_overhead(main_lines: list[dict]) -> tuple[float, int]:
+def wrapper_overhead(tool_calls: list[tuple[list[dict], list[dict]]]) -> tuple[float, int]:
     """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps.
 
     With no steps the overhead is 0; with few it is noisier. Neither rejects the
     session: per-call estimates are meant to be read in aggregate.
     """
-    steps = tool_loop_steps(main_lines)
+    steps = tool_loop_steps(tool_calls)
     return fit_overhead(steps), len(steps)
 
 
-def _record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
+def _build_call_record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
     """Usage of a call: the last streamed line that carries usage has the final counts."""
-    usage = {}
-    for line in assistant_lines:
-        if _message(line).get("usage"):
-            usage = _message(line)["usage"]
+    usage = [line.get("message").get("usage") for line in assistant_lines 
+             if line.get("message") and line.get("message").get("usage")][-1]
 
     if not all(isinstance(usage.get(f), int) for f in USAGE_FIELDS):
         raise IngestError(f"call {call_id}: usage is missing fields")
@@ -633,7 +620,7 @@ def _hidden_prefix_sizes(main_lines: list[dict], subagents: dict[str, tuple[list
         calls = split_calls(lines, Counter())
         for k, (inp, out) in enumerate(calls):
             if k == 0 or _compacted(inp):
-                read = _record(out, f"{role}/{k}").cache_read_input_tokens
+                read = _build_call_record(out, f"{role}/{k}").cache_read_input_tokens
                 if read > 0:
                     evidence.setdefault(role, []).append(read)
 
@@ -709,7 +696,7 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
 
     # Look ahead over the whole transcript first.
     ids = [f"{agent_id}/{k}" for k in range(len(calls))]
-    records = [_record(out, cid) for (_, out), cid in zip(calls, ids)]
+    records = [_build_call_record(out, cid) for (_, out), cid in zip(calls, ids)]
     contents = [new_content(inp) for inp, _ in calls]
     compacted = [_compacted(inp) for inp, _ in calls]
     prompts = [r.prompt_tokens for r in records]
@@ -944,7 +931,7 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
 
 
 def build_session(session_id: str, main: str | Path,
-                  subagents: dict[str, tuple[str | Path, str | None]] | None = None, *,
+                  subagents: dict[str, tuple[str | Path, str | None]] = {}, *,
                   source: str = "", metadata: dict | None = None) -> tuple[Session, IngestReport]:
     """Build a Session from a main transcript and its subagent transcripts.
 
@@ -962,12 +949,19 @@ def build_session(session_id: str, main: str | Path,
     main_lines = read_lines(main, report.skipped_lines)
     sub_lines = {
         tool_use_id: (read_lines(path, report.skipped_lines, is_subagent=True), agent_id or f"sub-{tool_use_id}")
-        for tool_use_id, (path, agent_id) in (subagents or {}).items()
+        for tool_use_id, (path, agent_id) in subagents.items()
     }
-    spawns = [t for _, out in split_calls(main_lines, Counter()) for t in _tool_uses(out)
+
+    main_agent_tool_calls = split_calls(main_lines, Counter())
+
+    # all subagent spawn calls made by main agent
+    spawns = [t for _, out in main_agent_tool_calls for t in _tool_uses(out)
               if t.get("name") in SPAWN_TOOLS]
     if spawns:
-        overhead, steps = wrapper_overhead(main_lines)
+        # NOTE: since output tok counts are NOT accurately reported for subagents,
+        # construct an estimate from main agent output tok count trends
+
+        overhead, steps = wrapper_overhead(main_agent_tool_calls)
         report.wrapper_overhead_tokens = overhead
         report.calibration_steps = steps
     else:
