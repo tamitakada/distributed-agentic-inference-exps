@@ -124,22 +124,24 @@ class IngestError(ValueError):
 
 @dataclass
 class IngestReport:
-    calls: int = 0
-    prompt_tokens: int = 0
-    hidden_tokens: int = 0
-    shared_roles: int = 0                   # roles whose hidden prefix a cache_read revealed
-    compactions: int = 0
-    clipped_gaps: int = 0                   # negative recorded gaps set to 0
-    unanswered_tool_uses: int = 0
-    failed_launches: int = 0                # spawns whose tool_result is an error: never ran
-    background_subagents: int = 0
-    dedicated_subagents: int = 0
-    inline_subagents: int = 0
-    estimated_outputs: int = 0              # subagent calls whose output_tokens is an estimate
-    wrapper_overhead_tokens: float = 0.0    # fitted per new piece, used for estimate (a)
-    calibration_steps: int = 0              # main-agent steps the overhead was fitted on
-    cache_read_above_structure: int = 0     # calls reading more from cache than they share structurally
-    skipped_lines: Counter = field(default_factory=Counter)
+    """Stats from parsing a single session's transcript"""
+
+    calls                       : int       = 0     # total num LLM calls across all agents
+    prompt_tokens               : int       = 0     # total num prompt tokens across all LLM calls
+    hidden_tokens               : int       = 0     # total num tokens hidden from transcript (e.g. system prompt, tool defs)
+    shared_roles                : int       = 0     # roles whose hidden prefix a cache_read revealed
+    compactions                 : int       = 0     # total compaction events across all agents
+    clipped_gaps                : int       = 0     # negative recorded gaps set to 0
+    unanswered_tool_uses        : int       = 0
+    failed_launches             : int       = 0     # total spawns whose tool_result is error: never ran
+    background_subagents        : int       = 0     # num distinct subagents executed asynchronously
+    dedicated_subagents         : int       = 0     # num distinct subagents with dedicated transcripts available
+    inline_subagents            : int       = 0     # num distinct subagents with transcripts embedded in parent
+    estimated_outputs           : int       = 0     # subagent calls whose output_tokens is an estimate
+    wrapper_overhead_tokens     : float     = 0.0   # fitted per new piece, used for estimate (a)
+    calibration_steps           : int       = 0     # main-agent steps the overhead was fitted on
+    cache_read_above_structure  : int       = 0     # calls reading more from cache than they share structurally
+    skipped_lines               : Counter   = field(default_factory=Counter)
 
     def as_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "skipped_lines"}
@@ -150,24 +152,19 @@ class IngestReport:
 # --------------------------------------------------------------------------- reading lines
 
 def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False) -> list[dict]:
-    """All usable JSON lines of a transcript, in order.
+    """All usable JSON lines of a session transcript, in order.
 
     Any line that isn't a JSON object rejects the transcript: a lost line could
     be a prompt, a tool result or part of a call, which would skew the session.
     So does a line repeating an earlier line's uuid: some transcripts re-append
     earlier history, and those sessions are invalid.
-
-    In a main transcript, ``isSidechain`` lines belong to a subagent written
-    inline (an older format) and are skipped. In a subagent transcript every
-    line is a sidechain line, so they are kept.
     """
     lines = []
     seen_uuids = set()
     with open(path, encoding="utf-8", errors="replace") as f:
         for number, raw in enumerate(f, start=1):
             raw = raw.strip()
-            if not raw:
-                continue
+            if not raw: continue
 
             try:
                 obj = json.loads(raw)
@@ -183,10 +180,16 @@ def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False)
             if obj.get("uuid"):
                 seen_uuids.add(obj["uuid"])
 
+            # isSidechain marks subagent output and should not be counted
+            # within primary agent's actions
             if obj.get("isSidechain") and not is_subagent:
                 skipped["sidechain"] += 1
+
+            # <synthetic> marker is inserted for messages NOT LLM generated,
+            # e.g. API error message
             elif obj.get("type") == "assistant" and _message(obj).get("model") == "<synthetic>":
                 skipped["synthetic"] += 1
+            
             else:
                 lines.append(obj)
 
@@ -201,24 +204,28 @@ def split_calls(lines: list[dict], skipped: Counter) -> list[tuple[list[dict], l
     identified by ``message.id``; an assistant line without one, or an id that
     reappears after another call started, makes the session invalid (IngestError).
     """
-    calls = []
-    pending = []
-    started = set()
+    calls: list[tuple[list[dict], list[dict]]] = []
+    pending: list[dict] = []
+    started: set[str] = set()
     for line in lines:
         if line.get("type") != "assistant":
             pending.append(line)
             continue
 
-        call_id = _call_id(line)
-        if calls and _call_id(calls[-1][1][-1]) == call_id:
+        call_id = _message(line).get("id")
+        if not call_id:
+            raise IngestError(f"assistant line {line.get('uuid')} has no message.id")
+
+        # check if line's call ID matches the most recently started call's ID
+        if calls and _message(calls[-1][1][-1]).get("id") == call_id:
             calls[-1][1].append(line)
             continue
 
         if call_id in started:
             raise IngestError(f"call {call_id} reappears after another call started")
 
-        started.add(call_id)
-        calls.append((pending, [line]))
+        started.add(call_id)                # else, next call ID starts
+        calls.append((pending, [line]))     # flush pending lines (input since prev call)
         pending = []
 
     if pending:
@@ -229,14 +236,6 @@ def split_calls(lines: list[dict], skipped: Counter) -> list[tuple[list[dict], l
 
 def _message(line: dict) -> dict:
     return line.get("message") or {}
-
-
-def _call_id(line: dict) -> str:
-    call_id = _message(line).get("id")
-    if not call_id:
-        raise IngestError(f"assistant line {line.get('uuid')} has no message.id")
-
-    return call_id
 
 
 def _ts(line: dict) -> float | None:
