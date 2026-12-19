@@ -366,6 +366,47 @@ def test_roundtrip_after_ingest(tmp_path):
 
 # --------------------------------------------------------------------------- spawn outcomes
 
+def test_depth_counts_subagent_levels(tmp_path):
+    _, report = build_session("s", write(tmp_path / "solo.jsonl", [
+        user_text(0, "x"),
+        assistant(1, "m1", [text("ok")], usage(10, 0, 0, 2)),
+    ]))
+    assert report.depth == 0
+
+    _, report = _with_subagent(tmp_path)
+    assert report.depth == 1
+
+
+def test_nested_subagent(tmp_path):
+    # main spawns sp1 (agent-abc), which spawns sp2 (agent-def); both have dedicated logs.
+    main = write(tmp_path / "main.jsonl", [
+        user_text(0, "x" * 100),
+        assistant(3, "m1", [tool_use("sp1", "Agent", subagent_type="Explore")], usage(100, 0, 12000, 60)),
+        tool_results(9.2, ("sp1", "a" * 500)),
+        assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
+    ])
+    sub = write(tmp_path / "sub.jsonl", [
+        user_text(3.5, "t" * 90, isSidechain=True),
+        assistant(4, "x1", [tool_use("sp2", "Agent", subagent_type="Explore")], usage(90, 0, 1500, 50),
+                  isSidechain=True),
+        tool_results(7, ("sp2", "n" * 300), isSidechain=True),
+        assistant(9, "x2", [text("found")], usage(0, 1590, 300, 450), isSidechain=True),
+    ])
+    nested = write(tmp_path / "nested.jsonl", [
+        user_text(4.5, "t" * 90, isSidechain=True),
+        assistant(5.5, "y1", [text("done")], usage(90, 0, 1500, 50), isSidechain=True),
+    ])
+    s, report = build_session("s", main, {"sp1": (sub, "agent-abc"), "sp2": (nested, "agent-def")})
+    assert_exact(s)
+    assert report.depth == 2
+    assert report.dedicated_subagents == 2
+    assert s.agents["agent-abc"].parent_id == "main"
+    assert s.agents["agent-def"].parent_id == "agent-abc"
+    assert s.tool_calls["sp2"].spawns_agent == "agent-def"
+    assert [g.kind for g in s.llm_calls["agent-def/0"].gaps] == [GapKind.SPAWN]
+    assert GapKind.JOIN in [g.kind for g in s.llm_calls["agent-abc/1"].gaps]
+
+
 def _sub_transcript(tmp_path, name, start, prefix):
     return write(tmp_path / f"{name}.jsonl", [
         user_text(start, "t" * 90, isSidechain=True),

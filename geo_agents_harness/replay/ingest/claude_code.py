@@ -141,6 +141,7 @@ class IngestReport:
     wrapper_overhead_tokens     : float     = 0.0   # fitted per new piece, used for estimate (a)
     calibration_steps           : int       = 0     # main-agent steps the overhead was fitted on
     cache_read_above_structure  : int       = 0     # calls reading more from cache than they share structurally
+    depth                       : int       = 0     # deepest subagent level: 0 = main agent only, 1 = its subagents, ...
     skipped_lines               : Counter   = field(default_factory=Counter)
 
     def as_dict(self) -> dict:
@@ -664,14 +665,16 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
                parent_id: str | None = None, spawn: dict | None = None,
                spawn_call_id: str | None = None, spawn_end: float | None = None,
                final_usage: dict | None = None, overhead: float = 0.0,
-               hidden_sizes: dict[str, int] | None = None) -> None:
+               hidden_sizes: dict[str, int] | None = None, depth: int = 0) -> None:
     """Add one agent, its calls, its tool calls and (recursively) its subagents.
 
+    depth: 0 for the main agent, 1 for its subagents, and so on.
     subagents: spawn tool_use_id -> (transcript lines, agent id), for the whole session.
     final_usage: for a subagent, the final call's usage from the parent's tool result.
     hidden_sizes: hidden prefix size per role, from _hidden_prefix_sizes().
     """
     hidden_sizes = hidden_sizes or {}
+    report.depth = max(report.depth, depth)
     calls = split_calls(lines, report.skipped_lines)
     if not calls:
         raise IngestError(f"agent {agent_id!r}: transcript has no API calls")
@@ -743,7 +746,7 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
             sub_input = tool_use.get("input") or {}
             _add_agent(session, report, sub_id, _role(tool_use), sub_lines, subagents, parent_id=agent_id,
                        spawn=tool_use, spawn_call_id=cid, spawn_end=end, final_usage=outcome.get("usage"),
-                       overhead=overhead, hidden_sizes=hidden_sizes)
+                       overhead=overhead, hidden_sizes=hidden_sizes, depth=depth + 1)
             spawned[tid] = sub_id
             last = session.llm_calls_of(sub_id)[-1]
             if sub_input.get("run_in_background") or outcome.get("async"):
