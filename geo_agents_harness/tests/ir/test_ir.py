@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from agentreplay.ir import (
+from replay.ir import (
     Gap, GapKind, LLMCall, Segment, SegmentKind, Session, errors, loads, dumps,
     scale_tokens, validate,
 )
@@ -108,7 +108,7 @@ def test_non_append_allowed_across_compaction(session):
 
 
 def test_requires_single_root_agent(session):
-    from agentreplay.ir import Agent
+    from replay.ir import Agent
     session.add_agent(Agent("Z", "main"))
     assert "agent.main_count" in _codes(session)
 
@@ -159,8 +159,26 @@ def test_roundtrip(session):
     assert validate(back) == []
 
 
+def test_output_estimated_roundtrip_and_default(session):
+    assert session.llm_calls["m0"].output_estimated is False
+
+    session.llm_calls["x0"] = replace(session.llm_calls["x0"], output_estimated=True)
+    back = loads(dumps(session))
+    assert back.llm_calls["x0"].output_estimated is True
+
+
+def test_files_without_output_estimated_still_load(session):
+    import json
+    d = json.loads(dumps(session))
+    for call in d["llm_calls"]:
+        del call["output_estimated"]
+
+    back = loads(json.dumps(d))
+    assert all(not c.output_estimated for c in back.llm_calls.values())
+
+
 def test_roundtrip_file(session, tmp_path):
-    from agentreplay.ir import load, save
+    from replay.ir import load, save
     p = tmp_path / "s.json"
     save(session, p)
     assert load(p).llm_calls == session.llm_calls

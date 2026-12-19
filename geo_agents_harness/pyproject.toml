@@ -3,16 +3,16 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agentreplay"
+name = "replay"
 version = "0.1.0"
-requires-python = ">=3.10"
-dependencies = []
+requires-python = ">=3.12"
+dependencies = ["ctok>=1.4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
-include = ["agentreplay*"]
+include = ["replay*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
