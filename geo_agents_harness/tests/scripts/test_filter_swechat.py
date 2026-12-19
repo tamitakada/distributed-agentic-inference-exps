@@ -213,6 +213,10 @@ def snapshot(tmp_path):
         user(2, [{"type": "text", "text": "look"}]),
         assistant(7, "pb1", [{"type": "text", "text": "found"}]),
     ])
+    # A bookkeeping line's timestamp that doesn't parse: ingest rejects it, so the filter does too.
+    bad_ts = simple_transcript()
+    bad_ts.insert(3, {"type": "progress", "timestamp": "not a time", "data": {"type": "hook_progress"}})
+    add("bad_progress_timestamp", bad_ts)
     add("bad_join_before_end", spawn_session(
         [("jb1", explore)],
         [spawn_result_line(9, "jb1")],
@@ -318,8 +322,8 @@ def test_usable_set(snapshot, tmp_path):
                       "ok_sources_agree", "ok_sources_disagree", "ok_tool_overlap",
                       "ok_results_out_of_order"}
     assert summary["usable_sessions"] == 13
-    assert summary["total_sessions"] == 40
-    assert summary["claude_code_sessions"] == 39
+    assert summary["total_sessions"] == 41
+    assert summary["claude_code_sessions"] == 40
 
 
 def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
@@ -466,6 +470,8 @@ def test_negative_gaps(snapshot, tmp_path):
         assert row.loc[sid, "negative_gaps"] == 1
 
     assert row.loc["ok_plain", "timestamps_ordered"] in (True, 1)
+    assert "bad_progress_timestamp" not in usable
+    assert row.loc["bad_progress_timestamp", "timestamps_complete"] in (False, 0)
     assert row.loc["ok_inline", "timestamps_ordered"] in (True, 1)
 
 

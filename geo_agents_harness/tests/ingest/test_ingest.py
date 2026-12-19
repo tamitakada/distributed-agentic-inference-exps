@@ -5,7 +5,7 @@ import ctok
 import pytest
 
 from replay.ingest import IngestError, build_session
-from replay.ingest.claude_code import read_lines, tokenizer_version, wrapper_overhead
+from replay.ingest.claude_code import read_lines, split_calls, tokenizer_version, wrapper_overhead
 from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
 
 from .helpers import (
@@ -269,6 +269,48 @@ def test_tool_result_before_stream_end_is_a_zero_tool_gap(tmp_path):
 def test_human_prompt_before_previous_call_ended_raises(tmp_path):
     path = _overlap_session(tmp_path, user_text(3, "next"))
     with pytest.raises(IngestError, match="human gap .* is negative"):
+        build_session("s", path)
+
+
+@pytest.mark.parametrize("line, message", [
+    ({"type": "brand-new-line", "timestamp": "2026-03-01T12:00:00Z"}, "unknown line type 'brand-new-line'"),
+    ({"type": "system", "subtype": "microcompact_boundary"}, "unknown system subtype 'microcompact_boundary'"),
+    ({"type": "progress", "data": {"type": "new_progress"}}, "unknown progress type 'new_progress'"),
+    ({"type": "attachment", "attachment": {"type": "new_attachment"}}, "unknown attachment type 'new_attachment'"),
+    ({"type": "user", "message": {"content": [{"type": "document"}]}}, "unknown user content block 'document'"),
+    ({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t",
+                                               "content": [{"type": "tool_reference", "tool_name": "X"}]}]}},
+     "unknown tool_result content block 'tool_reference'"),
+    ({"type": "assistant", "message": {"id": "m", "content": [{"type": "redacted_thinking"}]}},
+     "unknown assistant content block 'redacted_thinking'"),
+    ({"type": "progress", "parentToolUseID": "sp1",
+      "data": {"type": "agent_progress", "message": {"type": "user", "message": {"content": [{"type": "x"}]}}}},
+     r"\(inline record\): unknown user content block 'x'"),
+])
+def test_unknown_types_raise(tmp_path, line, message):
+    path = write(tmp_path / "t.jsonl", [
+        user_text(0, "x"),
+        assistant(1, "m1", [text("ok")], usage(10, 0, 0, 2)),
+        line,
+    ])
+    with pytest.raises(IngestError, match=f"line 3.*{message}"):
+        build_session("s", path)
+
+
+def test_timestamp_that_does_not_parse_raises(tmp_path):
+    path = write(tmp_path / "t.jsonl", [
+        {**user_text(0, "x"), "timestamp": "yesterday"},
+        assistant(1, "m1", [text("ok")], usage(10, 0, 0, 2)),
+    ])
+    with pytest.raises(IngestError, match="timestamp 'yesterday' doesn't parse"):
+        build_session("s", path)
+
+
+def test_call_without_usage_raises(tmp_path):
+    line = assistant(1, "m1", [text("ok")], usage(10, 0, 0, 2))
+    del line["message"]["usage"]
+    path = write(tmp_path / "t.jsonl", [user_text(0, "x"), line])
+    with pytest.raises(IngestError, match="no usage"):
         build_session("s", path)
 
 
@@ -743,7 +785,7 @@ def test_wrapper_overhead_fitted_on_main_tool_loop_steps(tmp_path):
 
     lines.append(assistant(30, "end", [text("done")], usage(0, prompt, 0, 10)))
     path = write(tmp_path / "main.jsonl", lines)
-    overhead, steps = wrapper_overhead(read_lines(path, Counter()))
+    overhead, steps = wrapper_overhead(split_calls(read_lines(path, Counter()), Counter()))
     assert steps == 12
     assert overhead == pytest.approx(30.0)
 

@@ -115,6 +115,31 @@ MODEL_VERSION = re.compile(r"claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[
 # Text that Claude Code inserts into user messages rather than the user typing it.
 INJECTED_PREFIXES = ("<system-reminder>", "<command-", "<local-command-", "Caveat:", "<task-notification>")
 
+# Every type this module knows how to treat. Anything else is an IngestError, so a
+# new or unhandled format is reported instead of silently skipped. Lists come from
+# what the SWE-chat transcripts contain.
+LINE_TYPES = {
+    "user", "assistant", "attachment", "system", "progress",
+    # Claude Code bookkeeping, never sent to the model:
+    "queue-operation", "file-history-snapshot", "file-history-delta", "pr-link", "bridge-session",
+    "last-prompt", "atis-latch", "ai-title", "mode",
+}
+# microcompact_boundary is deliberately absent: a microcompaction rewrites the
+# prompt in place, and nothing here models that yet.
+SYSTEM_SUBTYPES = {"compact_boundary", "stop_hook_summary", "turn_duration", "api_error", "local_command"}
+PROGRESS_TYPES = {"agent_progress", "bash_progress", "hook_progress", "mcp_progress", "waiting_for_task"}
+ATTACHMENT_TYPES = {
+    "hook_success", "hook_system_message", "hook_additional_context", "deferred_tools_delta",
+    "agent_listing_delta", "mcp_instructions_delta", "skill_listing", "auto_mode", "total_tokens_reminder",
+    "output_style", "diagnostics", "edited_text_file", "queued_command", "file", "compact_file_reference",
+    "date_change",
+}
+USER_BLOCKS = {"text", "tool_result", "image"}
+# tool_reference (from ToolSearch) is deliberately absent: it stands for a tool
+# definition the transcript doesn't include, so its content can't be counted.
+TOOL_RESULT_BLOCKS = {"text", "image"}
+ASSISTANT_BLOCKS = {"text", "thinking", "tool_use"}
+
 # A background subagent's completion reaches its parent as a user message
 # "<task-notification><task-id>{agentId}</task-id>...".
 TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
@@ -182,6 +207,8 @@ def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False)
             if obj.get("uuid"):
                 seen_uuids.add(obj["uuid"])
 
+            _check_types(obj, f"{Path(path).name}: line {number}")
+
             # isSidechain marks subagent output and should not be counted
             # within primary agent's actions
             if obj.get("isSidechain") and not is_subagent:
@@ -196,6 +223,42 @@ def read_lines(path: str | Path, skipped: Counter, *, is_subagent: bool = False)
                 lines.append(obj)
 
     return lines
+
+
+def _require(value: object, known: set[str], what: str, where: str) -> None:
+    if value not in known:
+        raise IngestError(f"{where}: unknown {what} {value!r}")
+
+
+def _check_types(line: dict, where: str) -> None:
+    """Raise IngestError if the line, or a block in it, has a type this module doesn't handle."""
+    kind = line.get("type")
+    _require(kind, LINE_TYPES, "line type", where)
+    if kind == "system":
+        _require(line.get("subtype"), SYSTEM_SUBTYPES, "system subtype", where)
+    elif kind == "progress":
+        data = line.get("data") or {}
+        _require(data.get("type"), PROGRESS_TYPES, "progress type", where)
+        if data.get("type") == "agent_progress":
+            _check_types(data.get("message") or {}, f"{where} (inline record)")
+    elif kind == "attachment":
+        _require((line.get("attachment") or {}).get("type"), ATTACHMENT_TYPES, "attachment type", where)
+    elif kind in ("user", "assistant"):
+        content = _message(line).get("content")
+        if isinstance(content, str):
+            return
+
+        for block in content or []:
+            block = block if isinstance(block, dict) else {}
+            if kind == "assistant":
+                _require(block.get("type"), ASSISTANT_BLOCKS, "assistant content block", where)
+                continue
+
+            _require(block.get("type"), USER_BLOCKS, "user content block", where)
+            inner = block.get("content") if block.get("type") == "tool_result" else None
+            for item in inner if isinstance(inner, list) else []:
+                item = item if isinstance(item, dict) else {}
+                _require(item.get("type"), TOOL_RESULT_BLOCKS, "tool_result content block", where)
 
 
 def split_calls(lines: list[dict], skipped: Counter) -> list[tuple[list[dict], list[dict]]]:
@@ -240,9 +303,17 @@ def _message(line: dict) -> dict:
     return line.get("message") or {}
 
 
-def _ts(line: dict) -> float:
+def _ts(line: dict) -> float | None:
+    """A line's timestamp, or None if it has none: some line types never do
+    (e.g. file-history-snapshot, ai-title). One that doesn't parse is an IngestError."""
     value = line.get("timestamp")
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    if value is None:
+        return None
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        raise IngestError(f"line {line.get('uuid')}: timestamp {value!r} doesn't parse") from None
 
 
 def _latest_ts(lines: list[dict]) -> float | None:
@@ -527,11 +598,14 @@ class ToolLoopStep:
     version: str            # ctok tokenizer version of the first call's model
 
 
-def tool_loop_steps(tool_calls: list[tuple[list[dict], list[dict]]]) -> list[ToolLoopStep]:
-    """The main agent's tool-loop steps: no user prompt or compaction in between, and growth >= 0."""
+def tool_loop_steps(calls: list[tuple[list[dict], list[dict]]]) -> list[ToolLoopStep]:
+    """The main agent's tool-loop steps: no user prompt or compaction in between, and growth >= 0.
+
+    calls: the main agent's LLM calls, from split_calls().
+    """
     steps = []
-    for k in range(len(tool_calls) - 1):
-        (_, out), (next_inp, next_out) = tool_calls[k], tool_calls[k + 1]
+    for k in range(len(calls) - 1):
+        (_, out), (next_inp, next_out) = calls[k], calls[k + 1]
 
         record = _build_call_record(out, str(k))
         next_record = _build_call_record(next_out, str(k + 1))
@@ -562,21 +636,24 @@ def growth_estimate(growth: int, content_tokens: int, pieces: int, overhead: flo
     return round(growth - content_tokens - overhead * pieces)
 
 
-def wrapper_overhead(tool_calls: list[tuple[list[dict], list[dict]]]) -> tuple[float, int]:
+def wrapper_overhead(calls: list[tuple[list[dict], list[dict]]]) -> tuple[float, int]:
     """(tokens per new piece, steps used) fitted on the main agent's tool-loop steps.
 
     With no steps the overhead is 0; with few it is noisier. Neither rejects the
     session: per-call estimates are meant to be read in aggregate.
     """
-    steps = tool_loop_steps(tool_calls)
+    steps = tool_loop_steps(calls)
     return fit_overhead(steps), len(steps)
 
 
 def _build_call_record(assistant_lines: list[dict], call_id: str) -> LLMCallRecord:
     """Usage of a call: the last streamed line that carries usage has the final counts."""
-    usage = [line.get("message").get("usage") for line in assistant_lines 
-             if line.get("message") and line.get("message").get("usage")][-1]
+    usages = [line.get("message").get("usage") for line in assistant_lines
+              if line.get("message") and line.get("message").get("usage")]
+    if not usages:
+        raise IngestError(f"call {call_id}: no usage")
 
+    usage = usages[-1]
     if not all(isinstance(usage.get(f), int) for f in USAGE_FIELDS):
         raise IngestError(f"call {call_id}: usage is missing fields")
 
@@ -931,7 +1008,7 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
 
 
 def build_session(session_id: str, main: str | Path,
-                  subagents: dict[str, tuple[str | Path, str | None]] = {}, *,
+                  subagents: dict[str, tuple[str | Path, str | None]] | None = None, *,
                   source: str = "", metadata: dict | None = None) -> tuple[Session, IngestReport]:
     """Build a Session from a main transcript and its subagent transcripts.
 
@@ -949,19 +1026,19 @@ def build_session(session_id: str, main: str | Path,
     main_lines = read_lines(main, report.skipped_lines)
     sub_lines = {
         tool_use_id: (read_lines(path, report.skipped_lines, is_subagent=True), agent_id or f"sub-{tool_use_id}")
-        for tool_use_id, (path, agent_id) in subagents.items()
+        for tool_use_id, (path, agent_id) in (subagents or {}).items()
     }
 
-    main_agent_tool_calls = split_calls(main_lines, Counter())
+    main_calls = split_calls(main_lines, Counter())
 
     # all subagent spawn calls made by main agent
-    spawns = [t for _, out in main_agent_tool_calls for t in _tool_uses(out)
+    spawns = [t for _, out in main_calls for t in _tool_uses(out)
               if t.get("name") in SPAWN_TOOLS]
     if spawns:
         # NOTE: since output tok counts are NOT accurately reported for subagents,
         # construct an estimate from main agent output tok count trends
 
-        overhead, steps = wrapper_overhead(main_agent_tool_calls)
+        overhead, steps = wrapper_overhead(main_calls)
         report.wrapper_overhead_tokens = overhead
         report.calibration_steps = steps
     else:

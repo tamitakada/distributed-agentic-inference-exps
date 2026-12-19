@@ -31,7 +31,8 @@ A session is usable when ALL of these hold:
     usage_complete        every API call has input/cache_read/cache_creation/output tokens
     outputs_final         every main-agent call ends with a stop_reason; without one, its output
                           count is from the start of streaming, not final
-    timestamps_complete   every user/assistant line has a parseable timestamp
+    timestamps_complete   every user/assistant line has a parseable timestamp, and no other line
+                          has one that doesn't parse
     timestamps_ordered    no gap that ingest computes is negative, except a tool or spawn gap:
                           Claude Code runs a tool as soon as its tool_use block has streamed, so a
                           tool can finish before the call that made it ends (counted in
@@ -92,7 +93,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from replay.ingest.claude_code import _latest_ts, _notified_agents, new_content
+from replay.ingest.claude_code import IngestError, _latest_ts, _notified_agents, new_content
 from replay.ir import SegmentKind
 
 SPAWN_TOOLS = {"Task", "Agent"}
@@ -171,6 +172,7 @@ class CallTimer:
     calls: int = 0
     negative_gaps: int = 0
     tools_overlapping_stream: int = 0
+    bad_timestamps: int = 0                                   # input lines whose timestamp doesn't parse
     join_starts: dict[str, float | None] = field(default_factory=dict)      # spawn id -> start of the call taking its result
     notified_starts: dict[str, float | None] = field(default_factory=dict)  # agent id -> start of the call notified of it
 
@@ -187,8 +189,13 @@ class CallTimer:
 
             return
 
-        start = _latest_ts(self.pending) or t
-        content = new_content(self.pending)
+        try:
+            start = _latest_ts(self.pending) or t
+            content = new_content(self.pending)
+        except IngestError:                # a timestamp that doesn't parse: ingest rejects the session
+            self.bad_timestamps += 1
+            start, content = t, []
+
         results = [(ts, tid) for kind, ts, tid in content if kind is SegmentKind.TOOL_RESULT]
         notified = [a for a in _notified_agents(self.pending) if a in self.background_agents]
         if self.calls:
@@ -503,7 +510,7 @@ def transcript_ok(st: TranscriptStats, max_unmatched: int) -> dict[str, bool]:
         "calls_identified": st.calls_without_id == 0 and st.split_calls == 0,
         "no_context_rewrites": st.context_rewrites == 0,
         "usage_complete": st.api_calls > 0 and st.calls_missing_usage == 0,
-        "timestamps_complete": st.lines_missing_ts == 0,
+        "timestamps_complete": st.lines_missing_ts == 0 and st.timer.bad_timestamps == 0,
         "tools_paired": st.unmatched_tool_uses <= max_unmatched,
     }
 
@@ -617,6 +624,8 @@ def evaluate(job: Job) -> dict:
 
     problems["orphan_task_rows"] = len(set(tasks_by_id) - seen_tasks)
     negative_gaps = sum(t.negative_gaps for t in timers) + negative_joins
+    if any(t.bad_timestamps for t in timers):
+        row["timestamps_complete"] = False
     row["timestamps_ordered"] = negative_gaps == 0
     row["negative_gaps"] = negative_gaps
     row["tools_overlapping_stream"] = sum(t.tools_overlapping_stream for t in timers)
