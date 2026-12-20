@@ -22,7 +22,7 @@ def ts(i):
     return f"2026-03-01T12:00:{i:02d}.000Z"
 
 
-def assistant(i, msg_id, blocks, usage=USAGE, model="claude-x", stop_reason="end_turn"):
+def assistant(i, msg_id, blocks, usage=USAGE, model="claude-sonnet-4-5", stop_reason="end_turn"):
     message = {"id": msg_id, "model": model, "role": "assistant", "content": blocks, "usage": usage}
     if stop_reason is not None:
         message["stop_reason"] = stop_reason
@@ -70,7 +70,8 @@ def inline(i, parent_tid, msg_id, usage=USAGE):
     return {"type": "progress", "timestamp": ts(i), "parentToolUseID": parent_tid,
             "data": {"type": "agent_progress", "agentId": f"agent-{parent_tid}",
                      "message": {"type": "assistant", "timestamp": ts(i),
-                                 "message": {"id": msg_id, "content": [], "usage": usage}}}}
+                                 "message": {"id": msg_id, "model": "claude-sonnet-4-5", "content": [],
+                                             "usage": usage}}}}
 
 
 def spawn_result_line(i, tid, *, status="completed", final_usage=USAGE, is_error=False):
@@ -333,9 +334,11 @@ def test_each_bad_session_fails_the_right_check(snapshot, tmp_path):
         "bad_codex": "claude_code", "bad_missing_file": "transcript_present", "bad_usage": "usage_complete",
         "bad_timestamp": "timestamps_complete", "bad_unmatched_tool": "tools_paired",
         "bad_one_request": "min_requests", "bad_spawn_unlinked": "subagents_linked",
-        "bad_sub_no_transcript": "subagents_linked", "bad_sub_in_flight": "subagents_linked",
-        "bad_orphan_task": "subagents_linked", "bad_sub_invalid": "subagents_valid",
+        "bad_sub_no_transcript": "subagents_linked",
         "bad_no_repo": "repo_known", "bad_no_commit": "commit_known",
+        "bad_inline_no_cache": "usage_complete", "bad_inline_no_final_usage": "usage_complete",
+        "bad_background_no_log": "subagents_linked", "bad_sub_invalid": "usage_complete",
+        "bad_sub_in_flight": "tasks_complete", "bad_orphan_task": "tasks_complete",
     }
     for sid, check in expect.items():
         assert row.loc[sid, check] in (False, 0), (sid, check)
@@ -346,7 +349,7 @@ def test_streamed_lines_counted_once_and_synthetic_ignored(snapshot, tmp_path):
     row = df.set_index("session_id")
     assert row.loc["ok_plain", "n_requests"] == 2
     assert row.loc["ok_with_synthetic", "n_requests"] == 2
-    assert row.loc["ok_with_synthetic", "synthetic_calls"] == 1
+    assert row.loc["ok_with_synthetic", "synthetic_lines"] == 1
 
 
 def test_usable_stats(snapshot, tmp_path):
@@ -391,7 +394,7 @@ def test_bad_line_in_subagent_transcript_counts(snapshot, tmp_path):
     df, _, usable = run(snapshot, tmp_path)
     row = df.set_index("session_id")
     assert row.loc["ok_sub_shared", "bad_lines"] == 1
-    assert row.loc["ok_sub_shared", "subagents_valid"] in (False, 0)
+    assert row.loc["ok_sub_shared", "parses"] in (False, 0)
     assert "ok_sub_shared" not in usable
 
 
@@ -410,30 +413,14 @@ def test_subagent_sources_and_modes(snapshot, tmp_path):
     assert row.loc["ok_background_dedicated", "n_background_subagents"] == 1
 
 
-def test_subagent_problems(snapshot, tmp_path):
-    df, _, _ = run(snapshot, tmp_path)
-    row = df.set_index("session_id")
-    expect = {
-        "bad_inline_no_cache": ("subagents_valid", "inline_incomplete"),
-        "bad_inline_no_final_usage": ("subagents_valid", "inline_incomplete"),
-        "bad_background_no_log": ("subagents_linked", "missing_background"),
-        "bad_spawn_unlinked": ("subagents_linked", "missing_foreground"),
-        "bad_sub_in_flight": ("subagents_linked", "missing_in_flight"),
-        "bad_orphan_task": ("subagents_linked", "orphan_task_rows"),
-        "bad_sub_invalid": ("subagents_valid", "dedicated_invalid"),
-    }
-    for sid, (check, reason) in expect.items():
-        assert row.loc[sid, check] in (False, 0), sid
-        assert row.loc[sid, reason] >= 1, sid
-
-
 def test_multi_agent_summary(snapshot, tmp_path):
     _, summary, _ = run(snapshot, tmp_path)
     multi = summary["multi_agent"]
     assert multi["usable_by_mode"] == {"single": 6, "inline": 2, "dedicated": 6, "mixed": 1}
-    assert multi["rejected_only_for_subagents"] == 8
-    assert multi["rejected_sessions_with"]["missing_background"] == 1
-    assert multi["rejected_sessions_with"]["inline_incomplete"] == 2
+    # unlinked: bad_spawn_unlinked, bad_sub_no_transcript, bad_background_no_log;
+    # task rows: bad_sub_in_flight, bad_orphan_task
+    assert multi["rejected_only_for_subagents"] == 5
+    assert multi["rejected_sessions_failing"] == {"subagents_linked": 3, "tasks_complete": 2}
 
 
 def test_repeated_lines_reject_the_session(snapshot, tmp_path):
@@ -484,7 +471,6 @@ def test_main_call_without_stop_reason_rejects_session(snapshot, tmp_path):
     row = df.set_index("session_id")
     assert "bad_unfinished_output" not in usable
     assert row.loc["bad_unfinished_output", "outputs_final"] in (False, 0)
-    assert row.loc["bad_unfinished_output", "calls_without_stop"] == 1
     assert row.loc["ok_plain", "outputs_final"] in (True, 1)
 
 

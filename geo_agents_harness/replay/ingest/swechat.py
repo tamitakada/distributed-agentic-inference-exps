@@ -60,13 +60,20 @@ class SweChatIndex:
 
         # session_id -> {spawn tool_use_id: (subagent transcript path, agent id or None)}
         self.subagents: dict[str, dict[str, tuple[Path, str | None]]] = {}
+        # session_id -> every subagent_tasks row's tool_use_id, and those still running when recorded
+        self.task_ids: dict[str, set[str]] = {}
+        self.in_flight: dict[str, set[str]] = {}
         try:
             tasks = _load_table(self.root, "subagent_tasks",
-                                ["session_id", "tool_use_id", "transcript_path", "agent_id"])
+                                ["session_id", "tool_use_id", "transcript_path", "agent_id", "in_flight"])
         except FileNotFoundError:
             return
 
         for r in tasks.itertuples(index=False):
+            self.task_ids.setdefault(r.session_id, set()).add(r.tool_use_id)
+            if getattr(r, "in_flight", None) == True:    # a parquet bool may be numpy.bool_; NaN/None are False
+                self.in_flight.setdefault(r.session_id, set()).add(r.tool_use_id)
+
             path = self._resolve(getattr(r, "transcript_path", None))
             if path is None:
                 continue

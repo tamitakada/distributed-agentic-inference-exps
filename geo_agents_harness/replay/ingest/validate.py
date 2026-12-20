@@ -51,11 +51,12 @@ from .transcript import (
     split_calls, subagent_lines, ts,
 )
 
-CHECKS = (
-    "parses", "unique_lines", "known_types", "timestamps_complete", "calls_identified",
-    "has_calls", "usage_complete", "outputs_final", "subagents_linked",
-    "timestamps_ordered", "tokenizable",
+STAGES = (
+    ("parses", "unique_lines", "known_types", "timestamps_complete", "calls_identified"),
+    ("has_calls", "usage_complete", "outputs_final", "subagents_linked"),
+    ("timestamps_ordered", "tokenizable"),
 )
+CHECKS = tuple(check for stage in STAGES for check in stage)
 
 # Every type ingest knows how to treat. Lists come from what the SWE-chat
 # transcripts contain.

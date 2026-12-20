@@ -64,9 +64,9 @@ from .transcript import (
     ContentKind, IngestError, call_record, call_times, compacted, is_background, message, new_content,
     notified_agents, raw_gaps, role, spawn_outcomes, spawns, split_calls, subagent_lines, tool_uses,
 )
-from .validate import validate_session
+from .validate import ValidSession, validate_session
 
-__all__ = ["IngestError", "IngestReport", "build_session"]
+__all__ = ["IngestError", "IngestReport", "build_session", "parse_session"]
 
 
 @dataclass
@@ -107,8 +107,13 @@ def build_session(session_id: str, main: str | Path,
 
     Raises IngestError if the session is invalid (see validate.py).
     """
-    valid = validate_session(main, subagents)
-    report = IngestReport(skipped_lines=valid.skipped)
+    return parse_session(session_id, validate_session(main, subagents), source=source, metadata=metadata)
+
+
+def parse_session(session_id: str, valid: ValidSession, *, source: str = "",
+                  metadata: dict | None = None) -> tuple[Session, IngestReport]:
+    """Build a Session from transcripts that passed validation (validate.check_session)."""
+    report = IngestReport(skipped_lines=Counter(valid.skipped))
     session = Session(id=session_id, source=source, metadata=dict(metadata or {}))
 
     overhead = 0.0
