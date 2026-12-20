@@ -19,12 +19,34 @@ DTYPE=${DTYPE:-float16}
 SERVED_NAME=${SERVED_NAME:-replay-model}
 EXTRA=${EXTRA:-}
 
+# Paths: the model is resolved to an absolute path and mounted explicitly, and HF_HOME (yours, if
+# set; else ./.hf) is mounted too, so nothing depends on the container's working directory or on
+# Apptainer's default mounts. HF_HUB_OFFLINE=1 (default) makes a missing local model fail clearly
+# instead of falling back to a Hugging Face download.
+BINDS=(--bind "$(readlink -f "$PWD")")
+if [ -e "$MODEL" ]; then
+  MODEL=$(readlink -f "$MODEL")
+  BINDS+=(--bind "$MODEL")
+elif [[ "$MODEL" == ./* || "$MODEL" == /* || "$MODEL" == models/* ]]; then
+  echo "ERROR: model path '$MODEL' does not exist (run from the kvmig directory, or use an absolute path)" >&2
+  exit 2
+fi
+HF_HOME=${HF_HOME:-$PWD/.hf}
+mkdir -p "$HF_HOME"
+HF_HOME=$(readlink -f "$HF_HOME")
+BINDS+=(--bind "$HF_HOME")
+echo "serve: model=$MODEL gpu=$GPU port=$PORT HF_HOME=$HF_HOME offline=${HF_HUB_OFFLINE:-1}"
+
 # VLLM_SERVER_DEV_MODE=1 exposes POST /reset_prefix_cache, used to isolate runs.
+# VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 lets max_model_len exceed the model's native context: outputs are
+# replayed, so generation quality past it is irrelevant; compute and KV per token are unchanged.
 exec apptainer exec --nv --cleanenv \
   --env CUDA_VISIBLE_DEVICES="$GPU" \
   --env VLLM_SERVER_DEV_MODE=1 \
-  --env HF_HOME="${HF_HOME:-$PWD/.hf}" \
-  --bind "$PWD" \
+  --env VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 \
+  --env HF_HOME="$HF_HOME" \
+  --env HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
+  "${BINDS[@]}" \
   "$VLLM_SIF" \
   vllm serve "$MODEL" \
     --served-model-name "$SERVED_NAME" \

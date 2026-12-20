@@ -146,13 +146,33 @@ def resolve_mapping(mapping, recorded_model: str):
     return best[1:] if best else (None, None, {})
 
 
+def hf_cache_config(repo_id: str) -> str | None:
+    """config.json of a Hugging Face repo id already in the local cache ($HF_HOME/hub)."""
+    home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    snaps = sorted((home / "hub" / f"models--{repo_id.replace('/', '--')}" / "snapshots").glob("*/config.json"))
+    return str(snaps[-1]) if snaps else None
+
+
 def replay_config(model: str | None, cfgp: str | None, fallback: str | None) -> str | None:
-    """config.json used for sizing: explicit, else <model dir>/config.json if local, else fallback."""
+    """config.json used for sizing: explicit, else <model dir>/config.json if local, else the
+    Hugging Face cache copy of a repo id, else fallback."""
     if cfgp:
         return cfgp
     if model and (Path(model) / "config.json").exists():
         return str(Path(model) / "config.json")
+    if model and "/" in model and not Path(model).exists():
+        return hf_cache_config(model) or fallback
     return fallback
+
+
+def resolve_model(model: str, base: Path | None = None) -> str:
+    """Absolute path for a local model dir (relative to cwd, else to the config file's folder);
+    anything else (a repo id) is returned unchanged."""
+    for root in [Path.cwd()] + ([base] if base else []):
+        p = (root / model) if not Path(model).is_absolute() else Path(model)
+        if p.exists():
+            return str(p.resolve())
+    return model
 
 
 # ----------------------------------------------------------------------------- plan
@@ -185,6 +205,8 @@ def cmd_plan(a):
         if rmodel is None and mapping:
             print(f"warning: no --map entry matches {rm}")
         rmodel = rmodel or a.replay_model or f"<replay model for {rm}>"
+        if not rmodel.startswith("<"):
+            rmodel = resolve_model(rmodel)
         cfg_used = replay_config(rmodel, cfgp, a.model_config)
         vocab = a.vocab_size
         if cfg_used and Path(cfg_used).exists():
@@ -205,7 +227,7 @@ def cmd_plan(a):
     for k, m in models.items():
         print(f"  {k:<22} {m['match'][0]:<28} -> {m['replay_model']:<26} agents={m['_agents']:<3} "
               f"moved={m['_moved_agents']:<3} " + "  ".join(f"{n}:gpu{e['gpu']}:{e['port']}" for n, e in m["endpoints"].items()))
-    from .profile import param_bytes
+    from .profile import embedding_bytes, param_bytes
     from .workload import kv_bytes_per_token
     print(f"GPU fit per model ({a.gpu_gb} GB GPU, util 0.9, 1.5 GB runtime overhead):")
     worst = 1.0
@@ -215,7 +237,8 @@ def cmd_plan(a):
             print(f"  {k:<22} no config.json for {m['replay_model']} (give MODEL@config.json or --model-config)")
             continue
         kvb = kv_bytes_per_token(cp)
-        wb = param_bytes(cp) * m.get("weight_bits", 16) / 16
+        emb = embedding_bytes(cp)          # quantised checkpoints keep embeddings / LM head at 16 bits
+        wb = (param_bytes(cp) - emb) * m.get("weight_bits", 16) / 16 + emb
         budget = a.gpu_gb * m["gpu_util"] * 1e9 - wb - 1.5e9
         need = m["_peak_resident_tokens"] * kvb
         if budget <= 0:
@@ -275,7 +298,15 @@ def cmd_launch(a):
             continue
         if str(m.get("replay_model", "")).startswith("<"):
             raise SystemExit(f"{mkey}: set replay_model in {a.config}")
-        env = dict(os.environ, MODEL=str(m["replay_model"]), PORT=str(ep["port"]), GPU=str(ep["gpu"]),
+        model = resolve_model(str(m["replay_model"]), Path(a.config).resolve().parent)
+        looks_local = model.startswith(("/", "./", "../", "models/")) or model.count("/") != 1
+        if looks_local and not Path(model).exists():
+            raise SystemExit(f"{mkey}: model folder {model} not found (check the download, or use an absolute path "
+                             f"in {a.config})")
+        if not looks_local and not Path(model).exists() and not hf_cache_config(model):
+            print(f"warning: {mkey}: {model} is not a local folder and not in the HF cache at "
+                  f"{os.environ.get('HF_HOME', '~/.cache/huggingface')}; servers run offline", file=sys.stderr)
+        env = dict(os.environ, MODEL=model, PORT=str(ep["port"]), GPU=str(ep["gpu"]),
                    MAX_LEN=str(m.get("max_model_len", 32768)), GPU_UTIL=str(m.get("gpu_util", 0.9)),
                    SERVED_NAME=m.get("served_name", mkey), TP="1", EXTRA=m.get("extra_args", ""),
                    DTYPE=m.get("dtype", "float16"))

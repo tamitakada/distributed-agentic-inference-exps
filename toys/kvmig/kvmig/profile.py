@@ -10,6 +10,14 @@ from .trace import parse_session
 from .workload import Tok, apply_window, build_workload, kv_bytes_per_token, load_estimator, spawn_points
 
 
+def embedding_bytes(config_path: str, dtype_bytes: int = 2) -> int:
+    """Input embedding + LM head (kept at 16 bits by AWQ/GPTQ checkpoints)."""
+    p = Path(config_path)
+    c = json.loads((p / "config.json" if p.is_dir() else p).read_text())
+    c = c.get("text_config", c)
+    return c.get("vocab_size", 32000) * c["hidden_size"] * (1 if c.get("tie_word_embeddings") else 2) * dtype_bytes
+
+
 def param_bytes(config_path: str, dtype_bytes: int = 2) -> int:
     p = Path(config_path)
     c = json.loads((p / "config.json" if p.is_dir() else p).read_text())
