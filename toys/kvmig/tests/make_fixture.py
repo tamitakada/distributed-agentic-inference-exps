@@ -76,7 +76,10 @@ def call(agent, sec, blocks, total_in, cached, out_tok, side=False):
     mcount[0] += 1
     mid = f"msg_{mcount[0]:03d}"
     for i, b in enumerate(blocks):   # Claude Code writes one line per content block
+        last = i == len(blocks) - 1
         emit(agent, "assistant", [b], sec + 0.2 * i, usage(total_in, cached, out_tok), mid, side)
+        if last:   # final line carries the stop_reason (main agent: final usage)
+            lines[-1]["message"]["stop_reason"] = "tool_use" if b.get("type") == "tool_use" else "end_turn"
 
 
 README = "# toyproj\nA toy CLI.\n"

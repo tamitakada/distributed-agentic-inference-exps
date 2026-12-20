@@ -12,7 +12,8 @@ The claim being tested is about a centralised architecture. The harness and a si
 ```
 kvmig/trace.py      parse Claude Code JSONL (both layouts: inline sidechains or agent-*.jsonl files)
 kvmig/workload.py   token-level workload (usage- or text-based) with --scale; windows; exact-prefix construction
-kvmig/estimators.py STUB: subagent output-token estimator, fill in
+kvmig/estimators.py adapter: assembles the inputs of subagent_output.py from parsed transcripts
+kvmig/subagent_output.py  subagent output-token estimator (geo_agents_harness method, integrated unchanged; needs ctok)
 kvmig/profile.py    agent tree, token counts, tool usage, timing, KV fit at a scale
 kvmig/replay.py     run conditions C0, C0B, C1, C1c, C2, C3 against node A and node B
 kvmig/analyze.py    paired overheads, bootstrap CIs, TOST equivalence, cache checks, figure
@@ -36,7 +37,7 @@ Messages with `model == "<synthetic>"` (written by the client, not the API) coun
 
 - **Context sizes come from recorded usage** (`--tokens usage`, the default). Call j's prompt has exactly `input + cache_creation + cache_read` tokens from the recording (times `--scale`). The transcript text undercounts what Claude saw, because per-turn system reminders and hook output aren't stored: in the samples the visible text works out to 1.5–2.6 chars per recorded token, against Claude's ~3–4. Between calls the context grows by the recorded difference. The first part of that growth is the previous call's output, so a shadow prefill of prompt + output is an exact prefix of the next prompt. A drop in size (compaction) restarts the context after the system prefix. `--tokens text` instead tokenises the transcript text (`--tokenizer` = an HF tokenizer dir).
 - **Outputs are fixed.** Each call generates exactly its output length (`ignore_eos`, `min_tokens`). Every condition sees identical token sequences, so only placement and cache state differ.
-- **Subagent output lengths come from your estimator.** The recorded `output_tokens` for subagents are streaming snapshots (often 1–9). `kvmig/estimators.py` holds the stub `estimate_subagent_output_tokens(call) -> int | None`; its docstring lists the fields it receives. Until it's filled in, the fallback is max(recorded, visible output at `--chars-per-token`), and `profile` reports how many calls used each source. `--output-estimator mod:fn` swaps in another function, and `--estimate-output all` applies it to main too.
+- **Subagent output lengths are estimated** with `kvmig/subagent_output.py` (integrated unchanged, needs `pip install ctok` and Python ≥ 3.12). The recorded `output_tokens` for subagents are streaming snapshots (often 1–9). The estimate comes from (a) the next call's prompt growth, minus its new content counted with `ctok`, minus a per-piece wrapper overhead; or (b) a `ctok` count of the visible output. It never goes below the recorded count. The wrapper overhead is fitted once per session on main-agent tool-loop steps whose counts are final; `[estimator] wrapper overhead ...` is printed at start-up. `kvmig/estimators.py` builds the inputs: visible output (text + thinking + tool_use JSON), next-call growth, new content pieces (each tool_result / user text block / standalone image), image count, and `None` pieces when a block can't be counted (e.g. `tool_reference`). Checked on the sample sessions' main-agent calls, whose counts are final: median error 0%, interquartile range −2% to +11% (in-sample, since the overhead is fitted on the same steps). `profile` reports how many calls used each source. `--output-estimator mod:fn` swaps in another function (protocol in `estimators.py`), and `--estimate-output all` applies it to main too.
 - **System prefix and sharing.** An agent's system prefix = first call's input − its visible text. A subagent shares its first-call `cache_read` tokens with main, but only when it runs on the same model, since provider caches are per model. Agents with the same (model, subagent type) share their private system prompt.
 - **Requests are token IDs** (random-weight models make token identity irrelevant; only counts and sharing matter). `tests/test_prefix_property.py` checks the prefix property in both modes.
 - **Timing.** Recorded tool time between calls (`--tool-time recorded`, `--time-scale`, `--max-tool-wait`). Recent Claude Code runs subagents **asynchronously** ("Async agent launched"), with the parent continuing in parallel. A call waits for a subagent only if, in the recording, that subagent finished between the parent's previous call and this one. That covers blocking spawns and completion notifications. Human think time is skipped (`--human-time recorded` to keep it).
@@ -146,7 +147,7 @@ python3 -m kvmig replay --trace S.jsonl --window main:105:155 --move model:claud
     --scale 0.2 --deployment deploy.json --conditions C0,C0B,C1,C2,C3 --reps 30 --migrate-at 1 --out runs/w105
 python3 -m kvmig analyze --run-dir runs/w105 --delta-ms 2
 ```
-The client needs `httpx` and `numpy`, which the vLLM image already has: `apptainer exec vllm.sif python3 -m kvmig ...`. Rows in `requests.jsonl` record the `endpoint` (model@node) and `gpu` of every request.
+The client side (profile, plan, replay, deps, analyze) runs from the venv: `numpy httpx pandas matplotlib ctok` on Python ≥ 3.12. Rows in `requests.jsonl` record the `endpoint` (model@node) and `gpu` of every request.
 
 ## Outputs
 
