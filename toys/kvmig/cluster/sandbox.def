@@ -1,0 +1,18 @@
+Bootstrap: docker
+From: python:3.12-slim
+
+# Tool sandbox for `kvmig sandbox`. Build without root:
+#   apptainer build --fakeroot sandbox.sif cluster/sandbox.def
+# If --fakeroot is not allowed on your cluster, build it on any machine where it is (or with
+# `apptainer build --remote`) and copy sandbox.sif over. Add whatever the session's repo needs
+# to run its own commands (node, a Go toolchain, project requirements...) in %post: commands that
+# fail for lack of a toolchain show up as "diverged" outputs in the fidelity report.
+
+%post
+    apt-get update
+    apt-get install -y --no-install-recommends strace git ripgrep procps ca-certificates build-essential
+    rm -rf /var/lib/apt/lists/*
+    mkdir -p /kvmig_src /kvmig_runner /kvmig_home /kvmig_state
+
+%environment
+    export LC_ALL=C.UTF-8
