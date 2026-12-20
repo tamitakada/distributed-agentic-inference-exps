@@ -91,7 +91,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from replay.ingest.claude_code import ContentKind, IngestError, _latest_ts, _notified_agents, new_content
+from replay.ingest.transcript import ContentKind, IngestError, latest_ts, new_content, notified_agents
 
 SPAWN_TOOLS = {"Task", "Agent"}
 USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
@@ -187,14 +187,14 @@ class CallTimer:
             return
 
         try:
-            start = _latest_ts(self.pending) or t
+            start = latest_ts(self.pending) or t
             content = new_content(self.pending)
-        except IngestError:                # a timestamp that doesn't parse: ingest rejects the session
+        except (IngestError, ValueError):  # a timestamp that doesn't parse: ingest rejects the session
             self.bad_timestamps += 1
             start, content = t, []
 
         results = [(ts, tid) for kind, ts, tid in content if kind is ContentKind.TOOL_RESULT]
-        notified = [a for a in _notified_agents(self.pending) if a in self.background_agents]
+        notified = [a for a in notified_agents(self.pending) if a in self.background_agents]
         if self.calls:
             self._check(start, content, results, notified)
 
