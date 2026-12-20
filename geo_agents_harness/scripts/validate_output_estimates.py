@@ -36,10 +36,9 @@ from pathlib import Path
 
 import ctok
 
-from replay.ingest.claude_code import (
-    IngestError, _visible_output, fit_overhead, growth_estimate, read_lines, split_calls,
-    tool_loop_steps,
-)
+from replay.ingest.output_estimate import fit_overhead, growth_estimate, tool_loop_steps
+from replay.ingest.transcript import IngestError, split_calls, visible_output
+from replay.ingest.validate import validate_session
 from replay.ingest.swechat import SweChatIndex
 
 THRESHOLDS = (10, 25, 50)            # % error marks reported and labeled on the plot
@@ -56,7 +55,7 @@ def score_session(job: tuple[str, str, bool]) -> tuple[str, list[dict], str | No
     """(session id, scored steps, error). Runs in a worker process."""
     session_id, path, in_sample = job
     try:
-        calls = split_calls(read_lines(path, Counter()), Counter())
+        calls = split_calls(validate_session(path).main_lines, Counter())
         steps = tool_loop_steps(calls)
     except (IngestError, OSError) as e:
         return session_id, [], str(e)
@@ -74,7 +73,7 @@ def score_session(job: tuple[str, str, bool]) -> tuple[str, list[dict], str | No
             source = "growth"
             if estimate <= 0:
                 # Same fallback as ingest: the visible output, a lower bound.
-                estimate = ctok.token_count(_visible_output(calls[step.call][1]), step.version)
+                estimate = ctok.token_count(visible_output(calls[step.call][1]), step.version)
                 source = "visible output"
 
             rows.append({

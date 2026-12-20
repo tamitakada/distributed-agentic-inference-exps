@@ -5,7 +5,8 @@ import ctok
 import pytest
 
 from replay.ingest import IngestError, build_session
-from replay.ingest.claude_code import read_lines, split_calls, tokenizer_version, wrapper_overhead
+from replay.ingest.output_estimate import counted_content, tokenizer_version, wrapper_overhead
+from replay.ingest.transcript import keep_lines, load, split_calls
 from replay.ir import GapKind, dumps, errors, loads, validate
 
 from .helpers import (
@@ -320,7 +321,7 @@ def test_call_without_usage_raises(tmp_path):
     line = assistant(1, "m1", [text("ok")], usage(10, 0, 0, 2))
     del line["message"]["usage"]
     path = write(tmp_path / "t.jsonl", [user_text(0, "x"), line])
-    with pytest.raises(IngestError, match="no usage"):
+    with pytest.raises(IngestError, match="usage_complete: call main/0"):
         build_session("s", path)
 
 
@@ -646,7 +647,7 @@ def test_inline_subagent_without_final_usage_raises(tmp_path):
         spawn_result(9, "sp1", "a" * 500),
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
-    with pytest.raises(IngestError, match="no final usage"):
+    with pytest.raises(IngestError, match="usage_complete: call agent-sp1/2"):
         build_session("s", main)
 
 
@@ -661,7 +662,7 @@ def test_inline_subagent_without_cache_fields_raises(tmp_path):
         spawn_result(9, "sp1", "a" * 500, final_usage=usage(0, 1590, 0, 450)),
         assistant(12, "m2", [text("done")], usage(0, 12100, 560, 30)),
     ])
-    with pytest.raises(IngestError, match="usage is missing fields"):
+    with pytest.raises(IngestError, match="usage_complete: call agent-sp1/0"):
         build_session("s", main)
 
 
@@ -771,8 +772,7 @@ def test_tokenizer_version_by_model():
     assert tokenizer_version("anthropic/claude-haiku-4.5") == "3.0"
     assert tokenizer_version("claude-opus-4-7") == "4.7"
     assert tokenizer_version("claude-sonnet-5") == "4.8"
-    with pytest.raises(IngestError, match="doesn't identify a Claude version"):
-        tokenizer_version("exact-dodo")
+    assert tokenizer_version("exact-dodo") is None
 
 
 def test_wrapper_overhead_fitted_on_main_tool_loop_steps(tmp_path):
@@ -789,7 +789,7 @@ def test_wrapper_overhead_fitted_on_main_tool_loop_steps(tmp_path):
 
     lines.append(assistant(30, "end", [text("done")], usage(0, prompt, 0, 10)))
     path = write(tmp_path / "main.jsonl", lines)
-    overhead, steps = wrapper_overhead(split_calls(read_lines(path, Counter()), Counter()))
+    overhead, steps = wrapper_overhead(split_calls(keep_lines(load(path), Counter()), Counter()))
     assert steps == 12
     assert overhead == pytest.approx(30.0)
 
@@ -885,7 +885,6 @@ def test_subagent_call_with_stop_reason_keeps_its_count(tmp_path):
 
 
 def test_tool_reference_content_is_not_counted(tmp_path):
-    from replay.ingest.claude_code import counted_content
     line = tool_results(1, ("t1", "x"))
     line["message"]["content"][0]["content"] = [{"type": "tool_reference", "tool_name": "WebFetch"}]
     assert counted_content([line], "3.0") is None
