@@ -47,6 +47,9 @@ class Item:
     tool_name: str | None = None
     tool_input: dict | None = None
     compact_reset: bool = False   # context restarts at this item (compaction summary)
+    raw: str | None = None        # piece text as sent (tool_result: its text content, no wrapper)
+    countable: bool = True        # False if a block can't be token-counted (e.g. tool_reference)
+    in_tool_result: bool = False  # image item that sits inside a tool_result
 
 
 @dataclass
@@ -64,6 +67,7 @@ class Call:
     t_first: float | None
     t_end: float | None
     tool_uses: list[Item] = field(default_factory=list)
+    stop_reason: str | None = None   # set on the line that carries the final usage
 
     @property
     def recorded_input_total(self) -> int:
@@ -103,13 +107,14 @@ class Session:
 
 
 # ----------------------------------------------------------------------------- rendering
-def _render_tool_result_content(c: Any) -> tuple[str, int]:
-    """Return (text, n_images)."""
+def _render_tool_result_content(c: Any) -> tuple[str, int, bool]:
+    """Return (text, n_images, countable). Blocks other than text/image (e.g. tool_reference)
+    make the result uncountable for token estimation."""
     if c is None:
-        return "", 0
+        return "", 0, True
     if isinstance(c, str):
-        return c, 0
-    parts, imgs = [], 0
+        return c, 0, True
+    parts, imgs, ok = [], 0, True
     for b in c:
         if isinstance(b, dict):
             if b.get("type") == "text":
@@ -117,10 +122,11 @@ def _render_tool_result_content(c: Any) -> tuple[str, int]:
             elif b.get("type") == "image":
                 imgs += 1
             else:
+                ok = False
                 parts.append(json.dumps(b, sort_keys=True))
         else:
             parts.append(str(b))
-    return "\n".join(parts), imgs
+    return "\n".join(parts), imgs, ok
 
 
 def _items_from_message(line: dict, idx_base: str) -> list[Item]:
@@ -132,14 +138,14 @@ def _items_from_message(line: dict, idx_base: str) -> list[Item]:
     reset = bool(line.get("isCompactSummary"))
     if isinstance(content, str):
         kind = "assistant_text" if role == "assistant" else "user_text"
-        out.append(Item(kind, content, f"{idx_base}:0", ts, compact_reset=reset))
+        out.append(Item(kind, content, f"{idx_base}:0", ts, compact_reset=reset, raw=content))
         return out
     for i, b in enumerate(content or []):
         key = f"{idx_base}:{i}"
         t = b.get("type")
         if t == "text":
             out.append(Item("assistant_text" if role == "assistant" else "user_text",
-                            b.get("text", ""), key, ts))
+                            b.get("text", ""), key, ts, raw=b.get("text", "")))
         elif t == "thinking":
             out.append(Item("thinking", b.get("thinking", ""), key, ts, in_context=False))
         elif t == "redacted_thinking":
@@ -150,15 +156,15 @@ def _items_from_message(line: dict, idx_base: str) -> list[Item]:
             out.append(Item("tool_use", txt, key, ts, tool_use_id=b.get("id"),
                             tool_name=b.get("name"), tool_input=inp))
         elif t == "tool_result":
-            txt, imgs = _render_tool_result_content(b.get("content"))
+            txt, imgs, ok = _render_tool_result_content(b.get("content"))
             out.append(Item("tool_result", f"<tool_result>{txt}</tool_result>", key, ts,
-                            tool_use_id=b.get("tool_use_id")))
+                            tool_use_id=b.get("tool_use_id"), raw=txt, countable=ok))
             for k in range(imgs):
-                out.append(Item("image", "", f"{key}:img{k}", ts))
+                out.append(Item("image", "", f"{key}:img{k}", ts, in_tool_result=True))
         elif t == "image":
-            out.append(Item("image", "", key, ts))
+            out.append(Item("image", "", key, ts, raw=""))
         else:
-            out.append(Item("user_text", json.dumps(b, sort_keys=True), key, ts))
+            out.append(Item("user_text", json.dumps(b, sort_keys=True), key, ts, countable=False))
     if out and reset:
         out[0].compact_reset = True
     return out
@@ -279,10 +285,12 @@ def parse_session(paths: list[str | Path]) -> Session:
             key = (aid, mid)
             if key not in call_meta:
                 call_meta[key] = {"items": [], "usage": {}, "model": msg.get("model"),
-                                  "ts": []}
+                                  "ts": [], "stop_reason": None}
                 g.append(("call", mid))
             cm = call_meta[key]
             cm["items"].extend(items)
+            if msg.get("stop_reason"):
+                cm["stop_reason"] = msg["stop_reason"]
             for k, v in (msg.get("usage") or {}).items():
                 if isinstance(v, (int, float)):
                     cm["usage"][k] = max(cm["usage"].get(k, 0), v)
@@ -318,7 +326,8 @@ def parse_session(paths: list[str | Path]) -> Session:
                 ts = [x for x in cm["ts"] if x is not None]
                 A.calls.append(Call(aid, len(A.calls), payload, cm["model"], ctx_start, out_start,
                                     out_start, len(A.items), cm["usage"], last_input_ts,
-                                    min(ts) if ts else None, max(ts) if ts else None, tus))
+                                    min(ts) if ts else None, max(ts) if ts else None, tus,
+                                    cm["stop_reason"]))
                 last_input_ts = max(ts) if ts else last_input_ts
 
     for A in agents.values():
@@ -416,3 +425,58 @@ def estimate_hidden_prefix(calls: list[Call], visible_tokens: list[int]) -> int:
     diffs = [c.recorded_input_total - v for c, v in zip(calls, visible_tokens)
              if c.recorded_input_total > 0]
     return max(0, int(statistics.median(diffs))) if diffs else 0
+
+
+# ----------------------------------------------------------------------------- next-call content
+def visible_output(A: Agent, c: Call) -> str:
+    """What call c visibly generated: text, thinking text and tool_use inputs (as JSON), concatenated."""
+    parts = []
+    for it in A.items[c.out_start:c.out_end]:
+        if it.kind == "assistant_text":
+            parts.append(it.raw if it.raw is not None else it.text)
+        elif it.kind == "thinking":
+            parts.append(it.text)
+        elif it.kind == "tool_use":
+            parts.append(json.dumps(it.tool_input or {}))
+    return "".join(parts)
+
+
+def next_call_content(A: Agent, j: int) -> dict:
+    """New input between call j and call j+1 of agent A, in the form the output estimator wants.
+
+    growth   : prompt(j+1) - prompt(j) (prompt = input + cache_read + cache_creation), or None
+               if there is no next call, a compaction in between, missing usage, or growth < 0
+    pieces   : text of each new content piece (each tool_result, each user text block; an image
+               block on its own is a piece ""), or None if any piece can't be counted
+    images   : images among the new content, including images inside tool results
+    user_prompt : True if the new content includes user text (not only tool results)
+    """
+    out = {"growth": None, "pieces": None, "images": 0, "user_prompt": False}
+    if j + 1 >= len(A.calls):
+        return out
+    c, n = A.calls[j], A.calls[j + 1]
+    new = A.items[c.out_end:n.ctx_end]
+    pieces, images, ok = [], 0, True
+    for it in new:
+        if it.compact_reset:
+            ok = False
+        if it.kind == "tool_result":
+            ok &= it.countable
+            pieces.append(it.raw if it.raw is not None else "")
+        elif it.kind == "image":
+            images += 1
+            if not it.in_tool_result:
+                pieces.append("")
+        elif it.kind == "user_text":
+            out["user_prompt"] = True
+            ok &= it.countable
+            pieces.append(it.raw if it.raw is not None else it.text)
+        else:                       # synthetic assistant text or anything unexpected
+            ok = False
+    out["images"] = images
+    out["pieces"] = pieces if ok else None
+    if (n.ctx_start == c.ctx_start and c.recorded_input_total > 0 and n.recorded_input_total > 0
+            and not any(it.compact_reset for it in new)):
+        g = n.recorded_input_total - c.recorded_input_total
+        out["growth"] = g if g >= 0 else None
+    return out

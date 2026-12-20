@@ -7,7 +7,8 @@ T=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$T"' EXIT
 
 python3 tests/make_fixture.py "$T/fx"
-python3 tests/test_prefix_property.py "$T/fx/session.jsonl"
+python3 tests/test_estimator.py
+python3 tests/test_prefix_property.py "$T/fx/session.jsonl" 2>/dev/null
 python3 -m kvmig profile --trace "$T/fx/session.jsonl" --scale 0.25 > /dev/null
 python3 -m kvmig sandbox --backend local --trace "$T/fx/session.jsonl" --repo "$T/fx/repo" --out "$T/events.jsonl" > /dev/null
 python3 -m kvmig deps --events "$T/events.jsonl" --trace "$T/fx/session.jsonl" --out "$T/deps" > "$T/deps.txt"; head -4 "$T/deps.txt"

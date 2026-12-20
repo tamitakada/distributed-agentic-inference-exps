@@ -222,6 +222,7 @@ def build_workload(sess: Session, tok: Tok, scale: float, image_tokens: int = 15
     from .trace import child_waits, human_gap_before, tool_wait_after
 
     estimator = estimator or load_estimator(None)
+    session_ctx = _prepare_estimator(estimator, sess, estimate_for)
     full_cache: dict[str, np.ndarray] = {}
 
     def item_ids(it) -> np.ndarray:
@@ -283,25 +284,8 @@ def build_workload(sess: Session, tok: Tok, scale: float, image_tokens: int = 15
         for c in A.calls:
             out_items = A.items[c.out_start:c.out_end]
             vis_out = sum(len(item_ids(it)) for it in out_items if it.kind != "image")
-            rec_out = c.recorded_output
-            out_tok, src = rec_out, "recorded"
-            if estimate_for == "all" or (estimate_for == "subagents" and is_sub):
-                est = estimator({
-                    "session_id": sess.session_id, "agent_id": aid, "is_subagent": is_sub,
-                    "subagent_type": A.subagent_type, "model": c.model, "parent": A.parent,
-                    "call_idx": c.idx, "n_calls": len(A.calls),
-                    "recorded_usage": dict(c.usage), "recorded_output_tokens": rec_out,
-                    "input_tokens_total": c.recorded_input_total,
-                    "output_blocks": [{"kind": it.kind, "text": it.text, "tool": it.tool_name}
-                                      for it in out_items],
-                    "visible_output_tokens": vis_out, "tokenizer": tok.path,
-                    "has_thinking": any(it.kind == "thinking" for it in out_items),
-                    "t_req": c.t_req, "t_first": c.t_first, "t_end": c.t_end,
-                })
-                if est is not None:
-                    out_tok, src = int(est), "estimator"
-                else:
-                    out_tok, src = max(rec_out, vis_out), "fallback"
+            out_tok, src, rec_out = _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items,
+                                                   session_ctx=session_ctx)
             n_est[src] += 1
             if not out_tok:
                 out_tok = vis_out
@@ -315,16 +299,26 @@ def build_workload(sess: Session, tok: Tok, scale: float, image_tokens: int = 15
                                   sys_len=len(system)))
         agents[aid] = WA
     info = {"session_id": sess.session_id, "cwd": sess.cwd, "tokenizer": tok.path,
-            "chars_per_token": tok.ratio, "output_token_sources": dict(n_est)}
+            "chars_per_token": tok.ratio, "output_token_sources": dict(n_est), "estimator_ctx": session_ctx}
     return Workload(scale, agents, hidden, shared, info)
 
 
-def _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items, cpt=None):
+def _prepare_estimator(estimator, sess, estimate_for):
+    """Run the estimator's once-per-session step (e.g. wrapper-overhead fit), if it has one."""
+    prep = getattr(estimator, "prepare", None)
+    if prep is None or estimate_for == "none":
+        return {}
+    return prep(sess) or {}
+
+
+def _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items, cpt=None, session_ctx=None):
+    from .trace import next_call_content, visible_output
     is_sub = A.id != "main"
     count = (lambda t: max(1, round(len(t) / cpt)) if t else 0) if cpt else tok.count
     vis_out = sum(count(it.text) for it in out_items if it.kind != "image")
     rec_out = c.recorded_output
     if estimate_for == "all" or (estimate_for == "subagents" and is_sub):
+        nc = next_call_content(A, c.idx)
         est = estimator({
             "session_id": sess.session_id, "agent_id": A.id, "is_subagent": is_sub,
             "subagent_type": A.subagent_type, "model": c.model, "parent": A.parent,
@@ -334,7 +328,12 @@ def _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items, cpt=None
             "output_blocks": [{"kind": it.kind, "text": it.text, "tool": it.tool_name} for it in out_items],
             "visible_output_tokens": vis_out, "tokenizer": f"chars/{cpt}" if cpt else tok.path,
             "has_thinking": any(it.kind == "thinking" for it in out_items),
-            "t_req": c.t_req, "t_first": c.t_first, "t_end": c.t_end,
+            "t_req": c.t_req, "t_first": c.t_first, "t_end": c.t_end, "stop_reason": c.stop_reason,
+            # inputs of kvmig.subagent_output.estimate_subagent_output
+            "visible_output": visible_output(A, c),
+            "next_prompt_growth": nc["growth"], "next_content_pieces": nc["pieces"],
+            "next_content_images": nc["images"], "next_has_user_prompt": nc["user_prompt"],
+            "session_ctx": session_ctx or {},
         })
         if est is not None:
             return int(est), "estimator", rec_out
@@ -343,6 +342,7 @@ def _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items, cpt=None
 
 
 def _build_usage(sess, tok, scale, estimator, estimate_for, cpt, keep_thinking):
+    session_ctx = _prepare_estimator(estimator, sess, estimate_for)
     """Context of call j has exactly recorded_input_total(j) tokens (scaled). Between calls the
     context grows by the recorded delta; the first part of each delta is the previous call's
     output (so a shadow prefill of prompt+output is a true prefix of the next prompt). A negative
@@ -402,7 +402,8 @@ def _build_usage(sess, tok, scale, estimator, estimate_for, cpt, keep_thinking):
         pending = []
         for c in A.calls:
             out_items = A.items[c.out_start:c.out_end]
-            out_tok, src, rec_out = _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items, cpt)
+            out_tok, src, rec_out = _output_tokens(sess, A, c, tok, estimator, estimate_for, out_items, cpt,
+                                                   session_ctx=session_ctx)
             n_src[src] += 1
             total = c.recorded_input_total
             if not total:   # no usage recorded: grow by visible text
@@ -436,7 +437,7 @@ def _build_usage(sess, tok, scale, estimator, estimate_for, cpt, keep_thinking):
                                   sys_len=len(system)))
         agents[aid] = WA
     info = {"session_id": sess.session_id, "cwd": sess.cwd, "mode": "usage", "tokenizer": tok.path,
-            "context_resets": resets, "output_token_sources": dict(n_src)}
+            "context_resets": resets, "output_token_sources": dict(n_src), "estimator_ctx": session_ctx}
     return Workload(scale, agents, hidden, shared, info)
 
 
