@@ -56,15 +56,14 @@ def score_session(job: tuple[str, str, bool]) -> tuple[str, list[dict], str | No
     """(session id, scored steps, error). Runs in a worker process."""
     session_id, path, in_sample = job
     try:
-        lines = read_lines(path, Counter())
-        steps = tool_loop_steps(lines)
+        calls = split_calls(read_lines(path, Counter()), Counter())
+        steps = tool_loop_steps(calls)
     except (IngestError, OSError) as e:
         return session_id, [], str(e)
 
     if len(steps) < 2:
         return session_id, [], f"only {len(steps)} tool-loop steps"
 
-    calls = split_calls(lines, Counter())
     rows = []
     for parity in (0, 1):
         scored = [s for i, s in enumerate(steps) if i % 2 == parity]

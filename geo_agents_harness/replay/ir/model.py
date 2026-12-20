@@ -23,6 +23,7 @@ class SegmentKind(str, Enum):
     COMPACTION_SUMMARY  = "compaction_summary" 
     INJECTED            = "injected"                # prompt tokens that were not received in the initial user prompt; e.g. user interruption, project context, skill lists, etc.   
     PADDING             = "padding"                 # reconciliation filler so totals match recorded usage
+    WARM                = "warm"                    # cached before the session started (e.g. by earlier sessions); the replay pre-loads it
 
 
 class GapKind(str, Enum):
