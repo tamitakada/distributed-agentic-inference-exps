@@ -6,7 +6,7 @@ import pytest
 
 from replay.ingest import IngestError, build_session
 from replay.ingest.claude_code import read_lines, split_calls, tokenizer_version, wrapper_overhead
-from replay.ir import GapKind, SandboxKind, dumps, errors, loads, validate
+from replay.ir import GapKind, dumps, errors, loads, validate
 
 from .helpers import (
     agent_progress, assistant, spawn_result, task_notification, text, tool_results, tool_use, usage, user_text, write,
@@ -52,7 +52,7 @@ def test_streamed_lines_merge_and_synthetic_skipped(tmp_path):
     assert s.metadata["cwd"] == "/repo"
 
 
-def test_new_content_is_one_segment_labeled_by_its_kinds(tmp_path):
+def test_fresh_segment_is_what_the_call_did_not_read_from_cache(tmp_path):
     path = write(tmp_path / "t.jsonl", [
         user_text(0, "<system-reminder>todo list changed</system-reminder>"),
         user_text(0, "caveat text", isMeta=True),
@@ -67,10 +67,10 @@ def test_new_content_is_one_segment_labeled_by_its_kinds(tmp_path):
     ])
     s, _ = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/0") == [("main/0.in", "injected", 110)]          # no cache read: all fresh
-    assert sizes(s, "main/1")[-1] == ("main/1.in", "tool_result", 50)       # everything it didn't read from cache
-    assert sizes(s, "main/2")[-1] == ("main/2.in", "injected", 30)
-    assert sizes(s, "main/3")[-1] == ("main/3.in", "user_prompt", 40)
+    assert sizes(s, "main/0") == [("main/0.in", "fresh", 110)]          # no cache read: all fresh
+    assert sizes(s, "main/1")[-1] == ("main/1.in", "fresh", 50)       # everything it didn't read from cache
+    assert sizes(s, "main/2")[-1] == ("main/2.in", "fresh", 30)
+    assert sizes(s, "main/3")[-1] == ("main/3.in", "fresh", 40)
 
 
 def test_inline_sidechain_lines_skipped_in_main(tmp_path):
@@ -103,12 +103,12 @@ def test_prompt_is_cached_prefix_of_donor_then_fresh(main_only):
     # Each call reads the whole previous prompt from cache, then adds what it didn't read.
     s, report = build_session("s1", main_only)
     assert_exact(s)
-    assert sizes(s, "main/0") == [("main/0.in", "user_prompt", 12100)]
-    assert sizes(s, "main/1") == [("main/0.in", "user_prompt", 12100), ("main/1.in", "tool_result", 550)]
+    assert sizes(s, "main/0") == [("main/0.in", "fresh", 12100)]
+    assert sizes(s, "main/1") == [("main/0.in", "fresh", 12100), ("main/1.in", "fresh", 550)]
     assert sizes(s, "main/2") == [
-        ("main/0.in", "user_prompt", 12100),
-        ("main/1.in", "tool_result", 550),
-        ("main/2.in", "user_prompt", 1120),
+        ("main/0.in", "fresh", 12100),
+        ("main/1.in", "fresh", 550),
+        ("main/2.in", "fresh", 1120),
     ]
     assert report.warm_prefix_tokens == 0
     assert report.calls == 3
@@ -140,8 +140,8 @@ def test_partial_cache_read_splits_the_donor_segment(tmp_path):
     ])
     s, report = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/0") == [("main/0.in.0", "user_prompt", 5000), ("main/0.in.1", "user_prompt", 7100)]
-    assert sizes(s, "main/1") == [("main/0.in.0", "user_prompt", 5000), ("main/1.in", "tool_result", 7300)]
+    assert sizes(s, "main/0") == [("main/0.in.0", "fresh", 5000), ("main/0.in.1", "fresh", 7100)]
+    assert sizes(s, "main/1") == [("main/0.in.0", "fresh", 5000), ("main/1.in", "fresh", 7300)]
     assert report.unanswered_tool_uses == 0
 
 
@@ -153,7 +153,7 @@ def test_cache_read_without_a_donor_comes_from_the_warm_prefix(tmp_path):
     ])
     s, report = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/0") == [("warm", "warm", 12000), ("main/0.in", "user_prompt", 100)]
+    assert sizes(s, "main/0") == [("warm", "warm", 12000), ("main/0.in", "fresh", 100)]
     assert (report.warm_prefix_tokens, report.warm_calls) == (12000, 1)
 
 
@@ -175,7 +175,7 @@ def test_warm_prefix_is_split_for_shorter_reads(tmp_path):
     assert (report.warm_prefix_tokens, report.warm_calls) == (15000, 2)
     assert sizes(s, "main/0")[0] == ("warm.0", "warm", 12000)
     assert sizes(s, "agent-abc/0")[:2] == [("warm.0", "warm", 12000), ("warm.1", "warm", 3000)]
-    assert sizes(s, "main/1")[:2] == [("warm.0", "warm", 12000), ("main/0.in", "user_prompt", 100)]
+    assert sizes(s, "main/1")[:2] == [("warm.0", "warm", 12000), ("main/0.in", "fresh", 100)]
 
 
 def test_compaction_reuses_the_cached_prefix(tmp_path):
@@ -190,7 +190,7 @@ def test_compaction_reuses_the_cached_prefix(tmp_path):
     ])
     s, _ = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/1") == [("main/0.in.0", "user_prompt", 12000), ("main/1.in", "user_prompt", 520)]
+    assert sizes(s, "main/1") == [("main/0.in.0", "fresh", 12000), ("main/1.in", "fresh", 520)]
 
 
 def test_compaction_without_cache_read_shares_nothing(tmp_path):
@@ -203,7 +203,7 @@ def test_compaction_without_cache_read_shares_nothing(tmp_path):
     ])
     s, _ = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/1") == [("main/1.in", "compaction_summary", 12520)]
+    assert sizes(s, "main/1") == [("main/1.in", "fresh", 12520)]
 
 
 def test_shrinking_context_is_valid(tmp_path):
@@ -218,7 +218,7 @@ def test_shrinking_context_is_valid(tmp_path):
     ])
     s, _ = build_session("s", path)
     assert_exact(s)
-    assert sizes(s, "main/2") == [("main/0.in.0", "user_prompt", 12000), ("main/2.in", "user_prompt", 500)]
+    assert sizes(s, "main/2") == [("main/0.in.0", "fresh", 12000), ("main/2.in", "fresh", 500)]
 
 
 @pytest.mark.parametrize("position", ["end", "middle"])
@@ -366,8 +366,7 @@ def test_subagent_structure_and_gaps(tmp_path):
     assert agent.role == "Explore"
     assert agent.parent_id == "main"
     assert agent.spawned_by_tool_call == "sp1"
-    assert agent.isolation is SandboxKind.SHARED
-    assert sizes(s, "agent-abc/0") == [("agent-abc/0.in", "user_prompt", 1590)]
+    assert sizes(s, "agent-abc/0") == [("agent-abc/0.in", "fresh", 1590)]
 
     (spawn,) = s.llm_calls["agent-abc/0"].gaps
     assert (spawn.on, spawn.kind, spawn.gap_s) == ("main/0", GapKind.SPAWN, pytest.approx(0.5))
@@ -380,11 +379,6 @@ def test_subagent_structure_and_gaps(tmp_path):
     assert s.tool_calls["g1"].issued_by == "agent-abc/0"
     assert s.topological_order() == ["main/0", "agent-abc/0", "agent-abc/1", "main/1"]
     assert report.unanswered_tool_uses == 0
-
-
-def test_worktree_isolation(tmp_path):
-    s, _ = _with_subagent(tmp_path, isolation="worktree")
-    assert s.agents["agent-abc"].isolation is SandboxKind.WORKTREE
 
 
 def test_background_subagent_has_no_join(tmp_path):
@@ -418,8 +412,8 @@ def test_parallel_subagents_take_cached_tokens_from_what_they_wait_on(tmp_path):
 
     # sp2's 1500 cached tokens come from main/0, which it waits on (sp1 runs alongside it,
     # so sp1's prompt isn't guaranteed to be cached when sp2 starts).
-    assert sizes(s, "sub-sp2/0") == [("main/0.in.0", "user_prompt", 1500), ("sub-sp2/0.in", "user_prompt", 90)]
-    assert sizes(s, "sub-sp1/0") == [("sub-sp1/0.in", "user_prompt", 1590)]
+    assert sizes(s, "sub-sp2/0") == [("main/0.in.0", "fresh", 1500), ("sub-sp2/0.in", "fresh", 90)]
+    assert sizes(s, "sub-sp1/0") == [("sub-sp1/0.in", "fresh", 1590)]
 
     joins = sorted(g.on for g in s.llm_calls["main/1"].gaps if g.kind is GapKind.JOIN)
     assert joins == ["sub-sp1/0", "sub-sp2/0"]
@@ -556,8 +550,6 @@ def test_async_subagent_joins_at_its_notification(tmp_path):
     assert set(gaps) == {GapKind.OTHER, GapKind.JOIN}
     assert gaps[GapKind.JOIN].on == "agent-abc/0"
     assert gaps[GapKind.JOIN].gap_s == pytest.approx(15 - 4.2)
-    kinds = [kind for _, kind, _ in sizes(s, "main/3")]
-    assert kinds[-1] == "injected"
 
 
 def test_background_subagent_without_notification_has_no_join(tmp_path):

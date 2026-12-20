@@ -26,13 +26,8 @@ class Issue:
     ref         : str | None = None # id of the offending object
 
 
-def validate(session: Session, *, token_tolerance: float = 0.02, token_slack: int = 64) -> list[Issue]:
-    """Check a session.
-
-    token_tolerance / token_slack: a llm_call's segment total may differ from
-    its recorded prompt tokens by max(token_slack, token_tolerance * recorded)
-    before a warning is raised.
-    """
+def validate(session: Session) -> list[Issue]:
+    """Check a session."""
     issues: list[Issue] = []
     err = lambda code, msg, ref=None: issues.append(Issue(Severity.ERROR, code, msg, ref))
     warn = lambda code, msg, ref=None: issues.append(Issue(Severity.WARNING, code, msg, ref))
@@ -71,8 +66,6 @@ def validate(session: Session, *, token_tolerance: float = 0.02, token_slack: in
         for sid in r.input_segments:
             if sid not in session.segments:
                 err("llm_call.unknown_segment", f"segment {sid!r} not found", r.id)
-        if r.output_segment is not None and r.output_segment not in session.segments:
-            err("llm_call.unknown_output_segment", f"segment {r.output_segment!r} not found", r.id)
         if r.output_tokens < 0:
             err("llm_call.negative_output", f"output_tokens={r.output_tokens}", r.id)
 
@@ -89,7 +82,7 @@ def validate(session: Session, *, token_tolerance: float = 0.02, token_slack: in
 
         if r.recorded is not None and all(s in session.segments for s in r.input_segments):
             have, want = session.prompt_tokens(r.id), r.recorded.prompt_tokens
-            if abs(have - want) > max(token_slack, token_tolerance * want):
+            if have != want:
                 warn("llm_call.token_mismatch", f"segments sum to {have}, recorded prompt is {want}", r.id)
 
     for agent_id, seqs in by_agent.items():
@@ -103,8 +96,6 @@ def validate(session: Session, *, token_tolerance: float = 0.02, token_slack: in
     for tc in session.tool_calls.values():
         if tc.issued_by not in session.llm_calls:
             err("tool.unknown_issuer", f"issuing llm_call {tc.issued_by!r} not found", tc.id)
-        if tc.result_segment is not None and tc.result_segment not in session.segments:
-            err("tool.unknown_result_segment", f"segment {tc.result_segment!r} not found", tc.id)
         if tc.spawns_agent is not None and tc.spawns_agent not in session.agents:
             err("tool.unknown_spawned_agent", f"agent {tc.spawns_agent!r} not found", tc.id)
         if tc.recorded_duration_s is not None and tc.recorded_duration_s < 0:

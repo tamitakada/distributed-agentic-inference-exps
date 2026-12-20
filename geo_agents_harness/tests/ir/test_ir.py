@@ -52,7 +52,7 @@ def test_shared_prefix_matches_recorded_cache_reads(session):
 
 def test_duplicate_ids_rejected(session):
     with pytest.raises(ValueError, match="duplicate segment"):
-        session.add_segment(Segment("sys", SegmentKind.SYSTEM_PROMPT, 1))
+        session.add_segment(Segment("sys", SegmentKind.FRESH, 1))
 
 
 # ---- validation --------------------------------------------------------------
@@ -103,7 +103,9 @@ def test_requires_single_root_agent(session):
 
 def test_scale_preserves_structure(session):
     half = scale_tokens(session, 0.5)
-    assert validate(half, token_slack=8) == []
+    # Segments round independently, so scaled sums can differ from scaled recorded
+    # prompts by a token or two: warnings, not errors.
+    assert errors(validate(half)) == []
     for r in session.llm_calls.values():
         assert half.llm_calls[r.id].input_segments == r.input_segments
         assert half.llm_calls[r.id].gaps == r.gaps

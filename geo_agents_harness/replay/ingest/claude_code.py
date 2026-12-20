@@ -1,90 +1,63 @@
 """Build an IR Session directly from Claude Code JSONL transcripts.
 
-Ingest is offline: every transcript of a session is read in full first, so each
-call's sizes, gaps and links are worked out by looking ahead in the line list,
-and the IR objects are created once with everything they need.
+Ingest is offline: every transcript of a session is read in full first, then
+each call's sizes, gaps and links are worked out by looking ahead.
 
-Transcript lines used
----------------------
-* ``user`` lines: prompt text, ``tool_result`` blocks, and text Claude Code
-  inserted (``isMeta: true``, or text starting with ``<system-reminder>`` etc.).
-* ``assistant`` lines: model output. One API response can span several lines
+Transcript lines
+----------------
+* ``assistant`` lines are model output. A streamed response spans several lines
   sharing ``message.id``; they form one call. ``model == "<synthetic>"`` marks
-  local error messages that never reached the API, and those lines are skipped.
-* ``system`` lines with ``subtype: "compact_boundary"`` and user lines with
-  ``isCompactSummary: true`` mark a context compaction (used only by the
-  subagent output estimate).
-* ``attachment`` lines: content attached to the prompt (files, reminders).
+  local errors that never reached the API; those lines are skipped.
+* ``user`` and ``attachment`` lines are a call's new input. Their content only
+  decides what a call waited for (a human prompt, tool results, subagents) and
+  feeds the subagent output estimate; prompt sizes come from recorded usage.
+* Every line and content block type must be in the lists below; anything else
+  is an IngestError, so a new format is reported instead of skipped.
 
-Main-agent output counts
-------------------------
-A main-agent call whose response has no ``stop_reason`` didn't finish streaming
-as recorded, so its output_tokens isn't final. Such a session is invalid
-(IngestError). Subagent calls are different: their counts are rarely final in
-the traces, so most are estimated (see below).
+A main-agent call without a ``stop_reason`` didn't finish streaming as
+recorded, so its output_tokens isn't final: the session is invalid.
 
-How prompts are built
----------------------
-The replay sends synthetic tokens, so a prompt's content doesn't matter, only
-which of its tokens repeat an earlier prompt: those are what a serving engine
-can serve from its prefix cache. Prompts are built so the replay's cache hits
-match the recorded ones:
-
-1. Call k's prompt is the first N tokens of a donor prompt, where N is its
-   recorded cache_read, then one fresh segment for the rest of its recorded
-   prompt (``input + cache_read + cache_creation``). The fresh tokens repeat
-   nothing, so the engine can hit at most N tokens.
-2. The donor is the nearest call that call k waits on, directly or through
-   other calls (breadth-first over its gaps), whose prompt has at least N
-   tokens. Waiting on it guarantees the engine has seen it when call k arrives.
-3. Without such a call, the N tokens were cached before the session (by an
-   earlier session, e.g. the system prompt): they come from the session's warm
-   prefix, a segment of kind WARM that the replay loads into the cache before
-   the session starts.
-4. A segment that a later prompt cuts into is split at the cut, so every
-   prompt is a whole number of segments.
+Prompts
+-------
+The replay sends synthetic tokens, so only which tokens repeat an earlier
+prompt matters: that is what a serving engine serves from its prefix cache.
+Call k's prompt is the first N tokens of a donor prompt, where N is its
+recorded cache_read, then a fresh segment for the rest of its recorded prompt
+(``input + cache_read + cache_creation``). The donor is the nearest call that
+call k waits on, directly or through other calls, whose prompt has at least N
+tokens, so the engine has seen it when call k arrives. Without one, the N
+tokens were cached before the session (e.g. by an earlier session) and come
+from the session's WARM segment, which the replay pre-loads. Segments that a
+later prompt cuts into are split at the cut.
 
 Subagents
 ---------
-A spawn is an Agent/Task tool_use. Its tool_result decides how it is modeled:
+A spawn is an Agent/Task tool_use; its tool_result decides how it is modeled:
 
-* ``is_error`` (e.g. "Sibling tool call errored"): it never ran; no subagent.
-* foreground: the parent's call that receives the spawn's tool_result waits on
-  the subagent's last call (JOIN).
-* background (``run_in_background``, or a result with status
-  ``async_launched``): the tool_result only acknowledges the launch. The parent
-  waits on the subagent's last call at the call that receives the matching
-  ``<task-notification>`` message, if any.
+* ``is_error``: it never ran; no subagent.
+* foreground: the parent call receiving the tool_result waits on the
+  subagent's last call (JOIN).
+* background (``run_in_background``, or status ``async_launched``): the parent
+  call receiving the matching ``<task-notification>`` waits on it, if any.
 
-A subagent's lines come from its dedicated transcript when there is one.
-Otherwise they come from the parent transcript: older Claude Code versions
-forward each subagent message as a ``progress`` line with
-``data.type == "agent_progress"`` and ``parentToolUseID`` set to the spawn.
-Those records stop before the subagent's final call, so a final call is added
-from the parent's tool_result (``toolUseResult.usage``, with the result text as
-its output and the result's timestamp as its end).
+A subagent's lines come from its dedicated transcript when there is one
+(whether it agrees with an inline copy is checked by scripts/filter_swechat.py).
+Otherwise they come from ``agent_progress`` lines in the parent transcript
+(older Claude Code), which stop before the final call; that call is added from
+the parent's tool_result (``toolUseResult.usage``).
 
-Subagent output tokens: Claude Code usually records a subagent call's usage
-from the start of streaming, so its output_tokens isn't final (in dedicated
-transcripts and inline records alike). A call that has a ``stop_reason`` did
-finish streaming as recorded, so its count is used. The final call's count
-comes from the parent's tool result. Every other subagent call gets an
-estimate, marked ``output_estimated``:
+Subagent output tokens are usually recorded at the start of streaming, so they
+aren't final. A call with a ``stop_reason`` keeps its count, and the final call
+takes the parent's. Every other subagent call is estimated (``output_estimated``):
 
-  (a) when the next call extends this one's context: the next call's prompt
-      growth, minus its new content counted with ctok (an offline
-      reconstruction of Claude's tokenizer), minus a per-piece message-wrapper
-      overhead; otherwise
-  (b) ctok's count of the call's visible output (text, thinking, tool inputs),
-      a lower bound since transcripts hold summarized or omitted thinking.
+  (a) when the next call's prompt grew from this one's: the growth, minus the
+      next call's new content counted with ctok (an offline reconstruction of
+      Claude's tokenizer), minus a per-piece message-wrapper overhead fitted on
+      the main agent's tool-loop steps, where output counts are final; else
+  (b) ctok's count of the call's visible output, a lower bound since
+      transcripts hold summarized thinking.
 
-The overhead is fitted per session on the main agent's tool-loop steps, where
-output_tokens is final: the median of (growth - output - counted content) per
-new piece. Estimates are never below the recorded (partial) count. The final
-call's output comes from the parent's tool result when its prompt matches.
-
-When a subagent has both, the dedicated transcript is used. Whether the two
-agree is checked by scripts/filter_swechat.py, not here.
+An estimate is never below the recorded (partial) count.
 """
 
 from __future__ import annotations
@@ -95,12 +68,13 @@ from bisect import bisect_left
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 
 import ctok
 
 from ..ir import (
-    Agent, Gap, GapKind, LLMCall, LLMCallRecord, SandboxKind, Segment, SegmentKind, Session, ToolCall,
+    Agent, Gap, GapKind, LLMCall, LLMCallRecord, Segment, SegmentKind, Session, ToolCall,
 )
 
 SPAWN_TOOLS = {"Task", "Agent"}
@@ -145,6 +119,15 @@ ASSISTANT_BLOCKS = {"text", "thinking", "tool_use"}
 # A background subagent's completion reaches its parent as a user message
 # "<task-notification><task-id>{agentId}</task-id>...".
 TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
+
+
+class ContentKind(str, Enum):
+    """What a piece of a call's new input is."""
+
+    USER_PROMPT         = "user_prompt"             # typed by the user
+    INJECTED            = "injected"                # inserted by Claude Code (reminders, attachments, ...)
+    TOOL_RESULT         = "tool_result"
+    COMPACTION_SUMMARY  = "compaction_summary"
 
 
 class IngestError(ValueError):
@@ -356,14 +339,14 @@ def _text_and_images(content: object) -> tuple[str, int]:
     return "".join(texts), images
 
 
-def _text_kind(text: str, is_meta: bool) -> SegmentKind:
+def _text_kind(text: str, is_meta: bool) -> ContentKind:
     if is_meta or text.lstrip().startswith(INJECTED_PREFIXES):
-        return SegmentKind.INJECTED
+        return ContentKind.INJECTED
 
-    return SegmentKind.USER_PROMPT
+    return ContentKind.USER_PROMPT
 
 
-def _content_pieces(input_lines: list[dict]) -> list[tuple[SegmentKind, str, int, float | None, str | None]]:
+def _content_pieces(input_lines: list[dict]) -> list[tuple[ContentKind, str, int, float | None, str | None]]:
     """What a call's prompt gained since the previous call, in order.
 
     Each entry is ``(kind, text, images, timestamp, tool_use_id)``; tool_use_id
@@ -374,7 +357,7 @@ def _content_pieces(input_lines: list[dict]) -> list[tuple[SegmentKind, str, int
         ts = _ts(line)
         if line.get("type") == "attachment":
             text, images = _text_and_images(line.get("attachment"))
-            pieces.append((SegmentKind.INJECTED, text, images, ts, None))
+            pieces.append((ContentKind.INJECTED, text, images, ts, None))
             continue
 
         if line.get("type") != "user":
@@ -384,7 +367,7 @@ def _content_pieces(input_lines: list[dict]) -> list[tuple[SegmentKind, str, int
         is_meta = bool(line.get("isMeta"))
         if line.get("isCompactSummary"):
             text, images = _text_and_images(body)
-            pieces.append((SegmentKind.COMPACTION_SUMMARY, text, images, ts, None))
+            pieces.append((ContentKind.COMPACTION_SUMMARY, text, images, ts, None))
         elif isinstance(body, str):
             pieces.append((_text_kind(body, is_meta), body, 0, ts, None))
         elif isinstance(body, list):
@@ -394,29 +377,19 @@ def _content_pieces(input_lines: list[dict]) -> list[tuple[SegmentKind, str, int
 
                 if block.get("type") == "tool_result":
                     text, images = _text_and_images(block.get("content"))
-                    pieces.append((SegmentKind.TOOL_RESULT, text, images, ts, block.get("tool_use_id")))
+                    pieces.append((ContentKind.TOOL_RESULT, text, images, ts, block.get("tool_use_id")))
                 elif block.get("type") == "text":
                     text = block.get("text") or ""
                     pieces.append((_text_kind(text, is_meta), text, 0, ts, None))
                 elif block.get("type") == "image":
-                    pieces.append((SegmentKind.USER_PROMPT, "", 1, ts, None))
+                    pieces.append((ContentKind.USER_PROMPT, "", 1, ts, None))
 
     return pieces
 
 
-def new_content(input_lines: list[dict]) -> list[tuple[SegmentKind, float | None, str | None]]:
+def new_content(input_lines: list[dict]) -> list[tuple[ContentKind, float | None, str | None]]:
     """What a call's prompt gained since the previous call, as ``(kind, timestamp, tool_use_id)``."""
     return [(kind, ts, tool_use_id) for kind, _, _, ts, tool_use_id in _content_pieces(input_lines)]
-
-
-def _content_kind(content: list[tuple]) -> SegmentKind:
-    """Label for a call's new-content segment: the most telling kind among its pieces."""
-    kinds = {kind for kind, _, _ in content}
-    for kind in (SegmentKind.USER_PROMPT, SegmentKind.COMPACTION_SUMMARY, SegmentKind.TOOL_RESULT):
-        if kind in kinds:
-            return kind
-
-    return SegmentKind.INJECTED
 
 
 def tokenizer_version(model: str | None) -> str:
@@ -626,7 +599,7 @@ def tool_loop_steps(calls: list[tuple[list[dict], list[dict]]]) -> list[ToolLoop
         next_record = _build_call_record(next_out, str(k + 1))
 
         growth = next_record.prompt_tokens - record.prompt_tokens
-        user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _ in new_content(next_inp))
+        user_prompt = any(kind is ContentKind.USER_PROMPT for kind, _, _ in new_content(next_inp))
         if _compacted(next_inp) or user_prompt or growth < 0:
             continue
 
@@ -743,14 +716,12 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
     if not calls:
         raise IngestError(f"agent {agent_id!r}: transcript has no API calls")
 
-    spawn_input = (spawn or {}).get("input") or {}
     session.add_agent(Agent(
         id=agent_id,
         role=role,
         parent_id=parent_id,
         spawned_by_tool_call=(spawn or {}).get("id"),
         model=_message(calls[0][1][0]).get("model"),
-        isolation=SandboxKind.WORKTREE if spawn_input.get("isolation") == "worktree" else SandboxKind.SHARED,
     ))
 
     # Look ahead over the whole transcript first.
@@ -824,10 +795,10 @@ def _add_agent(session: Session, report: IngestReport, agent_id: str, role: str,
         content = contents[k]
         fresh = records[k].prompt_tokens - records[k].cache_read_input_tokens
         if fresh > 0:
-            session.add_segment(Segment(f"{cid}.in", _content_kind(content), fresh))
+            session.add_segment(Segment(f"{cid}.in", SegmentKind.FRESH, fresh))
 
         for kind, ts, tool_use_id in content:
-            if kind is SegmentKind.TOOL_RESULT and tool_use_id:
+            if kind is ContentKind.TOOL_RESULT and tool_use_id:
                 answered.add(tool_use_id)
                 results[tool_use_id] = ts
 
@@ -1018,8 +989,8 @@ def _call_gaps(report: IngestReport, k: int, ids: list[str], content: list[tuple
         return (_gap(report, spawn_call_id, GapKind.SPAWN, starts[0], spawn_end),)
 
     prev = ids[k - 1]
-    has_user_prompt = any(kind is SegmentKind.USER_PROMPT for kind, _, _ in content)
-    results = [(ts, tool_use_id) for kind, ts, tool_use_id in content if kind is SegmentKind.TOOL_RESULT]
+    has_user_prompt = any(kind is ContentKind.USER_PROMPT for kind, _, _ in content)
+    results = [(ts, tool_use_id) for kind, ts, tool_use_id in content if kind is ContentKind.TOOL_RESULT]
     joined = [joins[tool_use_id] for _, tool_use_id in results if tool_use_id in joins] + notified
     other_results = [(ts, tool_use_id) for ts, tool_use_id in results if tool_use_id not in joins]
     other_result_times = [ts for ts, _ in other_results if ts is not None]

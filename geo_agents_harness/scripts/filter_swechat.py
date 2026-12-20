@@ -91,8 +91,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from replay.ingest.claude_code import IngestError, _latest_ts, _notified_agents, new_content
-from replay.ir import SegmentKind
+from replay.ingest.claude_code import ContentKind, IngestError, _latest_ts, _notified_agents, new_content
 
 SPAWN_TOOLS = {"Task", "Agent"}
 USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
@@ -194,7 +193,7 @@ class CallTimer:
             self.bad_timestamps += 1
             start, content = t, []
 
-        results = [(ts, tid) for kind, ts, tid in content if kind is SegmentKind.TOOL_RESULT]
+        results = [(ts, tid) for kind, ts, tid in content if kind is ContentKind.TOOL_RESULT]
         notified = [a for a in _notified_agents(self.pending) if a in self.background_agents]
         if self.calls:
             self._check(start, content, results, notified)
@@ -215,7 +214,7 @@ class CallTimer:
         """Ingest's _call_gaps: which gap call k has, and whether it is negative."""
         other_results = [ts for ts, tid in results if tid not in self.joins]
         joined = len(other_results) < len(results) or notified
-        if any(kind is SegmentKind.USER_PROMPT for kind, _, _ in content) or not (other_results or joined):
+        if any(kind is ContentKind.USER_PROMPT for kind, _, _ in content) or not (other_results or joined):
             # HUMAN, or OTHER: from the previous call's end to this call's start
             if start is not None and self.end is not None and start < self.end:
                 self.negative_gaps += 1
@@ -245,7 +244,7 @@ class TranscriptStats:
     sidechain_lines: int = 0
     first_ts: float | None = None
     last_ts: float | None = None
-    spawns: list[dict] = field(default_factory=list)   # {"tool_use_id", "subagent_type", "isolation", "background"}
+    spawns: list[dict] = field(default_factory=list)   # {"tool_use_id", "subagent_type", "background"}
     # spawn tool_use_id -> {"errored", "async", "final_usage_ok"} from the spawn's tool_result
     spawn_results: dict[str, dict] = field(default_factory=dict)
     # spawn tool_use_id -> {"calls": message id -> prompt tokens (in order), "full": ids with prompt-side usage,
@@ -371,7 +370,6 @@ def parse_transcript(path: Path, is_subagent: bool = False) -> TranscriptStats:
             st.spawns.append({
                 "tool_use_id": tid,
                 "subagent_type": inp.get("subagent_type"),
-                "isolation": "worktree" if inp.get("isolation") == "worktree" else "shared",
                 "background": bool(inp.get("run_in_background")),
             })
     return st
@@ -523,7 +521,7 @@ def evaluate(job: Job) -> dict:
     transcripts = [main]                 # every transcript read for this session, for bad-line counts
     sources: Counter = Counter()         # dedicated / inline / failed_launch
     problems: Counter = Counter()        # REASON_COLUMNS
-    n_worktree, n_background, sub_requests = 0, 0, 0
+    n_background, sub_requests = 0, 0
     disagreements = []                   # dedicated logs whose inline copy differs
     timers = [main.timer]                # every agent's CallTimer, for gap counts
     negative_joins = 0
@@ -586,7 +584,6 @@ def evaluate(job: Job) -> dict:
             problems["missing_foreground"] += 1
             continue
 
-        n_worktree += spawn["isolation"] == "worktree"
         n_background += background
 
     problems["orphan_task_rows"] = len(set(tasks_by_id) - seen_tasks)
@@ -616,7 +613,6 @@ def evaluate(job: Job) -> dict:
         "n_dedicated_subagents": sources["dedicated"],
         "n_inline_subagents": sources["inline"],
         "n_failed_launches": sources["failed_launch"],
-        "n_worktree_subagents": n_worktree,
         "n_background_subagents": n_background,
         "subagent_requests": sub_requests,
     })
@@ -721,7 +717,6 @@ def summarize(df: pd.DataFrame, checks: list[str]) -> dict:
         "multi_agent": multi_agent_summary(df),
         "usable_stats": {
             "with_subagents": int((u["n_subagents"] > 0).sum()) if len(u) else 0,
-            "with_worktree_subagents": int((u["n_worktree_subagents"] > 0).sum()) if len(u) else 0,
             "with_background_subagents": int((u["n_background_subagents"] > 0).sum()) if len(u) else 0,
             "with_compactions": int((u["n_compactions"] > 0).sum()) if len(u) else 0,
             "total_main_requests": int(u["n_requests"].sum()) if len(u) else 0,
@@ -762,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "n_failed_launches", "bad_lines", "n_subagents",
                        "source_disagreements", "source_diff_calls", "source_diff_tokens",
                        "negative_gaps", "tools_overlapping_stream",
-                       "n_worktree_subagents", "n_background_subagents", "n_compactions", "n_requests",
+                       "n_background_subagents", "n_compactions", "n_requests",
                        "subagent_requests", "duration_s"]:
         if c not in df.columns:
             df[c] = None

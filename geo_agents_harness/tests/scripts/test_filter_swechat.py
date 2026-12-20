@@ -349,13 +349,11 @@ def test_streamed_lines_counted_once_and_synthetic_ignored(snapshot, tmp_path):
     assert row.loc["ok_with_synthetic", "synthetic_calls"] == 1
 
 
-def test_isolation_and_usable_stats(snapshot, tmp_path):
+def test_usable_stats(snapshot, tmp_path):
     df, summary, _ = run(snapshot, tmp_path)
     row = df.set_index("session_id")
-    assert row.loc["ok_sub_worktree", "n_worktree_subagents"] == 1
-    assert row.loc["ok_sub_shared", "n_worktree_subagents"] == 0
     stats = summary["usable_stats"]
-    assert stats["with_subagents"] == 9 and stats["with_worktree_subagents"] == 1
+    assert stats["with_subagents"] == 9
 
 
 def test_funnel_is_monotone_and_ends_at_usable(snapshot, tmp_path):
