@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Sweep every (model, KV-cache dtype) pair at one TP degree:
+# start the server -> sweep prompt lengths -> stop the server. Then plot everything.
+#
+#   SIF=/path/vllm-0.34.0.sif TP=2 ./run_sweep.sh /models/Llama-3.1-8B /models/Qwen3-32B
+#
+# How far the sweep goes ("OOM"): the server starts with MAX_MODEL_LEN (empty = the
+# model's default context). If vLLM refuses to start because one sequence of that
+# length won't fit in the KV pool, it logs the largest length that would fit. The
+# script restarts with that length, so the last sweep point sits at the KV pool limit.
+# To sweep past the model's trained context (to really hit the KV pool limit), set
+#   VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 MAX_MODEL_LEN=<something huge, e.g. 4194304>
+# serve.sh forwards VLLM_ALLOW_LONG_MAX_MODEL_LEN into the container.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+export SIF=${SIF:?set SIF=/path/to/vllm.sif}
+TP=${TP:-1}
+KV_DTYPES=(${KV_DTYPES:-auto fp8_e4m3 fp8_e5m2})
+export PORT=${PORT:-8000}
+export GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.90}
+export LEASE_S=${LEASE_S:-5}
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-}
+STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-1800}
+OUT=$(mkdir -p "${OUT:-results}" && cd "${OUT:-results}" && pwd)
+SWEEP_ARGS=${SWEEP_ARGS:-}             # e.g. "--start 1024 --factor 1.5"
+MODELS=("$@")
+[[ ${#MODELS[@]} -gt 0 ]] || { echo "usage: $0 MODEL_DIR [MODEL_DIR ...]"; exit 1; }
+
+# Bind every model's parent dir plus the script/output dirs into the container.
+binds="$HERE,$OUT"
+for m in "${MODELS[@]}"; do binds+=",$(dirname "$(realpath "$m")")"; done
+export BINDS=$binds
+
+apptainer exec "$SIF" python3 -c "import nixl" 2>/dev/null || {
+  echo "ERROR: the 'nixl' package isn't in $SIF; it's needed to hold the KV blocks after prefill."
+  echo "       Add it to the image (pip install nixl) or put it on PYTHONPATH from a bind mount."
+  exit 1; }
+
+SERVER_PID=
+start_server() {  # model dtype mml log
+  setsid "$HERE/serve.sh" "$1" "$TP" "$2" "$3" >"$4" 2>&1 &
+  SERVER_PID=$!
+  for ((t = 0; t < STARTUP_TIMEOUT; t += 5)); do
+    curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return 0
+    kill -0 "$SERVER_PID" 2>/dev/null || return 1
+    sleep 5
+  done
+  return 1
+}
+stop_server() {
+  [[ -n "$SERVER_PID" ]] || return
+  kill -TERM -- -"$SERVER_PID" 2>/dev/null
+  for _ in $(seq 60); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 1; done
+  kill -KILL -- -"$SERVER_PID" 2>/dev/null
+  wait "$SERVER_PID" 2>/dev/null
+  SERVER_PID=
+  sleep 5   # let the GPU memory drain
+}
+trap 'stop_server; exit 130' INT TERM
+
+for model in "${MODELS[@]}"; do
+  model=$(realpath "$model"); name=$(basename "$model")
+  for dt in "${KV_DTYPES[@]}"; do
+    tag="${name}__tp${TP}__${dt}"; log="$OUT/$tag.server.log"
+    echo "=== $tag ==="
+    mml=$MAX_MODEL_LEN; up=0
+    for attempt in 1 2 3; do
+      if start_server "$model" "$dt" "$mml" "$log"; then up=1; break; fi
+      stop_server
+      est=$(grep -oP 'maximum model length is \K[0-9]+' "$log" | tail -1)
+      if [[ -n "$est" && "$est" != "$mml" ]]; then
+        echo "  KV pool can't hold max_model_len=${mml:-default}; vLLM estimates $est fits. Retrying."
+        mml=$est
+      else
+        break
+      fi
+    done
+    if [[ $up -ne 1 ]]; then
+      echo "  server failed to start; see $log (last lines below)"; tail -5 "$log"; continue
+    fi
+    # shellcheck disable=SC2086
+    apptainer exec --bind "$BINDS" "$SIF" python3 "$HERE/kv_sweep.py" \
+      --url "http://127.0.0.1:$PORT" --server-log "$log" --model-dir "$model" \
+      --tp "$TP" --kv-dtype "$dt" --out "$OUT/$tag.csv" $SWEEP_ARGS
+    stop_server
+  done
+done
+
+python3 "$HERE/plot_kv.py" "$OUT"/*.csv -o "$OUT/kv_scaling.png" 2>/dev/null \
+  || apptainer exec --bind "$BINDS" "$SIF" python3 "$HERE/plot_kv.py" "$OUT"/*.csv -o "$OUT/kv_scaling.png" \
+  || echo "plotting failed (needs matplotlib); CSVs are in $OUT"
