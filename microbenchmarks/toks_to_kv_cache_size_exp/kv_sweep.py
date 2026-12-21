@@ -143,7 +143,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--server-log", required=True, help="stdout/stderr log of the vLLM server")
-    ap.add_argument("--model-dir", required=True, help="local model dir (for config.json)")
+    ap.add_argument("--model-dir", required=True,
+                    help="dir holding the model's config.json (local dir or HF cache snapshot)")
+    ap.add_argument("--name", default=None, help="label for the CSV (default: dir name)")
     ap.add_argument("--tp", type=int, required=True)
     ap.add_argument("--kv-dtype", default="auto")
     ap.add_argument("--out", required=True, help="output CSV")
@@ -252,7 +254,7 @@ def main():
             per_gpu = blocks * block_bytes if nb else u * pool_bytes
             exp = expected_bytes_per_gpu(cfg, a.tp, a.kv_dtype, n, block)
             row = {
-                "model": os.path.basename(a.model_dir.rstrip("/")), "tp": a.tp,
+                "model": a.name or os.path.basename(a.model_dir.rstrip("/")), "tp": a.tp,
                 "kv_dtype": a.kv_dtype, "n_tokens": n,
                 "prompt_tokens_reported": resp.get("usage", {}).get("prompt_tokens"),
                 "block_size": block, "num_gpu_blocks": nb, "kv_usage_frac": f"{u:.6g}",

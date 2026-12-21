@@ -25,11 +25,25 @@ STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-1800}
 OUT=$(mkdir -p "${OUT:-results}" && cd "${OUT:-results}" && pwd)
 SWEEP_ARGS=${SWEEP_ARGS:-}             # e.g. "--start 1024 --factor 1.5"
 MODELS=("$@")
-[[ ${#MODELS[@]} -gt 0 ]] || { echo "usage: $0 MODEL_DIR [MODEL_DIR ...]"; exit 1; }
+[[ ${#MODELS[@]} -gt 0 ]] || { echo "usage: $0 MODEL [MODEL ...]   (HF repo id or local dir)"; exit 1; }
 
-# Bind every model's parent dir plus the script/output dirs into the container.
+# Hugging Face cache: same lookup order as huggingface_hub.
+export HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}
+
+# HF repo id -> its snapshot dir in the cache (used only to read config.json).
+resolve_snapshot() {
+  local d="$HF_HUB_CACHE/models--${1//\//--}" rev
+  [[ -d "$d/snapshots" ]] || return 1
+  rev=$(cat "$d/refs/main" 2>/dev/null)
+  if [[ -n "$rev" && -d "$d/snapshots/$rev" ]]; then echo "$d/snapshots/$rev"
+  else ls -td "$d"/snapshots/*/ 2>/dev/null | head -1 | sed 's:/$::'; fi
+}
+
+# Bind the scripts, the output dir and the HF cache (plus any local model dirs).
 binds="$HERE,$OUT"
-for m in "${MODELS[@]}"; do binds+=",$(dirname "$(realpath "$m")")"; done
+[[ -d "$HF_HUB_CACHE" ]] && binds+=",$(realpath "$HF_HUB_CACHE")"
+[[ -d "$HF_HUB_CACHE" && "$(realpath "$HF_HUB_CACHE")" != "$HF_HUB_CACHE" ]] && binds+=",$HF_HUB_CACHE"
+for m in "${MODELS[@]}"; do [[ -d "$m" ]] && binds+=",$(dirname "$(realpath "$m")")"; done
 export BINDS=$binds
 
 apptainer exec "$SIF" python3 -c "import nixl" 2>/dev/null || {
@@ -60,7 +74,13 @@ stop_server() {
 trap 'stop_server; exit 130' INT TERM
 
 for model in "${MODELS[@]}"; do
-  model=$(realpath "$model"); name=$(basename "$model")
+  if [[ -d "$model" ]]; then             # local model dir
+    model=$(realpath "$model"); cfgdir=$model; name=$(basename "$model")
+  else                                   # HF repo id, served straight from the cache
+    cfgdir=$(resolve_snapshot "$model") || {
+      echo "=== $model: not found in $HF_HUB_CACHE, skipping"; continue; }
+    name=${model//\//--}
+  fi
   for dt in "${KV_DTYPES[@]}"; do
     tag="${name}__tp${TP}__${dt}"; log="$OUT/$tag.server.log"
     echo "=== $tag ==="
@@ -81,7 +101,7 @@ for model in "${MODELS[@]}"; do
     fi
     # shellcheck disable=SC2086
     apptainer exec --bind "$BINDS" "$SIF" python3 "$HERE/kv_sweep.py" \
-      --url "http://127.0.0.1:$PORT" --server-log "$log" --model-dir "$model" \
+      --url "http://127.0.0.1:$PORT" --server-log "$log" --model-dir "$cfgdir" --name "$name" \
       --tp "$TP" --kv-dtype "$dt" --out "$OUT/$tag.csv" $SWEEP_ARGS
     stop_server
   done

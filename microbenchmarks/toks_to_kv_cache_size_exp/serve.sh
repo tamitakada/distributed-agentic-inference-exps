@@ -21,7 +21,12 @@ PORT=${PORT:-8000}
 GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.90}
 LEASE_S=${LEASE_S:-5}                 # how long prefilled KV blocks are held
 NIXL_PORT=${NIXL_PORT:-5600}
-BINDS=${BINDS:-$(dirname "$MODEL")}   # comma-separated host paths to bind
+export HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}
+# Comma-separated host paths to bind: the model's dir if MODEL is a local path,
+# otherwise the HF cache (MODEL is then a repo id like meta-llama/Llama-3.1-8B-Instruct).
+if [[ -d "$MODEL" ]]; then DEFAULT_BINDS=$(dirname "$(realpath "$MODEL")")
+else DEFAULT_BINDS=$(realpath "$HF_HUB_CACHE"); fi
+BINDS=${BINDS:-$DEFAULT_BINDS}
 EXTRA_SERVE_ARGS=${EXTRA_SERVE_ARGS:-}
 
 KV_XFER=$(printf '{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_connector_extra_config":{"kv_lease_duration":%s}}' "$LEASE_S")
@@ -42,5 +47,5 @@ args=(
 
 echo "[serve.sh] apptainer exec --nv $SIF vllm serve ${args[*]}" >&2
 exec apptainer exec --nv --bind "$BINDS" \
-  --env "VLLM_ALLOW_LONG_MAX_MODEL_LEN=${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0},HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,VLLM_NIXL_ABORT_REQUEST_TIMEOUT=$LEASE_S,VLLM_NIXL_SIDE_CHANNEL_PORT=$NIXL_PORT,UCX_NET_DEVICES=all" \
+  --env "VLLM_ALLOW_LONG_MAX_MODEL_LEN=${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0},HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,VLLM_NIXL_ABORT_REQUEST_TIMEOUT=$LEASE_S,VLLM_NIXL_SIDE_CHANNEL_PORT=$NIXL_PORT,UCX_NET_DEVICES=all" \
   "$SIF" vllm serve "${args[@]}"
