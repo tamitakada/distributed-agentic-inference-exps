@@ -195,7 +195,7 @@ def main():
     vocab = int(cfg.get("vocab_size") or 32000)
     lo, hi = min(1000, vocab // 10), min(vocab, 32000) - 1
     rng = random.Random(a.seed)
-    eps = 0.5 / nb if nb else 1e-4
+    eps = 0.5 / (nb - 1) if nb else 1e-4
 
     def wait_idle():
         t0 = time.time()
@@ -247,7 +247,8 @@ def main():
             for _ in range(5):                 # gauge updates once per engine step
                 time.sleep(0.1)
                 u = max(u, scrape(base)[0] or 0.0)
-            blocks = round(u * nb) if nb else None
+            # vLLM reserves one "null" block, so usage = used / (num_gpu_blocks - 1)
+            blocks = round(u * (nb - 1)) if nb else None
             if u <= eps:
                 sys.exit(f"N={n}: KV usage is 0 right after prefill, so the blocks were not "
                          "held. Check that NixlConnector loaded (see the server log).")

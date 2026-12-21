@@ -29,7 +29,7 @@ else DEFAULT_BINDS=$(realpath "$HF_HUB_CACHE"); fi
 BINDS=${BINDS:-$DEFAULT_BINDS}
 EXTRA_SERVE_ARGS=${EXTRA_SERVE_ARGS:-}
 
-KV_XFER=$(printf '{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_connector_extra_config":{"kv_lease_duration":%s}}' "$LEASE_S")
+KV_XFER=$(printf '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":%s}}' "$LEASE_S")
 
 args=(
   "$MODEL"
@@ -47,5 +47,5 @@ args=(
 
 echo "[serve.sh] apptainer exec --nv $SIF vllm serve ${args[*]}" >&2
 exec apptainer exec --nv --bind "$BINDS" \
-  --env "VLLM_ALLOW_LONG_MAX_MODEL_LEN=${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0},HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,VLLM_NIXL_ABORT_REQUEST_TIMEOUT=$LEASE_S,VLLM_NIXL_SIDE_CHANNEL_PORT=$NIXL_PORT,UCX_NET_DEVICES=all" \
+  --env "VLLM_ALLOW_LONG_MAX_MODEL_LEN=${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0},HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,VLLM_NIXL_SIDE_CHANNEL_PORT=$NIXL_PORT,UCX_NET_DEVICES=all" \
   "$SIF" vllm serve "${args[@]}"
