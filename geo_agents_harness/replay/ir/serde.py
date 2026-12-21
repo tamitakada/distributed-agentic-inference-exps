@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from .model import (
-    Agent, SandboxKind, Gap, GapKind, LLMCall, Segment, SegmentKind,
+    Agent, Gap, GapKind, LLMCall, Segment, SegmentKind,
     Session, ToolCall, LLMCallRecord,
 )
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 
 def to_dict(s: Session) -> dict[str, Any]:
@@ -37,7 +37,7 @@ def from_dict(d: dict[str, Any]) -> Session:
     for x in d["segments"]:
         s.add_segment(Segment(**{**x, "kind": SegmentKind(x["kind"])}))
     for x in d["agents"]:
-        s.add_agent(Agent(**{**x, "isolation": SandboxKind(x.get("isolation", "shared"))}))
+        s.add_agent(Agent(**x))
     for x in d["tool_calls"]:
         s.add_tool_call(ToolCall(**x))
     for x in d["llm_calls"]:

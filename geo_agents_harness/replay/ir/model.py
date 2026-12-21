@@ -13,16 +13,14 @@ from typing import Any, Iterator
 
 
 class SegmentKind(str, Enum):
-    """Context segment type enum definition"""
+    """Context segment type enum definition
 
-    SYSTEM_PROMPT       = "system_prompt"           # hidden system prompt (main agent or subagent type)
-    TOOL_SCHEMAS        = "tool_schemas"            # tool definitions, also hidden from transcripts
-    USER_PROMPT         = "user_prompt"
-    ASSISTANT_OUTPUT    = "assistant_output"        # what a request's output contributes to later context
-    TOOL_RESULT         = "tool_result"
-    COMPACTION_SUMMARY  = "compaction_summary" 
-    INJECTED            = "injected"                # prompt tokens that were not received in the initial user prompt; e.g. user interruption, project context, skill lists, etc.   
-    PADDING             = "padding"                 # reconciliation filler so totals match recorded usage
+    The replay sends synthetic tokens, so a segment's content doesn't matter,
+    only which prompts share it (see replay/ingest/claude_code.py).
+    """
+
+    FRESH               = "fresh"                   # tokens first sent by the call that owns the segment
+    WARM                = "warm"                    # cached before the session started (e.g. by earlier sessions); the replay pre-loads it
 
 
 class GapKind(str, Enum):
@@ -35,13 +33,6 @@ class GapKind(str, Enum):
     OTHER               = "other"                   # harness overhead or unexplained delay
 
 
-class SandboxKind(str, Enum):
-    """Isolation level of agent sandbox (tool execution environment)"""
-
-    SHARED              = "shared"                  # uses the session's sandbox/working directory (Claude Code default)
-    WORKTREE            = "worktree"                # own git worktree
-
-
 @dataclass(frozen=True)
 class Segment:
     """A segment or block of context (input prompt of an LLM call)"""
@@ -49,11 +40,6 @@ class Segment:
     id                  : str
     kind                : SegmentKind
     tokens              : int
-    
-    # Segments with the same share_key get identical synthetic token ids across
-    # sessions (e.g. one Claude Code system prompt version). None = unique to
-    # this session. Affects prefix caching behavior in vLLM.
-    share_key           : str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,7 +75,6 @@ class ToolCall:
     issued_by           : str                                               # issuer request id
     input               : dict[str, Any]    = field(default_factory=dict)
     recorded_duration_s : float | None      = None
-    result_segment      : str | None        = None                          # segment holding the tool_result in later context
     spawns_agent        : str | None        = None                          # agent id, for Agent/Task tool calls
     background          : bool              = False
 
@@ -103,13 +88,12 @@ class LLMCall:
     seq                 : int                           # 0-based call order within its agent
     input_segments      : tuple[str, ...]               # seq of segment ids forming call prompt
     output_tokens       : int                           # num tokens to decode
-    output_segment      : str | None            = None  # segment id of output      
     gaps                : tuple[Gap, ...]       = ()    # seq of gaps the call must wait on before start
     recorded            : LLMCallRecord | None  = None  # metrics of call from trace
     recorded_start      : float | None          = None  # epoch seconds (best estimate)
     recorded_end        : float | None          = None
     model               : str | None            = None
-    context_epoch       : int                   = 0     # incremented after each compaction
+    output_estimated    : bool                  = False # output_tokens estimated: the trace's count isn't final
 
 
 @dataclass(frozen=True)
@@ -121,7 +105,6 @@ class Agent:
     parent_id           : str | None    = None
     spawned_by_tool_call: str | None    = None
     model               : str | None    = None
-    isolation           : SandboxKind   = SandboxKind.SHARED
 
 
 @dataclass

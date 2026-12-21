@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from agentreplay.ir import (
+from replay.ir import (
     Gap, GapKind, LLMCall, Segment, SegmentKind, Session, errors, loads, dumps,
     scale_tokens, validate,
 )
@@ -52,7 +52,7 @@ def test_shared_prefix_matches_recorded_cache_reads(session):
 
 def test_duplicate_ids_rejected(session):
     with pytest.raises(ValueError, match="duplicate segment"):
-        session.add_segment(Segment("sys", SegmentKind.SYSTEM_PROMPT, 1))
+        session.add_segment(Segment("sys", SegmentKind.FRESH, 1))
 
 
 # ---- validation --------------------------------------------------------------
@@ -93,22 +93,8 @@ def test_warns_on_token_mismatch(session):
     assert errors(issues) == []  # a warning, not an error
 
 
-def test_warns_on_non_append_context(session):
-    m2 = session.llm_calls["m2"]
-    session.llm_calls["m2"] = replace(m2, input_segments=("sys", "tools", "u0", "a1", "r_agent"))
-    assert "llm_call.non_append_context" in _codes(session)
-
-
-def test_non_append_allowed_across_compaction(session):
-    session.add_segment(Segment("summary", SegmentKind.COMPACTION_SUMMARY, 900))
-    m3 = session.llm_calls["m3"]
-    session.llm_calls["m3"] = replace(m3, input_segments=("sys", "tools", "summary", "u1"), context_epoch=1,
-                                     recorded=None)
-    assert "llm_call.non_append_context" not in _codes(session)
-
-
 def test_requires_single_root_agent(session):
-    from agentreplay.ir import Agent
+    from replay.ir import Agent
     session.add_agent(Agent("Z", "main"))
     assert "agent.main_count" in _codes(session)
 
@@ -117,7 +103,9 @@ def test_requires_single_root_agent(session):
 
 def test_scale_preserves_structure(session):
     half = scale_tokens(session, 0.5)
-    assert validate(half, token_slack=8) == []
+    # Segments round independently, so scaled sums can differ from scaled recorded
+    # prompts by a token or two: warnings, not errors.
+    assert errors(validate(half)) == []
     for r in session.llm_calls.values():
         assert half.llm_calls[r.id].input_segments == r.input_segments
         assert half.llm_calls[r.id].gaps == r.gaps
@@ -159,8 +147,26 @@ def test_roundtrip(session):
     assert validate(back) == []
 
 
+def test_output_estimated_roundtrip_and_default(session):
+    assert session.llm_calls["m0"].output_estimated is False
+
+    session.llm_calls["x0"] = replace(session.llm_calls["x0"], output_estimated=True)
+    back = loads(dumps(session))
+    assert back.llm_calls["x0"].output_estimated is True
+
+
+def test_files_without_output_estimated_still_load(session):
+    import json
+    d = json.loads(dumps(session))
+    for call in d["llm_calls"]:
+        del call["output_estimated"]
+
+    back = loads(json.dumps(d))
+    assert all(not c.output_estimated for c in back.llm_calls.values())
+
+
 def test_roundtrip_file(session, tmp_path):
-    from agentreplay.ir import load, save
+    from replay.ir import load, save
     p = tmp_path / "s.json"
     save(session, p)
     assert load(p).llm_calls == session.llm_calls
