@@ -39,6 +39,23 @@ resolve_snapshot() {
   else ls -td "$d"/snapshots/*/ 2>/dev/null | head -1 | sed 's:/$::'; fi
 }
 
+# Positions past max_position_embeddings index outside vLLM's rotary-embedding
+# table, so the request fails with a 500 even though the KV cache has room. When
+# sweeping past the native context, raise max_position_embeddings to match
+# max_model_len. Model outputs past the trained length are meaningless, but the
+# KV cache size doesn't depend on them.
+pos_override() {  # cfgdir mml -> JSON for --hf-overrides, or nothing
+  local cfg="$1/config.json" n=$2 native
+  [[ -n "$n" && "${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0}" == 1 ]] || return 0
+  native=$(grep -oP '"max_position_embeddings"\s*:\s*\K[0-9]+' "$cfg" | head -1)
+  [[ -n "$native" && "$n" -le "$native" ]] && return 0
+  if grep -q '"text_config"' "$cfg"; then
+    printf '{"text_config":{"max_position_embeddings":%s}}' "$n"
+  else
+    printf '{"max_position_embeddings":%s}' "$n"
+  fi
+}
+
 # Bind the scripts, the output dir and the HF cache (plus any local model dirs).
 binds="$HERE,$OUT"
 [[ -d "$HF_HUB_CACHE" ]] && binds+=",$(realpath "$HF_HUB_CACHE")"
@@ -86,6 +103,8 @@ for model in "${MODELS[@]}"; do
     echo "=== $tag ==="
     mml=$MAX_MODEL_LEN; up=0
     for attempt in 1 2 3; do
+      HF_OVERRIDES=$(pos_override "$cfgdir" "$mml"); export HF_OVERRIDES
+      [[ -n "$HF_OVERRIDES" ]] && echo "  --hf-overrides $HF_OVERRIDES"
       if start_server "$model" "$dt" "$mml" "$log"; then up=1; break; fi
       stop_server
       est=$(grep -oP 'maximum model length is \K[0-9]+' "$log" | tail -1)

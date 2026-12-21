@@ -42,10 +42,15 @@ args=(
   --kv-transfer-config "$KV_XFER"
 )
 [[ -n "$MML" ]] && args+=(--max-model-len "$MML")
+# Set by run_sweep.sh when sweeping past the model's native context: raises
+# max_position_embeddings so the rotary-embedding table covers every position.
+[[ -n "${HF_OVERRIDES:-}" ]] && args+=(--hf-overrides "$HF_OVERRIDES")
 # shellcheck disable=SC2206
 [[ -n "$EXTRA_SERVE_ARGS" ]] && args+=($EXTRA_SERVE_ARGS)
 
 echo "[serve.sh] apptainer exec --nv $SIF vllm serve ${args[*]}" >&2
+# VLLM_SSM_CONV_STATE_LAYOUT=DS: the NIXL connector requires this layout for hybrid
+# models with Mamba/GDN layers (e.g. Qwen3.5+). Models without such layers ignore it.
 exec apptainer exec --nv --bind "$BINDS" \
-  --env "VLLM_ALLOW_LONG_MAX_MODEL_LEN=${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0},HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,VLLM_NIXL_SIDE_CHANNEL_PORT=$NIXL_PORT,UCX_NET_DEVICES=all" \
+  --env "VLLM_SSM_CONV_STATE_LAYOUT=DS,VLLM_ALLOW_LONG_MAX_MODEL_LEN=${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-0},HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,VLLM_NIXL_SIDE_CHANNEL_PORT=$NIXL_PORT,UCX_NET_DEVICES=all" \
   "$SIF" vllm serve "${args[@]}"
