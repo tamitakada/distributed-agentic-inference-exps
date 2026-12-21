@@ -20,6 +20,8 @@ series = defaultdict(list)
 for path in a.csvs:
     with open(path) as f:
         for r in csv.DictReader(f):
+            if not (r.get("n_tokens") or "").isdigit() or not (r.get("kv_bytes_per_gpu") or "").isdigit():
+                continue  # half-written row from an interrupted run
             key = f'{r["model"]} | TP{r["tp"]} | {r["kv_dtype"]}'
             series[key].append((int(r["n_tokens"]), int(r["kv_bytes_per_gpu"]),
                                 int(r["expected_bytes_per_gpu"]) if r["expected_bytes_per_gpu"] else None))

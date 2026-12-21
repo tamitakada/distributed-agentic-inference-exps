@@ -156,6 +156,8 @@ def main():
     ap.add_argument("--idle-timeout", type=float, default=180,
                     help="max wait for held blocks to be released between points")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--resume", action="store_true",
+                    help="keep rows already in --out and skip those prompt lengths")
     a = ap.parse_args()
 
     base = a.url.rstrip("/")
@@ -212,10 +214,28 @@ def main():
               "prefill_s"]
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     stop_reason = "reached max_model_len"
+
+    # Resume: keep complete rows from an interrupted run, drop a half-written last line.
+    done, kept = set(), []
+    if a.resume and os.path.exists(a.out):
+        with open(a.out, newline="") as f:
+            for r in csv.DictReader(f):
+                if r.get("n_tokens", "").isdigit() and r.get("prefill_s"):
+                    done.add(int(r["n_tokens"]))
+                    kept.append(r)
+        if done:
+            print(f"resuming: {len(done)} prompt lengths already measured "
+                  f"(up to N={max(done)}), skipping them", flush=True)
+
     with open(a.out, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields)
+        w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
+        for r in kept:
+            w.writerow(r)
+        fh.flush()
         for i, n in enumerate(pts):
+            if n in done:
+                continue
             if not wait_idle():
                 stop_reason = "KV blocks from the previous request were never released"
                 break

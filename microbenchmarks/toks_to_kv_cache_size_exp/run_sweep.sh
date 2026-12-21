@@ -8,6 +8,10 @@
 # model's default context). If vLLM refuses to start because one sequence of that
 # length won't fit in the KV pool, it logs the largest length that would fit. The
 # script restarts with that length, so the last sweep point sits at the KV pool limit.
+#
+# Resuming: rerun the same command with the same OUT. Finished configs (those with a
+# .meta.json) are skipped; an unfinished one restarts its server and skips the prompt
+# lengths already in its CSV. FORCE=1 redoes everything.
 # To sweep past the model's trained context (to really hit the KV pool limit), set
 #   VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 MAX_MODEL_LEN=<something huge, e.g. 4194304>
 # serve.sh forwards VLLM_ALLOW_LONG_MAX_MODEL_LEN into the container.
@@ -88,7 +92,15 @@ stop_server() {
   SERVER_PID=
   sleep 5   # let the GPU memory drain
 }
-trap 'stop_server; exit 130' INT TERM
+trap 'stop_server; exit 130' INT TERM HUP
+
+# A server left over from a run that was killed hard (kill -9, node reboot) would still
+# hold the port and the GPUs.
+if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+  echo "ERROR: something is already serving on port $PORT (a leftover vLLM server?)."
+  echo "       Stop it first, e.g.: pkill -f 'vllm serve'   (or use another PORT=...)"
+  exit 1
+fi
 
 for model in "${MODELS[@]}"; do
   if [[ -d "$model" ]]; then             # local model dir
@@ -100,6 +112,12 @@ for model in "${MODELS[@]}"; do
   fi
   for dt in "${KV_DTYPES[@]}"; do
     tag="${name}__tp${TP}__${dt}"; log="$OUT/$tag.server.log"
+    # A .meta.json is written only when a sweep finishes, so it marks a finished config.
+    if [[ "${FORCE:-0}" != 1 && -f "$OUT/$tag.meta.json" ]]; then
+      echo "=== $tag: already finished, skipping (FORCE=1 to redo)"; continue
+    fi
+    [[ "${FORCE:-0}" == 1 ]] && rm -f "$OUT/$tag.csv" "$OUT/$tag.meta.json"
+    [[ -f "$OUT/$tag.server.log" ]] && mv "$OUT/$tag.server.log" "$OUT/$tag.server.log.prev"
     echo "=== $tag ==="
     mml=$MAX_MODEL_LEN; up=0
     for attempt in 1 2 3; do
@@ -121,7 +139,7 @@ for model in "${MODELS[@]}"; do
     # shellcheck disable=SC2086
     apptainer exec --bind "$BINDS" "$SIF" python3 "$HERE/kv_sweep.py" \
       --url "http://127.0.0.1:$PORT" --server-log "$log" --model-dir "$cfgdir" --name "$name" \
-      --tp "$TP" --kv-dtype "$dt" --out "$OUT/$tag.csv" $SWEEP_ARGS
+      --tp "$TP" --kv-dtype "$dt" --out "$OUT/$tag.csv" --resume $SWEEP_ARGS
     stop_server
   done
 done
